@@ -42,15 +42,15 @@ func brokerFixtureCommand(unix, windows string) RunRequest {
 	req := RunRequest{Capability: "process.run", Command: unix, Shell: "sh", TimeoutMS: 1000}
 	if runtime.GOOS == "windows" {
 		req.Command = windows
-		req.Shell = "powershell"
-		req.TimeoutMS = 15000
+		req.Shell = "cmd"
+		req.TimeoutMS = 5000
 	}
 	return req
 }
 
 func TestBrokerAuthReplayAndExecution(t *testing.T) {
 	s, key := testServer(t, "")
-	body, _ := json.Marshal(brokerFixtureCommand("printf broker-ok", "Write-Output broker-ok"))
+	body, _ := json.Marshal(brokerFixtureCommand("printf broker-ok", "echo broker-ok"))
 	nonce := "abcdefghijklmnop123456"
 	w := httptest.NewRecorder()
 	s.handleRun(w, signedRequest(t, key, body, nonce))
@@ -109,7 +109,7 @@ func TestBrokerRestrictionDeny(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, key := testServer(t, profile)
-	req := brokerFixtureCommand("printf blocked-probe", "Write-Output blocked-probe")
+	req := brokerFixtureCommand("printf blocked-probe", "echo blocked-probe")
 	req.TimeoutMS = 500
 	body, _ := json.Marshal(req)
 	w := httptest.NewRecorder()
@@ -121,7 +121,7 @@ func TestBrokerRestrictionDeny(t *testing.T) {
 
 func TestRunCommandTimeout(t *testing.T) {
 	start := time.Now()
-	req := brokerFixtureCommand("sleep 2", "Start-Sleep -Seconds 10")
+	req := brokerFixtureCommand("sleep 2", "ping -n 11 127.0.0.1 >nul")
 	req.TimeoutMS = 100
 	result, err := runCommand(t.Context(), req)
 	if err != nil {
@@ -140,7 +140,7 @@ func TestRunCommandTimeout(t *testing.T) {
 }
 
 func TestBrokerRejectsUnsupportedShell(t *testing.T) {
-	req := brokerFixtureCommand("printf marker", "Write-Output marker")
+	req := brokerFixtureCommand("printf marker", "echo marker")
 	req.Shell = "unsupported-fixture"
 	if _, err := invocation(req); err == nil {
 		t.Fatal("unsupported broker shell was accepted")

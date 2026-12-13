@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -62,6 +63,9 @@ func checkV1Golden(t *testing.T, name string, state map[string]any) {
 	if err != nil {
 		t.Fatalf("missing v1 golden %s: %v", path, err)
 	}
+	// Git may check text fixtures out as CRLF on Windows. The frozen wire JSON is
+	// compared after repository line-ending normalization; JSON bytes otherwise stay exact.
+	want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))
 	if string(want) != string(got) {
 		t.Fatalf("v1 desktop_use contract changed for %s\nwant:\n%s\ngot:\n%s", name, want, got)
 	}

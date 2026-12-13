@@ -1,0 +1,48 @@
+{
+  "name": "dotway",
+  "version": "2.0.0-rc.3",
+  "description": "Verified one-shot installer for the native Dotway Agent",
+  "license": "BSD-3-Clause",
+  "type": "commonjs",
+  "bin": {
+    "dotway": "bin/dotway.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "manifest/native-release.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "pack:dry": "npm pack --dry-run",
+    "prepublishOnly": "npm test"
+  },
+  "author": {
+    "name": "Dotway",
+    "url": "https://github.com/trydotway"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/trydotway/dotway.git",
+    "directory": "bootstrap/npm"
+  },
+  "bugs": {
+    "url": "https://github.com/trydotway/dotway/issues"
+  },
+  "homepage": "https://trydotway.com/",
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "dotway",
+    "mcp",
+    "ai-agent",
+    "bootstrap",
+    "installer"
+  ]
+}

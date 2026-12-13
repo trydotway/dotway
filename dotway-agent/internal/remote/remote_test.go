@@ -406,7 +406,7 @@ func TestLegacyMigrationForServerDropsForeignPairingButPreservesIdentity(t *test
 		t.Fatal(err)
 	}
 	if err = SavePairing(source, Pairing{
-		Server: "https://mcp.dotb.cloud", DeviceID: identity.DeviceID, RequestID: "legacy-request",
+		Server: "https://mcp.dotb.cloud", DeviceID: identity.DeviceID, RequestID: "legacy-request", // public-release:allow-legacy-host
 	}); err != nil {
 		t.Fatal(err)
 	}

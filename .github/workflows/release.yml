@@ -12,6 +12,11 @@ jobs:
   gate:
     runs-on: ubuntu-latest
     steps:
+      - name: Block stable until platform signing is wired
+        if: ${{ !contains(github.ref_name, '-rc.') && !contains(github.ref_name, '-dev') }}
+        run: |
+          echo "::error::Stable release is blocked until T1335 wires platform signing/notarization into this workflow."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:

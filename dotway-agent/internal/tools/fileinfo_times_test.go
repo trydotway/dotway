@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -44,7 +45,10 @@ func TestGetFileInfoReportsDistinctTimes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("created %q is not a millisecond ISO timestamp: %v", fields["created"], err)
 	}
-	if created.Year() < 2020 {
+	// APFS may clamp birthtime when a test forces mtime to a date earlier than
+	// the original creation time. Other CI filesystems used here retain the
+	// independent birthtime and should continue proving that distinction.
+	if runtime.GOOS != "darwin" && created.Year() < 2020 {
 		t.Fatalf("created = %q reflects a forced timestamp, not the creation time", fields["created"])
 	}
 	if fields["size"] != "30" || fields["lineCount"] != "2" || fields["isFile"] != "true" {

@@ -113,6 +113,8 @@ jobs:
       - name: Vulnerability gate
         working-directory: dotway-agent
         run: govulncheck ./...
+      - name: Third-party license and notice gate
+        run: bash scripts/license-audit.sh "$RUNNER_TEMP/dotway-release-license-audit"
       - name: Restore missing immutable tag after gates pass
         if: ${{ steps.release_source.outputs.tag_existed == 'false' }}
         shell: bash

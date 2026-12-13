@@ -327,8 +327,25 @@ func TestInstalledREPLFixtures(t *testing.T) {
 			defer closeSession(t, pid)
 			for i := 0; i < 5; i++ {
 				result, err = interactWithProcess(context.Background(), map[string]any{"pid": pid, "input": fixture.input, "timeout_ms": 2000})
-				if err != nil || !strings.Contains(extractText(result), fixture.want) {
+				if err != nil {
 					t.Fatal(result, err)
+				}
+				// PTY transports may split terminal echo/prompt from the evaluated
+				// result. The public contract exposes continuation paging for exactly
+				// this case, so verify the result across the initial response plus a
+				// short bounded stream drain instead of assuming one read is complete.
+				text := extractText(result)
+				deadline := time.Now().Add(5 * time.Second)
+				for !strings.Contains(text, fixture.want) && time.Now().Before(deadline) {
+					time.Sleep(20 * time.Millisecond)
+					page, readErr := readProcessOutput(context.Background(), map[string]any{"pid": pid, "length": 50})
+					if readErr != nil {
+						t.Fatal(page, readErr)
+					}
+					text += "\n" + extractText(page)
+				}
+				if !strings.Contains(text, fixture.want) {
+					t.Fatalf("fixture %s did not emit %q across continuation output: %s", fixture.name, fixture.want, text)
 				}
 			}
 		})

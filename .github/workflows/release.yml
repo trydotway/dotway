@@ -4,6 +4,15 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release_ref:
+        description: "Existing release tag to build and publish, for example v2.0.0-rc.3"
+        required: true
+        type: string
+
+env:
+  RELEASE_REF: ${{ inputs.release_ref || github.ref_name }}
 
 permissions:
   contents: read
@@ -13,15 +22,29 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Block stable until platform signing is wired
-        if: ${{ !contains(github.ref_name, '-rc.') && !contains(github.ref_name, '-dev') }}
+        if: ${{ !contains(env.RELEASE_REF, '-rc.') && !contains(env.RELEASE_REF, '-dev') }}
         run: |
           echo "::error::Stable release is blocked until T1335 wires platform signing/notarization into this workflow."
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: dotway-agent/go.mod
           cache-dependency-path: dotway-agent/go.sum
+      - name: Validate release ref and source identity
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(rc\.[0-9]+|dev([.-][A-Za-z0-9.-]+)?))?$ ]]; then
+            echo "::error::Unsupported release ref: $RELEASE_REF"
+            exit 1
+          fi
+          test "$(git describe --tags --exact-match HEAD)" = "$RELEASE_REF" || {
+            echo "::error::Checked-out source is not exactly tagged as $RELEASE_REF"
+            exit 1
+          }
+          test -s SOURCE_SHA || { echo "::error::SOURCE_SHA missing"; exit 1; }
       - name: Test
         working-directory: dotway-agent
         run: go test ./...
@@ -61,6 +84,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: dotway-agent/go.mod
@@ -68,9 +93,10 @@ jobs:
       - id: meta
         shell: bash
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_REF#v}"
+          revision="$(git rev-parse HEAD)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "revision=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
       - name: Build exact public source
         working-directory: dotway-agent
         env:
@@ -113,20 +139,30 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.RELEASE_REF }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: dotway-*
           path: dist
           merge-multiple: true
-      - uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
-        with:
-          syft-version: v1.57.2
       - name: Generate source SBOM
-        run: syft dir:. -o cyclonedx-json=dist/dotway-source-sbom.cdx.json
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: dist/dotway-source-sbom.cdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Resolve release source
+        id: source
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Generate release manifest
         env:
-          VERSION: ${{ github.ref_name }}
-          PUBLIC_SHA: ${{ github.sha }}
+          VERSION: ${{ env.RELEASE_REF }}
+          PUBLIC_SHA: ${{ steps.source.outputs.sha }}
         run: |
           python3 - <<'PY'
           import hashlib, json, os
@@ -184,8 +220,8 @@ jobs:
           subject-path: "dist/*"
       - name: Prepare release notes
         env:
-          VERSION: ${{ github.ref_name }}
-          PUBLIC_SHA: ${{ github.sha }}
+          VERSION: ${{ env.RELEASE_REF }}
+          PUBLIC_SHA: ${{ steps.source.outputs.sha }}
         run: |
           version="${VERSION#v}"
           private_sha="$(cat SOURCE_SHA)"
@@ -204,7 +240,8 @@ jobs:
           } > release-notes.md
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          prerelease: ${{ contains(github.ref_name, '-rc.') || contains(github.ref_name, '-dev') }}
+          prerelease: ${{ contains(env.RELEASE_REF, '-rc.') || contains(env.RELEASE_REF, '-dev') }}
+          tag_name: ${{ env.RELEASE_REF }}
           generate_release_notes: true
           body_path: release-notes.md
           files: |

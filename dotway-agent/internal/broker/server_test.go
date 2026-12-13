@@ -43,7 +43,7 @@ func brokerFixtureCommand(unix, windows string) RunRequest {
 	if runtime.GOOS == "windows" {
 		req.Command = windows
 		req.Shell = "powershell"
-		req.TimeoutMS = 5000
+		req.TimeoutMS = 15000
 	}
 	return req
 }

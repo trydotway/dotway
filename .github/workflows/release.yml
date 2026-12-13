@@ -7,8 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       release_ref:
-        description: "Existing release tag to build and publish, for example v2.0.0-rc.3"
+        description: "Release tag to build and publish, for example v2.0.0-rc.3"
         required: true
+        type: string
+      release_source_sha:
+        description: "Exact public source commit SHA; required only to restore a missing RC/dev tag"
+        required: false
         type: string
 
 env:
@@ -20,6 +24,8 @@ permissions:
 jobs:
   gate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Block stable until platform signing is wired
         if: ${{ !contains(env.RELEASE_REF, '-rc.') && !contains(env.RELEASE_REF, '-dev') }}
@@ -29,9 +35,50 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - name: Checkout immutable release tag
+      - name: Resolve immutable release source
+        id: release_source
         shell: bash
-        run: git switch --detach "refs/tags/$RELEASE_REF"
+        env:
+          RELEASE_SOURCE_SHA: ${{ inputs.release_source_sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(rc\.[0-9]+|dev([.-][A-Za-z0-9.-]+)?))?$ ]]; then
+            echo "::error::Unsupported release ref: $RELEASE_REF"
+            exit 1
+          fi
+
+          tag_ref="refs/tags/$RELEASE_REF"
+          if git show-ref --verify --quiet "$tag_ref"; then
+            source_sha="$(git rev-parse "$tag_ref^{}")"
+            if [[ -n "$RELEASE_SOURCE_SHA" && "$source_sha" != "$RELEASE_SOURCE_SHA" ]]; then
+              echo "::error::Existing tag source $source_sha does not match requested source $RELEASE_SOURCE_SHA"
+              exit 1
+            fi
+            echo "tag_existed=true" >> "$GITHUB_OUTPUT"
+          else
+            if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
+              echo "::error::Release tag $RELEASE_REF does not exist"
+              exit 1
+            fi
+            if [[ ! "$RELEASE_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::A full release_source_sha is required to restore a missing tag"
+              exit 1
+            fi
+            git cat-file -e "$RELEASE_SOURCE_SHA^{commit}" || {
+              echo "::error::release_source_sha is not a public commit"
+              exit 1
+            }
+            git merge-base --is-ancestor "$RELEASE_SOURCE_SHA" origin/main || {
+              echo "::error::release_source_sha is not an ancestor of public main"
+              exit 1
+            }
+            source_sha="$RELEASE_SOURCE_SHA"
+            echo "tag_existed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          git switch --detach "$source_sha"
+          echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: dotway-agent/go.mod
@@ -39,15 +86,22 @@ jobs:
       - name: Validate release ref and source identity
         shell: bash
         run: |
-          if [[ ! "$RELEASE_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(rc\.[0-9]+|dev([.-][A-Za-z0-9.-]+)?))?$ ]]; then
-            echo "::error::Unsupported release ref: $RELEASE_REF"
-            exit 1
-          fi
-          test "$(git describe --tags --exact-match HEAD)" = "$RELEASE_REF" || {
-            echo "::error::Checked-out source is not exactly tagged as $RELEASE_REF"
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ steps.release_source.outputs.source_sha }}" || {
+            echo "::error::Checked-out source changed after resolution"
             exit 1
           }
-          test -s SOURCE_SHA || { echo "::error::SOURCE_SHA missing"; exit 1; }
+          expected_version="${RELEASE_REF#v}"
+          package_version="$(python3 -c 'import json; print(json.load(open("bootstrap/npm/package.json"))["version"])')"
+          test "$package_version" = "$expected_version" || {
+            echo "::error::npm package version $package_version does not match $expected_version"
+            exit 1
+          }
+          private_sha="$(tr -d '\r\n' < SOURCE_SHA)"
+          [[ "$private_sha" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::SOURCE_SHA is missing or invalid"
+            exit 1
+          }
       - name: Test
         working-directory: dotway-agent
         run: go test ./...
@@ -59,6 +113,18 @@ jobs:
       - name: Vulnerability gate
         working-directory: dotway-agent
         run: govulncheck ./...
+      - name: Restore missing immutable tag after gates pass
+        if: ${{ steps.release_source.outputs.tag_existed == 'false' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_sha="${{ steps.release_source.outputs.source_sha }}"
+          test "$(git rev-parse HEAD)" = "$source_sha"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$RELEASE_REF" "$source_sha" -m "Dotway $RELEASE_REF"
+          git push origin "refs/tags/$RELEASE_REF"
+          git ls-remote --exit-code origin "refs/tags/$RELEASE_REF" >/dev/null
 
   build:
     needs: gate

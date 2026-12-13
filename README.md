@@ -46,3 +46,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Changes that affect behavior should star
 ## License
 
 Public client source in this repository is licensed under BSD-3-Clause. See [LICENSE](LICENSE).
+
+## Project governance
+
+- [Trademark and brand use](TRADEMARK.md)
+- [Contributor DCO and review](CONTRIBUTING.md)
+- [Third-party license compliance](THIRD_PARTY_LICENSES.md)
+- [Code signing policy](CODE_SIGNING.md)
+- [Official distribution and verification](OFFICIAL_DISTRIBUTION.md)
+- [Security reporting](SECURITY.md)

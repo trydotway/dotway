@@ -26,3 +26,11 @@ Add tests for behavior changes. Platform-specific changes must not claim native 
 - allow CI/security checks to complete before merge.
 
 Public contributions are reviewed independently before inclusion in an official release.
+
+## Developer Certificate of Origin (DCO)
+
+Each contributor must personally certify the right to submit their changes under the project license by following [DCO 1.1](https://developercertificate.org/). Add a matching sign-off trailer to each commit with `git commit -s`; configure your own name and email first. A sign-off is a legal certification, not a cryptographic signature.
+
+Do not sign for another person, fabricate a certification, or automatically certify AI-generated changes on a person's behalf. An accountable human must review provenance and certify that they have the right to contribute. Automated dependency changes must be reviewed and recreated or signed off by an authorized human contributor in a compliant commit before merge. The project uses DCO rather than a separate CLA for now; any future CLA requires explicit owner and legal review.
+
+New dependencies must pass [third-party license review](THIRD_PARTY_LICENSES.md).

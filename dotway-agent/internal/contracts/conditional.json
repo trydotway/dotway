@@ -1,0 +1,401 @@
+{
+  "count": 13,
+  "tools": [
+    {
+      "name": "browser.snapshot",
+      "description": "Read the current web page accessibility snapshot from DOTB X-Ray Vision.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          },
+          "boxes": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "browser.find",
+      "description": "Find text or controls in the latest accessibility snapshot.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 20
+          },
+          "refresh": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "browser.inspect",
+      "description": "Inspect one accessibility ref and nearby snapshot context.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "refresh": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "ref"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "browser.console",
+      "description": "Read bounded browser console messages.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "level": {
+            "type": "string",
+            "enum": [
+              "error",
+              "warning",
+              "info",
+              "debug"
+            ],
+            "default": "info"
+          },
+          "all": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "browser.network",
+      "description": "Read bounded browser network request metadata. Headers and bodies are not exposed.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "include_static": {
+            "type": "boolean",
+            "default": false
+          },
+          "filter": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "browser.session",
+      "description": "Acquire, renew, release or inspect the exclusive X-Ray browser write lease.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "acquire",
+              "renew",
+              "release",
+              "status"
+            ]
+          },
+          "session_id": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 64,
+            "description": "Lease returned by browser.session acquire."
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "browser.navigate",
+      "description": "Navigate the X-Ray browser to an HTTP or HTTPS URL.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "session_id": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 64,
+            "description": "Lease returned by browser.session acquire."
+          }
+        },
+        "required": [
+          "url",
+          "session_id"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "browser.click",
+      "description": "Click an element using a ref from browser.snapshot/browser.find.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "element": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "button": {
+            "type": "string",
+            "enum": [
+              "left",
+              "right",
+              "middle"
+            ],
+            "default": "left"
+          },
+          "double": {
+            "type": "boolean",
+            "default": false
+          },
+          "session_id": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 64,
+            "description": "Lease returned by browser.session acquire."
+          }
+        },
+        "required": [
+          "ref",
+          "session_id"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "browser.fill",
+      "description": "Fill text into an editable element using an accessibility ref.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "element": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 10000
+          },
+          "submit": {
+            "type": "boolean",
+            "default": false
+          },
+          "slowly": {
+            "type": "boolean",
+            "default": false
+          },
+          "session_id": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 64,
+            "description": "Lease returned by browser.session acquire."
+          }
+        },
+        "required": [
+          "ref",
+          "text",
+          "session_id"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "browser.tabs",
+      "description": "List, create, select or close X-Ray browser tabs.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "new",
+              "select",
+              "close"
+            ]
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "session_id": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 64,
+            "description": "Lease returned by browser.session acquire."
+          }
+        },
+        "required": [
+          "action",
+          "session_id"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "privileged_process",
+      "description": "Run an arbitrary command through the local DOTB privileged broker (root/Administrator/System when installed). Full Control authorization still comes from the Gateway subject + enrolled device.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 131072
+          },
+          "shell": {
+            "type": "string",
+            "enum": [
+              "bash",
+              "sh",
+              "powershell",
+              "pwsh",
+              "cmd"
+            ]
+          },
+          "cwd": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 600000,
+            "default": 60000
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "system_reboot",
+      "description": "Reboot this authorized device through the local DOTB privileged broker. The Gateway records expected reboot state before dispatch.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "system_shutdown",
+      "description": "Power off this authorized device through the local DOTB privileged broker. The Gateway records expected shutdown state before dispatch.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "completed": 4,
+  "image_height": 20,
+  "image_width": 30,
+  "receipts": [
+    {
+      "index": 1,
+      "state_epoch": 0,
+      "status": "completed",
+      "type": "wait"
+    },
+    {
+      "index": 2,
+      "state_epoch": 1,
+      "status": "dispatched",
+      "type": "click"
+    },
+    {
+      "index": 3,
+      "state_epoch": 2,
+      "status": "dispatched",
+      "type": "type"
+    },
+    {
+      "index": 4,
+      "state_epoch": 2,
+      "status": "completed",
+      "type": "observe"
+    }
+  ],
+  "retryable": false,
+  "source": "desktop-use",
+  "state_epoch": 2,
+  "status": "ready",
+  "window": {
+    "height": 20,
+    "title": "fixture",
+    "width": 30,
+    "x": 0,
+    "y": 0
+  }
+}

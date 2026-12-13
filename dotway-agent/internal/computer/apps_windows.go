@@ -1,0 +1,402 @@
+package computer
+
+import (
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+)
+
+var (
+	enumWindows         = user32.NewProc("EnumWindows")
+	isWindowVisible     = user32.NewProc("IsWindowVisible")
+	isIconic            = user32.NewProc("IsIconic")
+	getWindowOwner      = user32.NewProc("GetWindow")
+	getWindowLongPtr    = user32.NewProc("GetWindowLongPtrW")
+	getWindowTextLength = user32.NewProc("GetWindowTextLengthW")
+	showWindow          = user32.NewProc("ShowWindow")
+	setForeground       = user32.NewProc("SetForegroundWindow")
+	bringToTop          = user32.NewProc("BringWindowToTop")
+	shell32             = windows.NewLazySystemDLL("shell32.dll")
+	shellExecute        = shell32.NewProc("ShellExecuteW")
+)
+
+type topWindow struct {
+	hwnd uintptr
+	pid  uint32
+	tid  uintptr
+	path string
+}
+
+type topWindowList struct{ items []topWindow }
+
+var topWindowCallback = windows.NewCallback(func(hwnd uintptr, list *topWindowList) uintptr {
+	if len(list.items) >= 256 {
+		return 1
+	}
+	if visible, _, _ := isWindowVisible.Call(hwnd); visible == 0 {
+		return 1
+	}
+	if owner, _, _ := getWindowOwner.Call(hwnd, 4); owner != 0 { // GW_OWNER: skip owned dialogs
+		return 1
+	}
+	exStyle, _, _ := getWindowLongPtr.Call(hwnd, ^uintptr(19)) // GWL_EXSTYLE = -20
+	if exStyle&0x80 != 0 {                                     // WS_EX_TOOLWINDOW
+		return 1
+	}
+	if n, _, _ := getWindowTextLength.Call(hwnd); n == 0 {
+		return 1
+	}
+	var pid uint32
+	tid, _, _ := windowThreadProcess.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if pid == 0 {
+		return 1
+	}
+	list.items = append(list.items, topWindow{hwnd: hwnd, pid: pid, tid: tid, path: processImagePath(pid)})
+	return 1
+})
+
+// executableNames returns lowercase executable base names that identify an app.
+func executableNames(app string) []string {
+	app = strings.ToLower(strings.TrimSpace(app))
+	names := []string{app}
+	if !strings.HasSuffix(app, ".exe") {
+		names = append(names, app+".exe")
+	}
+	if path, err := appPathsLookup(app); err == nil {
+		names = append(names, strings.ToLower(filepathBase(path)))
+	}
+	return names
+}
+
+// Activate brings the topmost visible window of the selected application to
+// the foreground and proves the change with GetForegroundWindow.
+func (d winDesktop) Activate(ctx context.Context, target AppTarget) (Window, error) {
+	return d.ActivateScoped(ctx, target, nil)
+}
+
+func (winDesktop) ActivateScoped(ctx context.Context, target AppTarget, authorize func(Window) error) (Window, error) {
+	end, err := beginWindows(ctx)
+	if err != nil {
+		return Window{}, err
+	}
+	defer end()
+	var list topWindowList
+	enumWindows.Call(topWindowCallback, uintptr(unsafe.Pointer(&list)))
+	var names []string
+	if target.App != "" {
+		names = executableNames(target.App)
+	}
+	for _, w := range list.items {
+		matched := false
+		if target.WindowID != "" {
+			matched = windowHandleID(w.hwnd, w.pid, w.tid) == target.WindowID
+		} else if target.ScopeID != "" && w.path != "" {
+			matched = windowsScopeID(w.path) == target.ScopeID
+		} else if w.path != "" {
+			base := strings.ToLower(filepathBase(w.path))
+			for _, n := range names {
+				if base == n {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+		check := func() (Window, error) {
+			current, err := describeWindowsWindow(w.hwnd, true)
+			if err != nil || current.WindowID != windowHandleID(w.hwnd, w.pid, w.tid) {
+				return Window{}, ErrUncontrollableWindow
+			}
+			if authorize != nil {
+				err = authorize(current)
+			}
+			return current, err
+		}
+		if _, err := check(); err != nil {
+			return Window{}, err
+		}
+		dispatched := false
+		uncertain := func(err error) error {
+			if dispatched && err != nil {
+				return errors.Join(ErrActivationEffect, err)
+			}
+			return err
+		}
+		if iconic, _, _ := isIconic.Call(w.hwnd); iconic != 0 {
+			showWindow.Call(w.hwnd, 9) // SW_RESTORE
+			dispatched = true
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			if err := ctx.Err(); err != nil {
+				return Window{}, uncertain(err)
+			}
+			if _, err := check(); err != nil {
+				return Window{}, uncertain(err)
+			}
+			if attempt == 1 {
+				ok, _, _ := bringToTop.Call(w.hwnd)
+				dispatched = dispatched || ok != 0
+			}
+			ok, _, _ := setForeground.Call(w.hwnd)
+			dispatched = dispatched || ok != 0
+			deadline := time.Now().Add(400 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				if current, _, _ := foregroundWindow.Call(); current == w.hwnd {
+					window, err := check()
+					return window, uncertain(err)
+				}
+				if err := wait(ctx, 25*time.Millisecond); err != nil {
+					return Window{}, uncertain(err)
+				}
+			}
+		}
+
+		// UI Automation SetFocus is a bounded final fallback. It receives the
+		// already resolved HWND and exact app/window identity; it never searches
+		// for a different target. UIA unavailability preserves the ordinary
+		// ACTIVATION_DENIED result, while scope/authorization changes fail closed.
+		current, err := check()
+		if err != nil {
+			return Window{}, uncertain(err)
+		}
+		if err = focusWindowsUIA(ctx, w.hwnd, current, authorize); err == nil {
+			dispatched = true
+			deadline := time.Now().Add(400 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				if foreground, _, _ := foregroundWindow.Call(); foreground == w.hwnd {
+					window, checkErr := check()
+					return window, uncertain(checkErr)
+				}
+				if waitErr := wait(ctx, 25*time.Millisecond); waitErr != nil {
+					return Window{}, uncertain(waitErr)
+				}
+			}
+		} else if !errors.Is(err, ErrUnavailable) {
+			return Window{}, uncertain(err)
+		}
+		return Window{}, uncertain(ErrActivationDenied)
+	}
+	return Window{}, ErrAppNotFound
+}
+
+// appPathsLookup resolves a registered executable through App Paths.
+func appPathsLookup(app string) (string, error) {
+	name := app
+	if !strings.HasSuffix(strings.ToLower(name), ".exe") {
+		name += ".exe"
+	}
+	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
+		k, err := registry.OpenKey(root, `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\`+name, registry.QUERY_VALUE)
+		if err != nil {
+			continue
+		}
+		value, _, err := k.GetStringValue("")
+		k.Close()
+		if err != nil || value == "" {
+			continue
+		}
+		if expanded, err := registry.ExpandString(value); err == nil {
+			value = expanded
+		}
+		value = strings.Trim(value, `"`)
+		if info, err := os.Stat(value); err == nil && !info.IsDir() {
+			return value, nil
+		}
+	}
+	return "", ErrAppNotFound
+}
+
+// startMenuShortcut finds "<app>.lnk" in the common and per-user Start Menu.
+func startMenuShortcut(app string) (string, error) {
+	want := strings.ToLower(app) + ".lnk"
+	var roots []string
+	if dir := os.Getenv("ProgramData"); dir != "" {
+		roots = append(roots, filepath.Join(dir, `Microsoft\Windows\Start Menu\Programs`))
+	}
+	if dir := os.Getenv("APPDATA"); dir != "" {
+		roots = append(roots, filepath.Join(dir, `Microsoft\Windows\Start Menu\Programs`))
+	}
+	errFound := errors.New("found")
+	for _, root := range roots {
+		var hit string
+		rootDepth := strings.Count(root, string(filepath.Separator))
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() && strings.Count(path, string(filepath.Separator))-rootDepth > 3 {
+				return filepath.SkipDir
+			}
+			if !d.IsDir() && strings.ToLower(d.Name()) == want {
+				hit = path
+				return errFound
+			}
+			return nil
+		})
+		if hit != "" {
+			return hit, nil
+		}
+	}
+	return "", ErrAppNotFound
+}
+
+// startMenuShortcutTarget resolves "<app>.lnk" in the Start Menu to the
+// existing executable it points at.
+func startMenuShortcutTarget(app string) (string, error) {
+	lnk, err := startMenuShortcut(app)
+	if err != nil {
+		return "", err
+	}
+	f, err := os.Open(lnk)
+	if err != nil {
+		return "", ErrAppNotFound
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxShellLinkBytes+1))
+	f.Close()
+	if err != nil {
+		return "", ErrAppNotFound
+	}
+	link, err := parseShellLink(data)
+	if err != nil {
+		return "", ErrAppNotFound
+	}
+	path := link.Path
+	if path == "" && link.EnvPath != "" {
+		if expanded, err := registry.ExpandString(link.EnvPath); err == nil {
+			path = expanded
+		}
+	}
+	path = filepath.Clean(strings.Trim(path, `"`))
+	if !filepath.IsAbs(path) || !strings.EqualFold(filepath.Ext(path), ".exe") {
+		return "", ErrAppNotFound
+	}
+	if info, err := os.Stat(path); err != nil || info.IsDir() {
+		return "", ErrAppNotFound
+	}
+	return path, nil
+}
+
+const maxStartAppsJSON = 512 << 10
+
+// startAppsAUMIDLookup uses the Windows-supported StartLayout inventory only as
+// the final resolver fallback. The script is fixed: caller text is never
+// interpolated into a command. Matching and validation happen in Go.
+func startAppsAUMIDLookup(ctx context.Context, app string) (string, error) {
+	root := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if root == "" {
+		return "", ErrUnavailable
+	}
+	powershell := filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	if info, err := os.Stat(powershell); err != nil || info.IsDir() {
+		return "", ErrUnavailable
+	}
+	probe, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	const script = `[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$ErrorActionPreference='Stop';$apps=@(Get-StartApps | Select-Object Name,AppID);ConvertTo-Json -InputObject $apps -Compress`
+	cmd := exec.CommandContext(probe, powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000} // CREATE_NO_WINDOW
+	cmd.Stderr = io.Discard
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", ErrUnavailable
+	}
+	if err = cmd.Start(); err != nil {
+		return "", ErrUnavailable
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(stdout, maxStartAppsJSON+1))
+	waitErr := cmd.Wait()
+	if probe.Err() != nil {
+		return "", ErrUnavailable
+	}
+	if readErr != nil || waitErr != nil || len(raw) > maxStartAppsJSON {
+		return "", ErrAppUnverifiable
+	}
+	return parseStartAppsAUMID(app, raw)
+}
+
+func shellOpenInstalledItem(value string, aumid bool) error {
+	if aumid {
+		if !validWindowsAppID(value) {
+			return ErrAppUnverifiable
+		}
+		value = `shell:AppsFolder\` + value
+	}
+	verb, _ := windows.UTF16PtrFromString("open")
+	file, _ := windows.UTF16PtrFromString(value)
+	r, _, _ := shellExecute.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(file)), 0, 0, 1)
+	if r <= 32 {
+		return errors.New("ShellExecute failed to open the installed application")
+	}
+	return nil
+}
+
+// OpenApp launches an installed application resolved from App Paths, a Start
+// Menu shortcut, or an AppsFolder AppID/AUMID. The caller supplies only a
+// display name; no caller path or shell string is executed.
+func (winDesktop) OpenApp(ctx context.Context, app string) error {
+	appTarget, err := resolveWindowsApp(ctx, app, appPathsLookup, startMenuShortcut, func(name string) (string, error) {
+		return startAppsAUMIDLookup(ctx, name)
+	})
+	if err != nil {
+		return err
+	}
+	if !appTarget.shortcut && !appTarget.aumid {
+		cmd := exec.Command(appTarget.path)
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		go func() { _ = cmd.Wait() }()
+		return nil
+	}
+	return shellOpenInstalledItem(appTarget.path, appTarget.aumid)
+}
+
+// OpenScoped launches the exact executable of an installed application,
+// resolved from App Paths or, failing that, from the target of a Start Menu
+// shortcut. The executable itself is started — never the shortcut, its
+// arguments or a shell verb — so the scope identity checked before launch is
+// the identity its window carries. Packaged app IDs stay unsupported here.
+// An application that cannot be resolved is APP_NOT_FOUND, not a scope denial.
+func (winDesktop) OpenScoped(ctx context.Context, app string, allow func(string) bool) (string, error) {
+	if allow == nil {
+		return "", ErrScopeDenied
+	}
+	end, err := beginWindows(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer end()
+	target, err := resolveWindowsApp(ctx, app, appPathsLookup, startMenuShortcutTarget, nil)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(target.path) || !strings.EqualFold(filepath.Ext(target.path), ".exe") {
+		return "", ErrAppNotFound
+	}
+	id := windowsScopeID(target.path)
+	if !allow(id) {
+		return "", ErrScopeDenied
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	cmd := exec.Command(target.path)
+	if err := cmd.Start(); err != nil {
+		return "", errors.New("the application could not be launched")
+	}
+	go func() { _ = cmd.Wait() }()
+	return id, nil
+}

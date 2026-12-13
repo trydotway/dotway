@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "product": "Dotway",
+  "components": [
+    "dotway-desktop",
+    "dotway-agent"
+  ],
+  "stable": "2.0.0",
+  "rc": "2.0.0-rc.3"
+}

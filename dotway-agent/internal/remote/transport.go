@@ -1,0 +1,492 @@
+package remote
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"dotway.dev/agent/internal/computer"
+	"dotway.dev/agent/internal/contracts"
+	"dotway.dev/agent/internal/engine"
+	"dotway.dev/agent/internal/policy"
+	"dotway.dev/agent/internal/tools"
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+)
+
+const maxConcurrentRemoteRequests = 16
+
+type session struct {
+	runner        *Runner
+	conn          *websocket.Conn
+	write         sync.Mutex
+	active        sync.Mutex
+	jobs          map[string]context.CancelFunc
+	requestSlots  chan struct{}
+	fileTransfers tools.FileTransfers
+}
+
+type lifecycleAuditFunc func(event, outcome string, details map[string]any)
+
+func defaultLifecycleAudit(event, outcome string, details map[string]any) {
+	if mgr, err := policy.Global(); err == nil {
+		mgr.Audit(event, outcome, details)
+	}
+}
+
+func writeLifecycleDiagnostic(stateDir, state string, details map[string]any, audit lifecycleAuditFunc) error {
+	err := WriteLifecycle(stateDir, state, details)
+	diagnostic := make(map[string]any, len(details)+2)
+	diagnostic["state"] = state
+	for key, value := range details {
+		diagnostic[key] = value
+	}
+	outcome := "success"
+	if err != nil {
+		outcome = "error"
+		diagnostic["write_error"] = err.Error()
+	}
+	if audit != nil {
+		audit("agent.lifecycle", outcome, diagnostic)
+	}
+	return err
+}
+
+func (r *Runner) writeLifecycle(state string, details map[string]any) error {
+	return writeLifecycleDiagnostic(r.config.StateDir, state, details, defaultLifecycleAudit)
+}
+
+func (r *Runner) finishStopped(err error) error {
+	_ = r.writeLifecycle("stopped", map[string]any{
+		"device_id": r.identity.DeviceID, "reason": "agent_stopped",
+	})
+	return err
+}
+
+func (r *Runner) Run(ctx context.Context) error {
+	backoff := time.Second
+	for {
+		connected, err := r.connectOnceState(ctx)
+		if ctx.Err() != nil {
+			return r.finishStopped(ctx.Err())
+		}
+		if AuthenticationFailure(err) {
+			state := "auth_required"
+			if errors.Is(err, ErrRevoked) {
+				state = "revoked"
+			}
+			_ = r.writeLifecycle(state, map[string]any{
+				"device_id": r.identity.DeviceID, "reason": err.Error(),
+			})
+			return err
+		}
+		backoff = reconnectBackoffAfterSession(backoff, connected)
+		_ = r.writeLifecycle("reconnecting", map[string]any{
+			"device_id": r.identity.DeviceID, "reason": "transport_disconnected",
+		})
+		r.config.Logger.Printf("state=reconnecting device=%s error=%v", r.identity.DeviceID, err)
+		delay := backoff + reconnectJitter(backoff/4)
+		if delay > r.config.MaxBackoff {
+			delay = r.config.MaxBackoff
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return r.finishStopped(ctx.Err())
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > r.config.MaxBackoff {
+			backoff = r.config.MaxBackoff
+		}
+	}
+}
+
+func (r *Runner) ConnectOnce(ctx context.Context) error {
+	_, err := r.connectOnceState(ctx)
+	return err
+}
+
+var errCapabilityProtocolFallback = errors.New("retry Agent connection with legacy capability protocol")
+
+func (r *Runner) connectOnceState(ctx context.Context) (bool, error) {
+	manifest, err := contracts.ComputeManifest(r.registry.Tools())
+	if err != nil {
+		return false, err
+	}
+	connected, err := r.connectOnceProtocol(ctx, manifest, CapabilityProtocol)
+	if errors.Is(err, errCapabilityProtocolFallback) {
+		r.config.Logger.Printf("state=protocol_fallback preferred=%s fallback=%s", CapabilityProtocol, LegacyCapabilityProtocol)
+		return r.connectOnceProtocol(ctx, manifest, LegacyCapabilityProtocol)
+	}
+	return connected, err
+}
+
+func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Manifest, protocol string) (bool, error) {
+	_ = r.writeLifecycle("connecting", map[string]any{
+		"device_id": r.identity.DeviceID, "gateway": r.config.ServerURL, "capability_protocol": protocol,
+	})
+	ts := timestamp()
+	nonce, err := randomNonce()
+	if err != nil {
+		return false, err
+	}
+	signature, err := r.identity.Sign("CONNECT", r.identity.DeviceID, ts, nonce)
+	if err != nil {
+		return false, err
+	}
+	endpoint, err := agentWebSocketURL(r.config.ServerURL)
+	if err != nil {
+		return false, err
+	}
+	headers := http.Header{}
+	headers.Set("X-DOTB-Device", r.identity.DeviceID)
+	headers.Set("X-DOTB-Timestamp", ts)
+	headers.Set("X-DOTB-Nonce", nonce)
+	headers.Set("X-DOTB-Signature", signature)
+	headers.Set("X-DOTB-Agent-Version", r.config.AgentVersion)
+	headers.Set("X-DOTB-Runtime-Version", r.config.RuntimeVersion)
+	headers.Set("X-DOTB-Capability-Digest", manifest.Digest)
+	headers.Set("X-DOTB-Capability-Count", fmt.Sprintf("%d", manifest.Count))
+	headers.Set("X-DOTB-Capability-Protocol", protocol)
+	headers.Set("X-DOTB-OS", runtime.GOOS)
+	headers.Set("X-DOTB-Arch", runtime.GOARCH)
+
+	dialCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	conn, response, err := websocket.Dial(dialCtx, endpoint, &websocket.DialOptions{
+		HTTPHeader: headers, CompressionMode: websocket.CompressionDisabled,
+	})
+	cancel()
+	if err != nil {
+		if response != nil {
+			switch response.StatusCode {
+			case http.StatusUnauthorized:
+				return false, ErrApprovalRequired
+			case http.StatusForbidden:
+				return false, ErrRevoked
+			case http.StatusUpgradeRequired:
+				if protocol == CapabilityProtocol {
+					return false, errCapabilityProtocolFallback
+				}
+				return false, errors.New("Dotway Gateway requires a newer capability protocol")
+			}
+		}
+		return false, fmt.Errorf("Dotway Gateway transport unavailable: %w", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "Dotway Agent session ended")
+	conn.SetReadLimit(16 << 20)
+	s := &session{
+		runner: r, conn: conn, jobs: map[string]context.CancelFunc{},
+		requestSlots: make(chan struct{}, maxConcurrentRemoteRequests),
+	}
+	_ = r.writeLifecycle("ready", map[string]any{
+		"device_id": r.identity.DeviceID, "gateway": r.config.ServerURL,
+		"agent_version": r.config.AgentVersion, "runtime_version": r.config.RuntimeVersion,
+		"capability_digest": manifest.Digest, "capability_count": manifest.Count, "capability_protocol": protocol,
+	})
+	r.config.Logger.Printf("state=ready device=%s tools=%d", r.identity.DeviceID, manifest.Count)
+
+	sessionCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	defer s.fileTransfers.Close()
+	heartbeatErr := make(chan error, 1)
+	go func() {
+		heartbeatErr <- s.heartbeatLoop(sessionCtx, manifest, protocol)
+	}()
+	readErr := s.readLoop(sessionCtx)
+	stop()
+	s.cancelAll()
+	select {
+	case err = <-heartbeatErr:
+	default:
+		err = readErr
+	}
+	if err == nil {
+		err = readErr
+	}
+	return true, err
+}
+
+func agentWebSocketURL(origin string) (string, error) {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return "", err
+	}
+	switch u.Scheme {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	default:
+		return "", errors.New("invalid Dotway Gateway scheme")
+	}
+	u.Path = "/agent/v3/connect"
+	return u.String(), nil
+}
+
+func reconnectBackoffAfterSession(current time.Duration, connected bool) time.Duration {
+	if connected {
+		return time.Second
+	}
+	return current
+}
+
+func reconnectJitter(max time.Duration) time.Duration {
+	if max <= 0 {
+		return 0
+	}
+	var value [8]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		return 0
+	}
+	return time.Duration(binary.LittleEndian.Uint64(value[:]) % uint64(max))
+}
+
+func (s *session) heartbeatLoop(ctx context.Context, manifest contracts.Manifest, protocol string) error {
+	send := func() error {
+		var report ReleaseReport
+		if s.runner.config.Release != nil {
+			report = s.runner.config.Release()
+		}
+		return s.send(ctx, Frame{
+			Type: "heartbeat", Stage: "ready",
+			AgentVersion: s.runner.config.AgentVersion, RuntimeVersion: s.runner.config.RuntimeVersion,
+			DesktopVersion: report.DesktopVersion, BuildInfo: report.BuildInfo,
+			CapabilityDigest: manifest.Digest, CapabilityCount: manifest.Count,
+			ProtocolVersion: protocol, OS: runtime.GOOS, Arch: runtime.GOARCH,
+		})
+	}
+	if err := send(); err != nil {
+		return err
+	}
+	ticker := time.NewTicker(s.runner.config.Heartbeat)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if err := send(); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *session) readLoop(ctx context.Context) error {
+	for {
+		var frame Frame
+		if err := wsjson.Read(ctx, s.conn, &frame); err != nil {
+			return err
+		}
+		switch frame.Type {
+		case "request":
+			if !validRequestID(frame.ID) {
+				return errors.New("Dotway Gateway sent an invalid request ID")
+			}
+			select {
+			case s.requestSlots <- struct{}{}:
+				go func(request Frame) {
+					defer func() { <-s.requestSlots }()
+					s.handleRequest(ctx, request)
+				}(frame)
+			default:
+				s.sendResult(ctx, frame.ID, toolError("AGENT_BUSY", "Dotway Agent request concurrency limit reached"))
+			}
+		case "cancel":
+			if !validRequestID(frame.ID) {
+				return errors.New("Dotway Gateway sent an invalid cancellation ID")
+			}
+			s.cancel(frame.ID)
+		default:
+			return errors.New("Dotway Gateway sent an unsupported frame")
+		}
+	}
+}
+
+func validRequestID(value string) bool {
+	if len(value) != 32 {
+		return false
+	}
+	for _, r := range value {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *session) handleRequest(parent context.Context, frame Frame) {
+	if frame.BoundDevice != "" && frame.BoundDevice != s.runner.identity.DeviceID {
+		s.sendResult(parent, frame.ID, toolError("DEVICE_ROUTE_MISMATCH", "request was bound to another Dotway device"))
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if !s.track(frame.ID, cancel) {
+		cancel()
+		s.sendResult(parent, frame.ID, toolError("DUPLICATE_REQUEST", "duplicate Dotway request ID"))
+		return
+	}
+	defer func() {
+		cancel()
+		s.untrack(frame.ID)
+	}()
+
+	var response map[string]any
+	switch {
+	case frame.Method == http.MethodGet && frame.Endpoint == "tools":
+		response = map[string]any{"tools": s.runner.registry.Tools()}
+	case frame.Method == http.MethodPost && frame.Endpoint == "call":
+		response = s.invoke(ctx, frame)
+	case frame.Method == http.MethodPost && frame.Endpoint == "file-transfer" &&
+		frame.BoundDevice == s.runner.identity.DeviceID && frameHasGrant(frame, "file_transfer"):
+		var err error
+		response, err = s.fileTransfers.Handle(ctx, frame.Actor, frame.JobID, frame.Payload)
+		if err != nil {
+			// Transport errors do not expose private pathnames.
+			if errors.Is(err, os.ErrExist) {
+				response = toolError("TARGET_EXISTS", "transfer destination already exists")
+			} else {
+				response = toolError("TRANSFER_AGENT_FAILED", "transfer failed a local path, file, digest or IO check")
+			}
+		}
+	default:
+		response = toolError("OPERATION_NOT_PERMITTED", "unsupported Dotway Agent operation")
+	}
+	s.sendResult(parent, frame.ID, response)
+}
+
+func (s *session) invoke(ctx context.Context, frame Frame) map[string]any {
+	name, _ := frame.Payload["name"].(string)
+	if name == "" {
+		return toolError("INVALID_REQUEST", "tool name is required")
+	}
+	args, _ := frame.Payload["arguments"].(map[string]any)
+	ctx = engine.WithExecutionMeta(ctx, engine.ExecutionMeta{
+		CorrelationID:  cleanMeta(frame.CorrelationID, 128),
+		JobID:          cleanMeta(frame.JobID, 64),
+		Actor:          cleanMeta(frame.Actor, 250),
+		DeviceID:       s.runner.identity.DeviceID,
+		IdempotencyKey: cleanMeta(frame.IdempotencyKey, 256),
+		ComputerUse:    frameHasGrant(frame, GrantComputerUse),
+	})
+	result, err := s.runner.registry.Call(ctx, name, args)
+	if err != nil {
+		code := "TOOL_EXECUTION_FAILED"
+		switch {
+		case errors.Is(err, computer.ErrComputerUseDisabled):
+			code = "COMPUTER_USE_DISABLED"
+		case errors.Is(err, computer.ErrUnavailable):
+			code = "UNAVAILABLE"
+		}
+		return toolError(code, cleanToolError(err))
+	}
+	switch value := result.(type) {
+	case map[string]any:
+		return value
+	default:
+		return map[string]any{"content": []any{map[string]any{"type": "text", "text": fmt.Sprint(value)}}}
+	}
+}
+
+func cleanMeta(value string, max int) string {
+	value = strings.TrimSpace(value)
+	if len(value) > max || strings.ContainsAny(value, "\r\n\t") {
+		return ""
+	}
+	return value
+}
+
+func cleanToolError(err error) string {
+	value := strings.TrimSpace(err.Error())
+	if len(value) > 2000 {
+		value = value[:2000]
+	}
+	return value
+}
+
+func toolError(code, message string) map[string]any {
+	return map[string]any{
+		"content":           []any{map[string]any{"type": "text", "text": message}},
+		"isError":           true,
+		"structuredContent": map[string]any{"code": code, "retryable": false},
+	}
+}
+
+func (s *session) sendResult(ctx context.Context, id string, response map[string]any) {
+	writeTimeout := 10 * time.Second
+	if raw, err := json.Marshal(response); err == nil && len(raw) > 256<<10 {
+		writeTimeout = 30 * time.Second
+	}
+	_ = s.sendWithWriteTimeout(ctx, writeTimeout, Frame{Type: "result", ID: id, Response: response})
+}
+
+// sendWithWriteTimeout starts the per-frame write budget only after the
+// serialized WebSocket writer is available. Large concurrent tool results can
+// spend meaningful time queued behind earlier frames; counting that queue time
+// against every result's write timeout causes later results to expire before
+// they can write and can destabilize an otherwise healthy Agent session.
+func (s *session) sendWithWriteTimeout(ctx context.Context, timeout time.Duration, frame Frame) error {
+	s.write.Lock()
+	defer s.write.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return wsjson.Write(writeCtx, s.conn, frame)
+}
+
+func (s *session) send(ctx context.Context, frame Frame) error {
+	s.write.Lock()
+	defer s.write.Unlock()
+	return wsjson.Write(ctx, s.conn, frame)
+}
+
+func (s *session) track(id string, cancel context.CancelFunc) bool {
+	s.active.Lock()
+	defer s.active.Unlock()
+	if _, exists := s.jobs[id]; exists {
+		return false
+	}
+	s.jobs[id] = cancel
+	return true
+}
+
+func (s *session) untrack(id string) {
+	s.active.Lock()
+	delete(s.jobs, id)
+	s.active.Unlock()
+}
+
+func (s *session) cancel(id string) {
+	s.active.Lock()
+	cancel := s.jobs[id]
+	s.active.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *session) cancelAll() {
+	s.active.Lock()
+	cancels := make([]context.CancelFunc, 0, len(s.jobs))
+	for _, cancel := range s.jobs {
+		cancels = append(cancels, cancel)
+	}
+	s.active.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}

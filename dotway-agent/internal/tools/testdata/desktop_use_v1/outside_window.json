@@ -1,0 +1,17 @@
+{
+  "code": "TARGET_OUTSIDE_WINDOW",
+  "completed": 0,
+  "failed_action": 1,
+  "receipts": [
+    {
+      "code": "TARGET_OUTSIDE_WINDOW",
+      "index": 1,
+      "state_epoch": 0,
+      "status": "failed",
+      "type": "click"
+    }
+  ],
+  "retryable": false,
+  "state_epoch": 0,
+  "status": "failed"
+}

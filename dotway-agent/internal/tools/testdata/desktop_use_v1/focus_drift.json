@@ -1,0 +1,23 @@
+{
+  "code": "FOCUS_CHANGED",
+  "completed": 1,
+  "failed_action": 2,
+  "receipts": [
+    {
+      "index": 1,
+      "state_epoch": 1,
+      "status": "dispatched",
+      "type": "click"
+    },
+    {
+      "code": "FOCUS_CHANGED",
+      "index": 2,
+      "state_epoch": 1,
+      "status": "focus_changed",
+      "type": "type"
+    }
+  ],
+  "retryable": false,
+  "state_epoch": 1,
+  "status": "focus_changed"
+}

@@ -1,0 +1,11 @@
+.DS_Store
+Thumbs.db
+*.exe
+*.dll
+*.so
+*.dylib
+*.zip
+*.tar.gz
+dist/
+bin/
+coverage/

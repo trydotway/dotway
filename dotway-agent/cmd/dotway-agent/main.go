@@ -1,0 +1,672 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"dotway.dev/agent/internal/buildinfo"
+	"dotway.dev/agent/internal/contracts"
+	"dotway.dev/agent/internal/engine"
+	"dotway.dev/agent/internal/remote"
+	platformservice "dotway.dev/agent/internal/service"
+	"dotway.dev/agent/internal/tools"
+)
+
+// currentServiceStatus is a read-only service query; tests replace it so they
+// never touch the host service manager.
+var currentServiceStatus = platformservice.CurrentStatus
+
+type commonOptions struct {
+	stateDir          string
+	server            string
+	noLegacyMigration bool
+}
+
+func main() {
+	command, args := splitCommand(os.Args[1:])
+	var err error
+	switch command {
+	case "serve":
+		err = serve(args)
+	case "enroll":
+		err = enroll(args)
+	case "connect", "remote":
+		err = connect(args)
+	case "disconnect":
+		err = serviceCommand(append([]string{"stop"}, args...))
+	case "service-run":
+		err = serviceRun(args)
+	case "status":
+		err = status(args)
+	case "logout":
+		err = logout(args)
+	case "unenroll":
+		err = unenroll(args)
+	case "migrate":
+		err = migrate(args)
+	case "service":
+		err = serviceCommand(args)
+	case "manifest":
+		err = printManifest()
+	case "diagnostics":
+		err = diagnostics(args)
+	case "activity":
+		err = activity(args)
+	case "config":
+		err = configCommand(args)
+	case "computer-use":
+		err = computerUseCommand(args)
+	case "version":
+		writeVersion(os.Stdout)
+	case "help":
+		usage(os.Stdout, interactiveOutput(os.Stdout))
+	default:
+		err = fmt.Errorf("unknown Dotway command %q", command)
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		log.Print(err)
+		os.Exit(commandExitCode(command, err))
+	}
+}
+
+// Linux reports a durable user-action failure distinctly; the generated unit
+// prevents restarting it. launchd uses successful exit in serviceRun instead.
+func commandExitCode(command string, err error) int {
+	if command == "service-run" && runtime.GOOS == "linux" && remote.AuthenticationFailure(err) {
+		return 78
+	}
+	return 1
+}
+
+func splitCommand(args []string) (string, []string) {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return "serve", args
+	}
+	return args[0], args[1:]
+}
+
+func writeVersion(w io.Writer) {
+	fmt.Fprintln(w, buildinfo.Agent())
+}
+
+// usage writes help text. The DOTWAY banner is added only for interactive
+// terminals; the plain body is identical in both modes.
+func usage(w io.Writer, interactive bool) {
+	if interactive {
+		writeBanner(w)
+	}
+	lines := []string{
+		"Dotway Agent " + buildinfo.Version,
+		"",
+		"Usage:",
+		"  dotway-agent enroll [--server URL] [--state-dir PATH]",
+		"  dotway-agent connect [--background] [--server URL] [--state-dir PATH]",
+		"  dotway-agent disconnect [--state-dir PATH]",
+		"  dotway-agent status [--state-dir PATH]",
+		"  dotway-agent logout [--state-dir PATH]",
+		"  dotway-agent unenroll [--server URL] [--state-dir PATH]",
+		"  dotway-agent migrate [--state-dir PATH] [--legacy-state-dir PATH]",
+		"  dotway-agent service install|start|stop|restart|status|config|uninstall",
+		"  dotway-agent serve [--listen 127.0.0.1:9188]",
+		"  dotway-agent manifest",
+		"  dotway-agent diagnostics [--json] [--state-dir PATH]",
+		"  dotway-agent activity [--limit N] [--since DURATION] [--json|--export]",
+		"  dotway-agent config check|recover [--apply --plan ID] [--json]",
+		"  dotway-agent computer-use enable|disable|status",
+		"  dotway-agent version",
+		"",
+		"Set --no-legacy-migration with an explicit --state-dir for an independent enrollment.",
+		"status, service status, manifest, migrate, diagnostics --json and activity --json print JSON only;",
+		"activity --export prints share-safe JSONL (pseudonymized identifiers, redacted paths).",
+		"config recover only plans; --apply --plan ID restores exactly that reviewed plan and never resets policy to defaults.",
+		"Set DOTWAY_NO_BANNER=1 to hide the terminal banner.",
+	}
+	_, _ = io.WriteString(w, strings.Join(lines, "\n")+"\n")
+}
+
+func addCommonFlags(set *flag.FlagSet, options *commonOptions) {
+	set.StringVar(&options.stateDir, "state-dir", "", "Dotway state directory")
+	set.StringVar(&options.server, "server", remote.DefaultGateway, "Dotway Gateway origin")
+}
+
+func addConnectionFlags(set *flag.FlagSet, options *commonOptions) {
+	addCommonFlags(set, options)
+	set.BoolVar(&options.noLegacyMigration, "no-legacy-migration", false, "keep an explicit state directory independent of the legacy Agent")
+}
+
+func registry(stateDir string) (*engine.Registry, error) {
+	return registryForSession(nil, stateDir)
+}
+
+func registryForSession(ctx context.Context, stateDir string) (*engine.Registry, error) {
+	stateDir, err := remote.ResolveStateDir(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	result, err := engine.NewRegistry()
+	if err != nil {
+		return nil, err
+	}
+	if err = tools.RegisterCoreForSession(ctx, result, stateDir); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func serve(args []string) error {
+	set := flag.NewFlagSet("serve", flag.ContinueOnError)
+	listen := set.String("listen", "127.0.0.1:9188", "listen address")
+	verify := set.Bool("verify-golden", false, "verify embedded golden tool contract and exit")
+	manifestOnly := set.Bool("manifest", false, "print implemented tool manifest and exit")
+	versionOnly := set.Bool("version", false, "print version and exit")
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	if *versionOnly {
+		writeVersion(os.Stdout)
+		return nil
+	}
+	if *verify {
+		if err := contracts.VerifyGolden(); err != nil {
+			return err
+		}
+		fmt.Println("Dotway golden contract verified")
+		return nil
+	}
+	reg, err := registry("")
+	if err != nil {
+		return err
+	}
+	if *manifestOnly {
+		manifest, err := contracts.ComputeManifest(reg.Tools())
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s %s %d\n", manifest.Protocol, manifest.Digest, manifest.Count)
+		return nil
+	}
+	logger := log.New(os.Stderr, "dotway-agent ", log.LstdFlags|log.Lmicroseconds)
+	server := &http.Server{
+		Addr: *listen, Handler: (&engine.Server{Registry: reg, Logger: logger}).Handler(),
+		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second,
+	}
+	logger.Printf("mode=local listen=%s tools=%d", *listen, len(reg.Tools()))
+	err = server.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func resolvedState(options commonOptions) (string, error) {
+	if options.noLegacyMigration && strings.TrimSpace(options.stateDir) == "" {
+		return "", errors.New("--no-legacy-migration requires an explicit --state-dir")
+	}
+	stateDir, err := remote.ResolveStateDir(options.stateDir)
+	if err != nil || options.noLegacyMigration {
+		return stateDir, err
+	}
+	// An explicit logout must not import the old product profile again.
+	if lifecycle, lifecycleErr := remote.ReadLifecycle(stateDir); lifecycleErr == nil &&
+		(lifecycle.State == "logged_out" || lifecycle.State == "not_enrolled") {
+		return stateDir, nil
+	}
+	legacyDir, legacyErr := remote.LegacyStateDir()
+	if legacyErr == nil {
+		migration, migrationErr := remote.MigrateLegacyStateForServer(stateDir, legacyDir, options.server)
+		if migrationErr != nil {
+			return "", migrationErr
+		}
+		if migration.Migrated {
+			log.Printf("Dotway migrated existing device identity from %s", migration.Source)
+		}
+	}
+	return stateDir, nil
+}
+
+func remoteConfig(options commonOptions, stateDir string) remote.Config {
+	return remote.Config{
+		ServerURL: options.server, StateDir: stateDir,
+		AgentVersion: buildinfo.Version, RuntimeVersion: "dotway-go-" + buildinfo.Version,
+	}
+}
+
+func enroll(args []string) error {
+	set := flag.NewFlagSet("enroll", flag.ContinueOnError)
+	var options commonOptions
+	addConnectionFlags(set, &options)
+	timeout := set.Duration("approval-timeout", 10*time.Minute, "maximum approval wait")
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	stateDir, err := resolvedState(options)
+	if err != nil {
+		return err
+	}
+	identity, err := remote.LoadOrCreateIdentity(stateDir, true)
+	if errors.Is(err, remote.ErrIdentityMismatch) {
+		// Explicit interactive enrollment, never background repair.
+		if err = remote.ClearAuthorization(stateDir, true); err != nil {
+			return err
+		}
+		identity, err = remote.LoadOrCreateIdentity(stateDir, true)
+	}
+	if err != nil {
+		return err
+	}
+	client, err := remote.NewClient(remoteConfig(options, stateDir), identity)
+	if err != nil {
+		return err
+	}
+	pairing, pending, err := client.EnsureApproved(context.Background(), true)
+	if remote.AuthenticationFailure(err) {
+		if err = remote.ClearAuthorization(stateDir, true); err != nil {
+			return err
+		}
+		identity, err = remote.LoadOrCreateIdentity(stateDir, true)
+		if err != nil {
+			return err
+		}
+		client, err = remote.NewClient(remoteConfig(options, stateDir), identity)
+		if err != nil {
+			return err
+		}
+		pairing, pending, err = client.EnsureApproved(context.Background(), true)
+	}
+	if err != nil {
+		return err
+	}
+	if pending == nil {
+		fmt.Printf("Dotway device %s is approved.\n", identity.DeviceID)
+		return nil
+	}
+	if pending.Code != "" {
+		fmt.Printf("Dotway verification code: %s\nOpen: %s\n", strings.ToUpper(pending.Code), pending.VerificationURL)
+	} else if pending.Status == "verified" {
+		fmt.Println("Dotway verification is complete. Finish approval in the sign-in page already opened.")
+	} else {
+		fmt.Println("Dotway enrollment is awaiting approval.")
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	ctx, timeoutCancel := context.WithTimeout(ctx, *timeout)
+	defer timeoutCancel()
+	if _, err = client.WaitApproved(ctx, pairing); err != nil {
+		return err
+	}
+	fmt.Printf("Dotway device %s approved.\n", identity.DeviceID)
+	return nil
+}
+
+func connect(args []string) error {
+	set := flag.NewFlagSet("connect", flag.ContinueOnError)
+	var options commonOptions
+	addConnectionFlags(set, &options)
+	background := set.Bool("background", false, "start the registered background Agent and return")
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	if *background {
+		stateDir, err := resolvedState(options)
+		if err != nil {
+			return err
+		}
+		if err = remote.WriteConnectionIntent(stateDir, "connected"); err != nil {
+			return err
+		}
+		if err = platformservice.Start(); err != nil {
+			return err
+		}
+		fmt.Println("Dotway background connection started. Enrollment was preserved.")
+		return nil
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	return runRemote(ctx, options)
+}
+
+func runRemote(ctx context.Context, options commonOptions) (runErr error) {
+	stateDir, err := resolvedState(options)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if errors.Is(runErr, context.Canceled) {
+			_ = remote.WriteLifecycle(stateDir, "stopped", map[string]any{"reason": "agent_stopped"})
+		} else if runErr != nil {
+			state, reason := remote.FailureLifecycle(runErr)
+			_ = remote.WriteLifecycle(stateDir, state, map[string]any{"reason": reason})
+		}
+	}()
+	_ = remote.WriteLifecycle(stateDir, "connecting", map[string]any{"reason": "agent_starting"})
+	identity, err := remote.LoadOrCreateIdentity(stateDir, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return remote.ErrApprovalRequired
+		}
+		return fmt.Errorf("%w: %v", remote.ErrIdentityMismatch, err)
+	}
+	client, err := remote.NewClient(remoteConfig(options, stateDir), identity)
+	if err != nil {
+		return err
+	}
+	if err = client.WaitUntilApproved(ctx); err != nil {
+		return err
+	}
+	reg, err := registryForSession(ctx, stateDir)
+	if err != nil {
+		return err
+	}
+	runner, err := remote.NewRunner(remoteConfig(options, stateDir), identity, reg)
+	if err != nil {
+		return err
+	}
+	return runner.Run(ctx)
+}
+
+func serviceRun(args []string) error {
+	set := flag.NewFlagSet("service-run", flag.ContinueOnError)
+	var options commonOptions
+	addCommonFlags(set, &options)
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	return platformservice.RunManaged(func(ctx context.Context) error {
+		stateDir, resolveErr := remote.ResolveStateDir(options.stateDir)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		wanted, intentErr := remote.ConnectionWanted(stateDir)
+		if intentErr != nil {
+			return intentErr
+		}
+		if !wanted {
+			return remote.WriteLifecycle(stateDir, "stopped", map[string]any{"reason": "connection_intent_stopped"})
+		}
+		err := runRemote(ctx, options)
+		if !remote.AuthenticationFailure(err) {
+			return err
+		}
+		state, reason := remote.FailureLifecycle(err)
+		_ = remote.WriteLifecycle(stateDir, state, map[string]any{"reason": reason})
+		// Linux carries the failure as exit 78, excluded from service restart.
+		// launchd restarts unsuccessful exits, so keep its successful-exit gate.
+		if runtime.GOOS == "linux" {
+			return err
+		}
+		return nil
+	})
+}
+
+func status(args []string) error {
+	set := flag.NewFlagSet("status", flag.ContinueOnError)
+	var options commonOptions
+	addCommonFlags(set, &options)
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	stateDir, err := remote.ResolveStateDir(options.stateDir)
+	if err != nil {
+		return err
+	}
+	output := map[string]any{"product": "Dotway", "state_dir": stateDir}
+	if wanted, intentErr := remote.ConnectionWanted(stateDir); intentErr == nil {
+		output["connection_wanted"] = wanted
+	}
+	if lifecycle, lifecycleErr := remote.ReadLifecycle(stateDir); lifecycleErr == nil {
+		output["lifecycle"] = lifecycle
+	}
+	if pairing, pairingErr := remote.LoadPairing(stateDir); pairingErr == nil {
+		output["device_id"] = pairing.DeviceID
+		output["gateway"] = pairing.Server
+		// Legacy pairings predate approval_status; known pending approvals
+		// must reopen enrollment even after Disconnect replaced lifecycle.
+		output["enrolled"] = pairing.ApprovalStatus == "" || pairing.ApprovalStatus == "approved"
+		if pairing.ApprovalStatus != "" {
+			output["approval_status"] = pairing.ApprovalStatus
+		}
+	} else {
+		output["enrolled"] = false
+	}
+	serviceStatus, serviceErr := currentServiceStatus()
+	if serviceErr == nil {
+		output["service"] = serviceStatus
+	}
+	raw, _ := json.MarshalIndent(output, "", "  ")
+	fmt.Println(string(raw))
+	return nil
+}
+
+func logout(args []string) error {
+	set := flag.NewFlagSet("logout", flag.ContinueOnError)
+	var options commonOptions
+	addCommonFlags(set, &options)
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	stateDir, err := remote.ResolveStateDir(options.stateDir)
+	if err != nil {
+		return err
+	}
+	if err = remote.WriteConnectionIntent(stateDir, "stopped"); err != nil {
+		return err
+	}
+	if err = platformservice.Stop(); err != nil {
+		return err
+	}
+
+	revoked := false
+	pairing, pairingErr := remote.LoadPairing(stateDir)
+	identity, identityErr := remote.LoadOrCreateIdentity(stateDir, false)
+	if identityErr != nil && !errors.Is(identityErr, os.ErrNotExist) {
+		log.Printf("Dotway local identity is unavailable; removing the local profile after stopping the Agent")
+	}
+	if pairingErr == nil && identityErr == nil {
+		options.server = pairing.Server
+		client, clientErr := remote.NewClient(remoteConfig(options, stateDir), identity)
+		if clientErr == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			revokeErr := client.Unenroll(ctx)
+			cancel()
+			if revokeErr == nil {
+				revoked = true
+			} else {
+				log.Printf("Dotway Gateway revocation could not be confirmed; the local profile will still be removed")
+			}
+		}
+	}
+	if err = remote.ClearProfile(stateDir); err != nil {
+		return err
+	}
+	if revoked {
+		fmt.Println("Dotway profile logged out and Gateway enrollment revoked. Connect again to enroll this device.")
+	} else {
+		fmt.Println("Dotway profile logged out locally. Connect again to enroll this device.")
+	}
+	return nil
+}
+
+func unenroll(args []string) error {
+	set := flag.NewFlagSet("unenroll", flag.ContinueOnError)
+	var options commonOptions
+	addCommonFlags(set, &options)
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	stateDir, err := remote.ResolveStateDir(options.stateDir)
+	if err != nil {
+		return err
+	}
+	if err = remote.WriteConnectionIntent(stateDir, "stopped"); err != nil {
+		return err
+	}
+	if err = platformservice.Stop(); err != nil {
+		return err
+	}
+	identity, err := remote.LoadOrCreateIdentity(stateDir, false)
+	if err != nil {
+		return err
+	}
+	client, err := remote.NewClient(remoteConfig(options, stateDir), identity)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err = client.Unenroll(ctx); err != nil {
+		return err
+	}
+	fmt.Println("Dotway device revoked and local identity removed.")
+	return nil
+}
+
+func migrate(args []string) error {
+	set := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	stateDirFlag := set.String("state-dir", "", "Dotway state directory")
+	legacyFlag := set.String("legacy-state-dir", "", "legacy Agent state directory")
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	stateDir, err := remote.ResolveStateDir(*stateDirFlag)
+	if err != nil {
+		return err
+	}
+	legacyDir := *legacyFlag
+	if legacyDir == "" {
+		legacyDir, err = remote.LegacyStateDir()
+		if err != nil {
+			return err
+		}
+	}
+	if !filepath.IsAbs(legacyDir) {
+		return errors.New("legacy state directory must be absolute")
+	}
+	result, err := remote.MigrateLegacyState(stateDir, legacyDir)
+	if err != nil {
+		return err
+	}
+	raw, _ := json.MarshalIndent(result, "", "  ")
+	fmt.Println(string(raw))
+	return nil
+}
+
+func serviceCommand(args []string) error {
+	if len(args) == 0 {
+		return errors.New("service action is required")
+	}
+	action := args[0]
+	set := flag.NewFlagSet("service "+action, flag.ContinueOnError)
+	var options commonOptions
+	addCommonFlags(set, &options)
+	if err := set.Parse(args[1:]); err != nil {
+		return err
+	}
+	switch action {
+	case "install":
+		if err := platformservice.PreflightInstall(); err != nil {
+			return err
+		}
+		stateDir, err := resolvedState(options)
+		if err != nil {
+			return err
+		}
+		binaryPath, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		binaryPath, err = filepath.Abs(binaryPath)
+		if err != nil {
+			return err
+		}
+		if err = platformservice.Install(platformservice.Config{
+			BinaryPath: binaryPath, StateDir: stateDir, ServerURL: options.server,
+		}); err != nil {
+			return err
+		}
+		fmt.Println("Dotway Agent service installed.")
+		return nil
+	case "start":
+		stateDir, err := remote.ResolveStateDir(options.stateDir)
+		if err != nil {
+			return err
+		}
+		if err = remote.WriteConnectionIntent(stateDir, "connected"); err != nil {
+			return err
+		}
+		return platformservice.Start()
+	case "stop":
+		stateDir, err := remote.ResolveStateDir(options.stateDir)
+		if err != nil {
+			return err
+		}
+		if err = remote.WriteConnectionIntent(stateDir, "stopped"); err != nil {
+			return err
+		}
+		if err = platformservice.Stop(); err != nil {
+			return err
+		}
+		if err = remote.WriteLifecycle(stateDir, "stopped", map[string]any{"reason": "explicit_stop"}); err != nil {
+			return err
+		}
+		fmt.Println("Dotway Agent stopped. Enrollment was preserved.")
+		return nil
+	case "restart":
+		return platformservice.Restart()
+	case "config":
+		probe, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		value, err := platformservice.CurrentRegistration(probe)
+		if err != nil {
+			return err
+		}
+		raw, err := json.MarshalIndent(value, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(raw))
+		return nil
+	case "status":
+		value, err := platformservice.CurrentStatus()
+		if err != nil {
+			return err
+		}
+		raw, _ := json.MarshalIndent(value, "", "  ")
+		fmt.Println(string(raw))
+		return nil
+	case "uninstall":
+		if err := platformservice.Uninstall(); err != nil {
+			return err
+		}
+		fmt.Println("Dotway Agent service removed. Enrollment and device identity were preserved.")
+		return nil
+	default:
+		return fmt.Errorf("unknown service action %q", action)
+	}
+}
+
+func printManifest() error {
+	reg, err := registry("")
+	if err != nil {
+		return err
+	}
+	manifest, err := contracts.ComputeManifest(reg.Tools())
+	if err != nil {
+		return err
+	}
+	raw, _ := json.MarshalIndent(manifest, "", "  ")
+	fmt.Println(string(raw))
+	return nil
+}

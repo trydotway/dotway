@@ -1,0 +1,223 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"image"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"dotway.dev/agent/internal/computer"
+	"dotway.dev/agent/internal/policy"
+)
+
+type fakeGrants struct {
+	granted    map[string]bool
+	generation uint64
+}
+
+func (g *fakeGrants) Allows(id string) bool { return g.granted[id] }
+func (g *fakeGrants) Generation() uint64    { return g.generation }
+
+type scopedFixture struct {
+	*v2Fixture
+	hit         computer.Window
+	masked      int
+	beforeFrame func()
+	hitPoints   []image.Point
+}
+
+func (f *scopedFixture) WindowAt(_ context.Context, point image.Point) (computer.Window, error) {
+	f.hitPoints = append(f.hitPoints, point)
+	return f.hit, nil
+}
+
+func (f *scopedFixture) CaptureScoped(_ context.Context, rect image.Rectangle, allow func(computer.Window) bool) (image.Image, error) {
+	f.masked++
+	base := image.NewRGBA(image.Rect(0, 0, rect.Dx(), rect.Dy()))
+	var img image.Image = base
+	if allow(f.window) {
+		base.Pix[0] = 120
+		if f.frames != nil {
+			img = f.frames(f.masked)
+		}
+	}
+	if f.beforeFrame != nil {
+		f.beforeFrame()
+	}
+	return img, nil
+}
+
+func (f *scopedFixture) ActivateScoped(_ context.Context, _ computer.AppTarget, allow func(computer.Window) error) (computer.Window, error) {
+	if err := allow(f.activateWin); err != nil {
+		return computer.Window{}, err
+	}
+	f.events = append(f.events, "activate")
+	f.window = f.activateWin
+	return f.activateWin, nil
+}
+
+func (*scopedFixture) OpenScoped(context.Context, string, func(string) bool) (string, error) {
+	return "", computer.ErrScopeDenied
+}
+
+func newScopedFixture() (*visionRuntime, *scopedFixture, *fakeGrants) {
+	f := &scopedFixture{v2Fixture: newV2Fixture()}
+	f.window.Controllable = true
+	f.window.PID = 4816
+	f.displays = []computer.Display{{ID: "fixture", Bounds: f.window.Bounds}}
+	f.hit = f.window
+	grants := &fakeGrants{granted: map[string]bool{}}
+	return &visionRuntime{backend: f, scopes: grants}, f, grants
+}
+
+func TestDesktopScopeRejectsForeignActivationAndPointerOverlay(t *testing.T) {
+	v, f, g := newScopedFixture()
+	g.granted[f.window.ScopeID] = true
+	f.activateWin = computer.Window{ScopeID: strings.Repeat("c", 32), WindowID: strings.Repeat("d", 32), Controllable: true}
+	f.hit = f.activateWin
+	for _, action := range []map[string]any{
+		{"type": "activate", "scope_id": f.activateWin.ScopeID},
+		{"type": "click", "x": 5, "y": 5},
+	} {
+		_, state, receipts := runV2(t, v, v2Args(action))
+		if state["code"] != "SCOPE_DENIED" || receipts[0]["input_dispatched"] != false || len(f.events) != 0 {
+			t.Fatalf("out-of-scope effect: %#v / %#v", f.events, state)
+		}
+	}
+	if _, err := v.desktopClick(t.Context(), map[string]any{"x": 5, "y": 5}); !errors.Is(err, computer.ErrScopeDenied) || f.clicks != 0 {
+		t.Fatalf("raw click bypassed the scope: %v", err)
+	}
+}
+
+func TestDesktopScopeAllowsSameAppDialogAndStopsAtForeignFocus(t *testing.T) {
+	v, f, g := newScopedFixture()
+	parent := f.window
+	g.granted[parent.ScopeID] = true
+	dialog := parent
+	dialog.RootOwnerID, dialog.WindowID, dialog.Title = parent.WindowID, strings.Repeat("c", 32), "Create Table"
+	f.window, f.hit = dialog, dialog
+	f.onClick = func() {
+		f.window = computer.Window{Title: "private-title", ProcessName: "private-process", PID: 70001,
+			ScopeID: strings.Repeat("d", 32), Controllable: true, Bounds: dialog.Bounds}
+	}
+	args := v2Args(map[string]any{"type": "click", "x": 5, "y": 5}, map[string]any{"type": "key", "keys": "enter"})
+	args["expected_scope"] = parent.ScopeID
+	raw, _ := json.Marshal(parent)
+	var expected map[string]any
+	if err := json.Unmarshal(raw, &expected); err != nil {
+		t.Fatal(err)
+	}
+	args["expected_window"] = expected
+	response, state, receipts := runV2(t, v, args)
+	if state["status"] != "stopped" || response["isError"] == true || receipts[0]["phase"] != phaseFocusMoved || f.clicks != 1 || f.keys != 0 {
+		t.Fatalf("dialog and foreign focus status: %#v", state)
+	}
+	for _, result := range []any{response, mustWindowMetadata(t, v)} {
+		payload, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range []string{"private-title", "private-process", "70001"} {
+			if strings.Contains(string(payload), secret) {
+				t.Fatalf("foreign metadata leaked: %s", payload)
+			}
+		}
+	}
+}
+
+func mustWindowMetadata(t *testing.T, v *visionRuntime) any {
+	t.Helper()
+	result, err := v.screenGetActiveWindow(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func TestDesktopScopeRawPathsAndLegacyOptIn(t *testing.T) {
+	v, f, g := newScopedFixture()
+	for _, call := range []func() (any, error){
+		func() (any, error) { return v.desktopType(t.Context(), map[string]any{"text": "fixture"}) },
+		func() (any, error) { return v.writeDesktopClipboard(t.Context(), map[string]any{"text": "fixture"}) },
+	} {
+		if _, err := call(); !errors.Is(err, computer.ErrScopeDenied) {
+			t.Fatalf("input did not fail closed: %v", err)
+		}
+	}
+	args := v2Args(map[string]any{"type": "key", "keys": "enter"})
+	for _, legacy := range []bool{false, true} {
+		v.legacyDesktop = legacy
+		_, state, _ := runV2(t, v, args)
+		if state["code"] != "SCOPE_DENIED" || f.keys != 0 {
+			t.Fatalf("v2 scope could be opted out remotely: %#v", state)
+		}
+	}
+	v.legacyDesktop = false
+	g.granted[f.window.ScopeID] = true
+	if _, err := v.screenGetLatest(t.Context(), nil); err != nil || f.masked != 1 || f.captures != 0 {
+		t.Fatalf("raw capture did not use masking: masked=%d raw=%d err=%v", f.masked, f.captures, err)
+	}
+	f.beforeFrame = func() {
+		delete(g.granted, f.window.ScopeID)
+		g.generation++
+	}
+	if _, err := v.screenGetLatest(t.Context(), nil); !errors.Is(err, computer.ErrScopeDenied) {
+		t.Fatalf("revoked frame escaped capture guard: %v", err)
+	}
+}
+
+func TestDesktopScopeDoesNotAcceptGrantArguments(t *testing.T) {
+	v, f, _ := newScopedFixture()
+	args := v2Args(map[string]any{"type": "key", "keys": "enter"})
+	args["allowed_apps"] = []any{f.window.ScopeID}
+	if _, err := v.desktopUse(t.Context(), args); err == nil || f.keys != 0 {
+		t.Fatal("remote request could supply an allowlist")
+	}
+	f.window.Controllable = false
+	delete(args, "allowed_apps")
+	if _, state, _ := runV2(t, v, args); state["code"] != "UNCONTROLLABLE_WINDOW" || f.keys != 0 {
+		t.Fatalf("uncontrollable window accepted: %#v", state)
+	}
+}
+
+func TestDesktopVerifyFileUsesExplicitPolicyRoots(t *testing.T) {
+	base := t.TempDir()
+	approved := filepath.Join(base, "approved")
+	if err := os.Mkdir(approved, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(approved, "inside.xlsx")
+	outside := filepath.Join(base, "outside.xlsx")
+	for _, path := range []string{inside, outside} {
+		if err := os.WriteFile(path, []byte("fixture workbook"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manager, err := policy.Open(filepath.Join(base, "config.json"), filepath.Join(base, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	if verifyApprovedFile(manager, fileCondition{path: inside}) {
+		t.Fatal("an unrestricted file policy granted desktop verification")
+	}
+	if err := manager.Set("allowedDirectories", []string{approved}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path     string
+		minBytes int64
+		want     bool
+	}{
+		{inside, 1, true}, {inside, 1024, false}, {outside, 1, false},
+		{approved, 1, false}, {filepath.Join(approved, "missing.xlsx"), 0, false},
+	} {
+		if actual := verifyApprovedFile(manager, fileCondition{tc.path, tc.minBytes}); actual != tc.want {
+			t.Errorf("path %s, min %d = %v, want %v", tc.path, tc.minBytes, actual, tc.want)
+		}
+	}
+}

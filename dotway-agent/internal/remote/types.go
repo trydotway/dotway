@@ -12,7 +12,7 @@ import (
 const (
 	CapabilityProtocol       = "014"
 	LegacyCapabilityProtocol = "013.1"
-	DefaultGateway           = "https://mcp.dotb.cloud"
+	DefaultGateway           = "https://mcp.trydotway.com"
 )
 
 var (

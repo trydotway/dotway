@@ -6,12 +6,31 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: dotway-agent/go.mod
+          cache-dependency-path: dotway-agent/go.sum
+      - name: Test
+        working-directory: dotway-agent
+        run: go test ./...
+      - name: Vet
+        working-directory: dotway-agent
+        run: go vet ./...
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+      - name: Vulnerability gate
+        working-directory: dotway-agent
+        run: govulncheck ./...
+
   build:
+    needs: gate
     strategy:
       fail-fast: true
       matrix:
@@ -36,8 +55,8 @@ jobs:
             ext: ""
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: dotway-agent/go.mod
           cache-dependency-path: dotway-agent/go.sum
@@ -59,7 +78,9 @@ jobs:
         run: |
           mkdir -p ../dist
           out="../dist/dotway-agent-${VERSION}-${GOOS}-${GOARCH}${{ matrix.ext }}"
-          go build -trimpath -buildvcs=true             -ldflags="-s -w -X dotway.dev/agent/internal/buildinfo.Version=${VERSION} -X dotway.dev/agent/internal/buildinfo.Revision=${REVISION}"             -o "$out" ./cmd/dotway-agent
+          go build -trimpath -buildvcs=true \
+            -ldflags="-s -w -X dotway.dev/agent/internal/buildinfo.Version=${VERSION} -X dotway.dev/agent/internal/buildinfo.Revision=${REVISION}" \
+            -o "$out" ./cmd/dotway-agent
       - name: Package artifact
         shell: bash
         run: |
@@ -72,37 +93,98 @@ jobs:
             tar -czf "${file}.tar.gz" "$file"
             rm "$file"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dotway-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/*
+          if-no-files-found: error
 
   publish:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: dotway-*
           path: dist
           merge-multiple: true
-      - uses: anchore/sbom-action/download-syft@v0
+      - uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          syft-version: v1.57.2
       - name: Generate source SBOM
         run: syft dir:. -o cyclonedx-json=dist/dotway-source-sbom.cdx.json
+      - name: Generate release manifest
+        env:
+          VERSION: ${{ github.ref_name }}
+          PUBLIC_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          dist = Path("dist")
+          version = os.environ["VERSION"].removeprefix("v")
+          channel = "rc" if "-rc." in version else ("dev" if "-dev" in version else "stable")
+          entries = []
+          for path in sorted(p for p in dist.iterdir() if p.is_file()):
+              data = path.read_bytes()
+              entries.append({
+                  "name": path.name,
+                  "bytes": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              })
+          manifest = {
+              "schema": 1,
+              "product": "Dotway Agent",
+              "version": version,
+              "channel": channel,
+              "publicSourceCommit": os.environ["PUBLIC_SHA"],
+              "privateCanonicalSource": Path("SOURCE_SHA").read_text().strip(),
+              "artifacts": entries,
+          }
+          (dist / "release-manifest.json").write_text(
+              json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+          )
+          PY
       - name: Checksums
         run: |
           cd dist
           sha256sum * | sort -k2 > SHA256SUMS
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
       - name: Keyless-sign checksums
         run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: "dist/*"
-      - uses: softprops/action-gh-release@v2
+      - name: Prepare release notes
+        env:
+          VERSION: ${{ github.ref_name }}
+          PUBLIC_SHA: ${{ github.sha }}
+        run: |
+          version="${VERSION#v}"
+          private_sha="$(cat SOURCE_SHA)"
+          {
+            echo "## Dotway GoCore ${version}"
+            echo
+            echo "- Public source commit: \`${PUBLIC_SHA}\`"
+            echo "- Private canonical source: \`${private_sha}\`"
+            echo "- Integrity: SHA256SUMS + Sigstore bundle + GitHub build provenance + SBOM"
+            echo
+            if [[ "${version}" == *"-rc."* || "${version}" == *"-dev"* ]]; then
+              echo "> This is a prerelease for UAT. Windows/macOS OS-level code signing/notarization is not yet the stable release gate. Do not treat this build as stable."
+            else
+              echo "This stable release must satisfy the platform signing/notarization gates documented by Dotway."
+            fi
+          } > release-notes.md
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           prerelease: ${{ contains(github.ref_name, '-rc.') || contains(github.ref_name, '-dev') }}
           generate_release_notes: true
+          body_path: release-notes.md
           files: |
             dist/*

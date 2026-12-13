@@ -17,6 +17,13 @@
       "format": "zip",
       "entry": "dotway-agent-2.0.0-rc.3-windows-amd64.exe"
     },
+    "windows-arm64": {
+      "url": "",
+      "sha256": "",
+      "size": 0,
+      "format": "zip",
+      "entry": "dotway-agent-2.0.0-rc.3-windows-arm64.exe"
+    },
     "linux-amd64": {
       "url": "",
       "sha256": "",

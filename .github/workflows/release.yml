@@ -158,8 +158,24 @@ jobs:
           PY
       - name: Checksums
         run: |
-          cd dist
-          sha256sum * | sort -k2 > SHA256SUMS
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          root = Path("dist")
+          outputs = sorted(
+              path for path in root.iterdir()
+              if path.is_file() and path.name != "SHA256SUMS"
+          )
+          with (root / "SHA256SUMS").open("w", encoding="utf-8", newline="\n") as index:
+              for path in outputs:
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  index.write(f"{digest}  {path.name}\n")
+          PY
+          if grep -qE '  SHA256SUMS$' dist/SHA256SUMS; then
+            echo "::error::SHA256SUMS must never hash itself"
+            exit 1
+          fi
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
       - name: Keyless-sign checksums
         run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS

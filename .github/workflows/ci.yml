@@ -44,3 +44,19 @@ jobs:
       - name: Scan Go dependencies and call graph
         working-directory: dotway-agent
         run: govulncheck ./...
+
+  npm-bootstrap:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+      - name: Test npm bootstrap
+        run: npm --prefix bootstrap/npm test
+      - name: Verify npm package contents
+        run: npm --prefix bootstrap/npm run pack:dry

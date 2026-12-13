@@ -97,7 +97,7 @@ jobs:
       - uses: sigstore/cosign-installer@v3
       - name: Keyless-sign checksums
         run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: "dist/*"
       - uses: softprops/action-gh-release@v2

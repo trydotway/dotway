@@ -25,7 +25,10 @@ jobs:
   gate:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      source_sha: ${{ steps.release_source.outputs.source_sha }}
+      tag_existed: ${{ steps.release_source.outputs.tag_existed }}
     steps:
       - name: Block stable until platform signing is wired
         if: ${{ !contains(env.RELEASE_REF, '-rc.') && !contains(env.RELEASE_REF, '-dev') }}
@@ -113,18 +116,6 @@ jobs:
       - name: Vulnerability gate
         working-directory: dotway-agent
         run: govulncheck ./...
-      - name: Restore missing immutable tag after gates pass
-        if: ${{ steps.release_source.outputs.tag_existed == 'false' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          source_sha="${{ steps.release_source.outputs.source_sha }}"
-          test "$(git rev-parse HEAD)" = "$source_sha"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$RELEASE_REF" "$source_sha" -m "Dotway $RELEASE_REF"
-          git push origin "refs/tags/$RELEASE_REF"
-          git ls-remote --exit-code origin "refs/tags/$RELEASE_REF" >/dev/null
 
   build:
     needs: gate
@@ -155,9 +146,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - name: Checkout immutable release tag
+      - name: Checkout exact resolved release source
         shell: bash
-        run: git switch --detach "refs/tags/$RELEASE_REF"
+        env:
+          RELEASE_SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          tag_ref="refs/tags/$RELEASE_REF"
+          if git show-ref --verify --quiet "$tag_ref"; then
+            tag_sha="$(git rev-parse "$tag_ref^{}")"
+            test "$tag_sha" = "$RELEASE_SOURCE_SHA" || {
+              echo "::error::Existing tag source $tag_sha does not match gate source $RELEASE_SOURCE_SHA"
+              exit 1
+            }
+          fi
+          git switch --detach "$RELEASE_SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: dotway-agent/go.mod
@@ -203,7 +207,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [gate, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -213,9 +217,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - name: Checkout immutable release tag
+      - name: Checkout exact resolved release source
         shell: bash
-        run: git switch --detach "refs/tags/$RELEASE_REF"
+        env:
+          RELEASE_SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          tag_ref="refs/tags/$RELEASE_REF"
+          if git show-ref --verify --quiet "$tag_ref"; then
+            tag_sha="$(git rev-parse "$tag_ref^{}")"
+            test "$tag_sha" = "$RELEASE_SOURCE_SHA" || {
+              echo "::error::Existing tag source $tag_sha does not match gate source $RELEASE_SOURCE_SHA"
+              exit 1
+            }
+          fi
+          git switch --detach "$RELEASE_SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: dotway-*
@@ -320,6 +337,7 @@ jobs:
           draft: true
           prerelease: ${{ contains(env.RELEASE_REF, '-rc.') || contains(env.RELEASE_REF, '-dev') }}
           tag_name: ${{ env.RELEASE_REF }}
+          target_commitish: ${{ needs.gate.outputs.source_sha }}
           generate_release_notes: true
           body_path: release-notes.md
           fail_on_unmatched_files: true
@@ -331,6 +349,8 @@ jobs:
           RELEASE_ID: ${{ steps.draft_release.outputs.id }}
           GH_TOKEN: ${{ github.token }}
           PRERELEASE: ${{ contains(env.RELEASE_REF, '-rc.') || contains(env.RELEASE_REF, '-dev') }}
+          EXPECTED_SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+          EXPECTED_RELEASE_REF: ${{ env.RELEASE_REF }}
         run: |
           python3 - <<'PY'
           import json
@@ -390,5 +410,26 @@ jobs:
           final_assets = {asset["name"]: asset["size"] for asset in final.get("assets", [])}
           if final_assets != expected:
               raise SystemExit("immutable release asset set changed during publish")
-          print(f"IMMUTABLE_RELEASE_PUBLISHED id={release_id} assets={len(expected)}")
+
+          expected_source = os.environ["EXPECTED_SOURCE_SHA"]
+          release_ref = os.environ["EXPECTED_RELEASE_REF"]
+          ref_url = f"https://api.github.com/repos/{repo}/git/ref/tags/{release_ref}"
+          ref_req = urllib.request.Request(ref_url, headers=headers, method="GET")
+          with urllib.request.urlopen(ref_req, timeout=30) as response:
+              ref = json.load(response)
+          obj = ref["object"]
+          if obj["type"] == "tag":
+              tag_url = f"https://api.github.com/repos/{repo}/git/tags/{obj['sha']}"
+              tag_req = urllib.request.Request(tag_url, headers=headers, method="GET")
+              with urllib.request.urlopen(tag_req, timeout=30) as response:
+                  obj = json.load(response)["object"]
+          if obj.get("type") != "commit" or obj.get("sha") != expected_source:
+              raise SystemExit(
+                  f"published tag source mismatch: type={obj.get('type')} sha={obj.get('sha')} "
+                  f"expected={expected_source}"
+              )
+          print(
+              f"IMMUTABLE_RELEASE_PUBLISHED id={release_id} assets={len(expected)} "
+              f"source={expected_source}"
+          )
           PY

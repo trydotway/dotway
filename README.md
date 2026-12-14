@@ -1,5 +1,7 @@
 # Dotway Agent
 
+[**Download Dotway for Windows, macOS and Linux**](https://github.com/trydotway/dotway/releases) · [Portal](https://trydotway.com/portal/downloads)
+
 Dotway Agent is the public native client that runs on a user's own device and connects that device to Dotway.
 
 This repository is the public trust surface for device-side Dotway software. The hosted control plane, Portal, authentication, billing and internal deployment systems are not part of this repository.

@@ -7,3 +7,5 @@
 - Official artifacts must be built from the public tag/commit and accompanied by checksums, SBOM and provenance/attestation. Stable platform packages also require the applicable signing/notarization gate.
 - Never commit secrets. Security vulnerabilities should be reported through the private channel in SECURITY.md, not a public issue.
 - Forks/custom builds are welcome under BSD-3-Clause, but must not imply official Dotway endorsement.
+- Publish every RC and stable version to GitHub Releases with its platform downloads, checksums, SBOM and provenance. RCs are prereleases. Confirm the Latest label for the newest approved stable. A tag alone is incomplete.
+- Verify anonymous downloads for each OS and architecture, including macOS Intel and Apple Silicon. Keep the README and Portal download links aligned with that release.

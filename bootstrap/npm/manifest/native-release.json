@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "enabled": false,
-  "version": "2.0.0-rc.3",
+  "version": "2.0.0-rc.4",
   "channel": "rc",
   "sourceCommit": "",
   "allowedHosts": [
@@ -15,43 +15,43 @@
       "sha256": "",
       "size": 0,
       "format": "zip",
-      "entry": "dotway-agent-2.0.0-rc.3-windows-amd64.exe"
+      "entry": "dotway-agent-2.0.0-rc.4-windows-amd64.exe"
     },
     "windows-arm64": {
       "url": "",
       "sha256": "",
       "size": 0,
       "format": "zip",
-      "entry": "dotway-agent-2.0.0-rc.3-windows-arm64.exe"
+      "entry": "dotway-agent-2.0.0-rc.4-windows-arm64.exe"
     },
     "linux-amd64": {
       "url": "",
       "sha256": "",
       "size": 0,
       "format": "tar.gz",
-      "entry": "dotway-agent-2.0.0-rc.3-linux-amd64"
+      "entry": "dotway-agent-2.0.0-rc.4-linux-amd64"
     },
     "linux-arm64": {
       "url": "",
       "sha256": "",
       "size": 0,
       "format": "tar.gz",
-      "entry": "dotway-agent-2.0.0-rc.3-linux-arm64"
+      "entry": "dotway-agent-2.0.0-rc.4-linux-arm64"
     },
     "darwin-amd64": {
       "url": "",
       "sha256": "",
       "size": 0,
       "format": "tar.gz",
-      "entry": "dotway-agent-2.0.0-rc.3-darwin-amd64"
+      "entry": "dotway-agent-2.0.0-rc.4-darwin-amd64"
     },
     "darwin-arm64": {
       "url": "",
       "sha256": "",
       "size": 0,
       "format": "tar.gz",
-      "entry": "dotway-agent-2.0.0-rc.3-darwin-arm64"
+      "entry": "dotway-agent-2.0.0-rc.4-darwin-arm64"
     }
   },
-  "note": "Fail-closed until the public GitHub v2.0.0-rc.3 release assets are built, attested and their exact URL/size/SHA-256 values are pinned here."
+  "note": "Fail-closed until the public GitHub v2.0.0-rc.4 release assets are built, attested and their exact URL/size/SHA-256 values are pinned here."
 }

@@ -1,6 +1,6 @@
 {
   "name": "dotway",
-  "version": "2.0.0-rc.4",
+  "version": "2.0.0-rc.5",
   "description": "Verified one-shot installer for the native Dotway Agent",
   "license": "BSD-3-Clause",
   "type": "commonjs",

@@ -9,6 +9,17 @@ import (
 	"testing"
 )
 
+func TestListDirectoryEmptyDirectoryReturnsEmptyListing(t *testing.T) {
+	dir := t.TempDir()
+	result, err := listDirectory(context.Background(), map[string]any{"path": dir, "depth": 1})
+	if err != nil {
+		t.Fatalf("empty list_directory returned error: %v", err)
+	}
+	if got := extractText(result); got != "" {
+		t.Fatalf("empty list_directory=%q want empty text", got)
+	}
+}
+
 func TestListDirectoryDoesNotSilentlyTruncateNormalLargeTopLevel(t *testing.T) {
 	dir := t.TempDir()
 	for i := 0; i < 2105; i++ {

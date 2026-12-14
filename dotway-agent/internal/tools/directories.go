@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -62,7 +63,9 @@ func listDirectory(ctx context.Context, args map[string]any) (any, error) {
 		}
 		entries, err := f.ReadDir(limit + 1)
 		f.Close()
-		if err != nil && len(entries) == 0 {
+		// os.File.ReadDir(n>0) returns io.EOF when an empty directory has no
+		// entries. That is a successful empty listing, not an invalid request.
+		if err != nil && err != io.EOF && len(entries) == 0 {
 			return err
 		}
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })

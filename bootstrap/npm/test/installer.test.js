@@ -21,17 +21,17 @@ function fixtureManifest(overrides = {}) {
   return {
     schema: 1,
     enabled: true,
-    version: '2.0.0-rc.3',
+    version: '2.0.0-rc.4',
     channel: 'rc',
     sourceCommit: 'a'.repeat(40),
     allowedHosts: ['github.com'],
     artifacts: {
       'linux-amd64': {
-        url: 'https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.3/dotway-agent.tar.gz',
+        url: 'https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.4/dotway-agent.tar.gz',
         sha256: 'b'.repeat(64),
         size: 7,
         format: 'tar.gz',
-        entry: 'dotway-agent-2.0.0-rc.3-linux-amd64'
+        entry: 'dotway-agent-2.0.0-rc.4-linux-amd64'
       }
     },
     ...overrides
@@ -70,7 +70,7 @@ test('prepareNativeAgent downloads with exact pinned size/hash and stages only e
     extractFn: (_platform, _archive, destination, artifact) => {
       fs.mkdirSync(destination, { recursive: true });
       const output = path.join(destination, artifact.entry);
-      fs.writeFileSync(output, '#!/bin/sh\necho dotway-agent 2.0.0-rc.3\n', { mode: 0o755 });
+      fs.writeFileSync(output, '#!/bin/sh\necho dotway-agent 2.0.0-rc.4\n', { mode: 0o755 });
       return output;
     }
   });
@@ -78,7 +78,7 @@ test('prepareNativeAgent downloads with exact pinned size/hash and stages only e
   assert.equal(seen.url, manifest.artifacts['linux-amd64'].url);
   assert.equal(seen.options.expectedSha256, 'b'.repeat(64));
   assert.equal(seen.options.expectedSize, 7);
-  assert.equal(prepared.version, '2.0.0-rc.3');
+  assert.equal(prepared.version, '2.0.0-rc.4');
   assert.equal(prepared.sourceCommit, 'a'.repeat(40));
   assert.equal(prepared.trust, 'pinned-public-github-release');
   assert.equal(fs.existsSync(prepared.output), true);

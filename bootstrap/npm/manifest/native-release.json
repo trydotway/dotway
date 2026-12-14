@@ -1,9 +1,9 @@
 {
   "schema": 1,
-  "enabled": false,
+  "enabled": true,
   "version": "2.0.0-rc.4",
   "channel": "rc",
-  "sourceCommit": "",
+  "sourceCommit": "22791127ce591e8a0c4e36e347b6cd11a66b4aaf",
   "allowedHosts": [
     "github.com",
     "release-assets.githubusercontent.com",
@@ -11,47 +11,47 @@
   ],
   "artifacts": {
     "windows-amd64": {
-      "url": "",
-      "sha256": "",
-      "size": 0,
+      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.4/dotway-agent-2.0.0-rc.4-windows-amd64.exe.zip",
+      "sha256": "863d307b57dd98a19f74faeeb1d35e17845c806ea058d8ce71d0799e8f65c64f",
+      "size": 11870056,
       "format": "zip",
       "entry": "dotway-agent-2.0.0-rc.4-windows-amd64.exe"
     },
     "windows-arm64": {
-      "url": "",
-      "sha256": "",
-      "size": 0,
+      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.4/dotway-agent-2.0.0-rc.4-windows-arm64.exe.zip",
+      "sha256": "89e7b5e1ec9394f81715f5c2df4b620cab0b886ecc8b5466254ee36bf81d0479",
+      "size": 10967044,
       "format": "zip",
       "entry": "dotway-agent-2.0.0-rc.4-windows-arm64.exe"
     },
     "linux-amd64": {
-      "url": "",
-      "sha256": "",
-      "size": 0,
+      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.4/dotway-agent-2.0.0-rc.4-linux-amd64.tar.gz",
+      "sha256": "ae2fcdf7658298979cc9d5c7152b6946e3cd13b8c731b5cc568fc752499ca1b9",
+      "size": 11950206,
       "format": "tar.gz",
       "entry": "dotway-agent-2.0.0-rc.4-linux-amd64"
     },
     "linux-arm64": {
-      "url": "",
-      "sha256": "",
-      "size": 0,
+      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.4/dotway-agent-2.0.0-rc.4-linux-arm64.tar.gz",
+      "sha256": "291880f3275c3c9bd6acfdca72ea4dd017976c87148d9a1482e7842997341f06",
+      "size": 11122968,
       "format": "tar.gz",
       "entry": "dotway-agent-2.0.0-rc.4-linux-arm64"
     },
     "darwin-amd64": {
-      "url": "",
-      "sha256": "",
-      "size": 0,
+      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.4/dotway-agent-2.0.0-rc.4-darwin-amd64.tar.gz",
+      "sha256": "facb9fd63f19714098247712ef1ee534c7a5cb8e2b2732b83360e8e670e30e75",
+      "size": 11890367,
       "format": "tar.gz",
       "entry": "dotway-agent-2.0.0-rc.4-darwin-amd64"
     },
     "darwin-arm64": {
-      "url": "",
-      "sha256": "",
-      "size": 0,
+      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.4/dotway-agent-2.0.0-rc.4-darwin-arm64.tar.gz",
+      "sha256": "ba8d770d43bb1e75ee61dba02f61e56d7dced098e70547dac0e9813b006d9900",
+      "size": 11307807,
       "format": "tar.gz",
       "entry": "dotway-agent-2.0.0-rc.4-darwin-arm64"
     }
   },
-  "note": "Fail-closed until the public GitHub v2.0.0-rc.4 release assets are built, attested and their exact URL/size/SHA-256 values are pinned here."
+  "note": "Pinned to immutable GitHub prerelease v2.0.0-rc.4 after exact asset/hash/Sigstore/SBOM verification; approved for RC bootstrap only, not stable."
 }

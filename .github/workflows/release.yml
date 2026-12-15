@@ -223,7 +223,7 @@ jobs:
           - runner: ubuntu-24.04
             group: pc
             targets: windows-amd64,linux-amd64
-          - runner: macos-15-intel
+          - runner: macos-26-intel
             group: mac
             targets: darwin-amd64,darwin-arm64
     runs-on: ${{ matrix.runner }}

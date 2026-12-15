@@ -1,14 +1,21 @@
 # Dotway Desktop and Agent
 
-**[v2.0.0-rc.5 · Pre-release](https://github.com/trydotway/dotway/releases/tag/v2.0.0-rc.5)** · [All releases](https://github.com/trydotway/dotway/releases) · [Portal downloads](https://trydotway.com/portal/downloads) · [SHA-256 checksums](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/SHA256SUMS)
+**[v2.0.0-rc.6 · Pre-release](https://github.com/trydotway/dotway/releases/tag/v2.0.0-rc.6)** · [All releases](https://github.com/trydotway/dotway/releases) · [Portal downloads](https://trydotway.com/portal/downloads) · [SHA-256 checksums](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/SHA256SUMS)
 
-Download the command-line Agent for your processor. This release candidate is for testing. Windows executables are unsigned and macOS executables are not notarized.
+**Dotway Desktop** includes the Agent. Install the app and use the connection switch. For terminal access alone, choose the Agent CLI archive.
 
-| System | Intel / AMD | Arm64 |
+This release candidate connects to production. It is intended for testing. Windows packages are unsigned and macOS apps are not notarized.
+
+| System | Desktop | Agent CLI |
 | --- | --- | --- |
-| Windows | [x64](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/dotway-agent-2.0.0-rc.5-windows-amd64.exe.zip) | [Arm64](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/dotway-agent-2.0.0-rc.5-windows-arm64.exe.zip) |
-| macOS | [Intel](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/dotway-agent-2.0.0-rc.5-darwin-amd64.tar.gz) | [Apple silicon](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/dotway-agent-2.0.0-rc.5-darwin-arm64.tar.gz) |
-| Linux | [x64](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/dotway-agent-2.0.0-rc.5-linux-amd64.tar.gz) | [Arm64](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/dotway-agent-2.0.0-rc.5-linux-arm64.tar.gz) |
+| Windows x64 | [Setup EXE](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-2.0.0-rc.6-windows-amd64-setup.exe) | [ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-agent-2.0.0-rc.6-windows-amd64.exe.zip) |
+| Windows Arm64 | — | [ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-agent-2.0.0-rc.6-windows-arm64.exe.zip) |
+| macOS Apple silicon | [App ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-2.0.0-rc.6-darwin-arm64-app.zip) | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-agent-2.0.0-rc.6-darwin-arm64.tar.gz) |
+| macOS Intel | [App ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-2.0.0-rc.6-darwin-amd64-app.zip) | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-agent-2.0.0-rc.6-darwin-amd64.tar.gz) |
+| Linux x64 | [DEB](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-2.0.0-rc.6-linux-amd64.deb) | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-agent-2.0.0-rc.6-linux-amd64.tar.gz) |
+| Linux Arm64 | — | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-agent-2.0.0-rc.6-linux-arm64.tar.gz) |
+
+### Agent CLI setup
 
 Verify the archive, extract it and rename the executable to `dotway-agent` (`dotway-agent.exe` on Windows). Add its folder to your PATH. Run `dotway-agent version` to check the installation, then follow Add Device in the Portal.
 

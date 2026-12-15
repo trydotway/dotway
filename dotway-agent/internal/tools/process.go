@@ -410,7 +410,7 @@ func processResult(s *processSession, page outputPage, initial bool) any {
 	}
 	fmt.Fprintf(&b, "\n\nProcess %d is %s", s.PID, state)
 	structured := map[string]any{
-		"session_pid": s.PID, "output_contract_version": "013.1", "output_encoding": "utf8_text", "session_retained": true,
+		"session_pid": s.PID, "output_contract_version": "013.1", "output_encoding": "utf8_text", "session_retained": true, "process_state": state,
 		"initial_output_truncated": page.Evicted || page.RemainingLines > 0 || page.Fragment,
 		"continuation":             map[string]any{"tool": "read_process_output", "arguments": map[string]any{"pid": s.PID, "offset": 0}},
 		"output_retention":         map[string]any{"unit": "lines", "retained_from_line": page.EvictedLines, "evicted_lines": page.EvictedLines, "total_lines": page.TotalLines, "returned_lines": page.ReturnedLines, "remaining_lines": page.RemainingLines, "supports_absolute_offset": true, "supports_tail_offset": true, "next_byte_offset": page.NextByte, "line_fragment": page.Fragment, "output_evicted": page.Evicted},

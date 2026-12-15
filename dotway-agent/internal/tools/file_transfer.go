@@ -76,7 +76,7 @@ func (t *FileTransfers) Handle(ctx context.Context, actor, job string, args map[
 	key := actor + "\x00" + job
 	op, _ := args["op"].(string)
 	if op == "probe" {
-		return map[string]any{"capability": "file-transfer-v1", "max_chunk_bytes": TransferChunkSize, "max_size_bytes": TransferSizeLimit}, nil
+		return map[string]any{"capability": "file-transfer-v1", "max_chunk_bytes": TransferChunkSize, "max_size_bytes": TransferSizeLimit, "variable_read_chunk": true}, nil
 	}
 	if op == "abort" {
 		t.remove(key)
@@ -126,7 +126,12 @@ func (t *FileTransfers) Handle(ctx context.Context, actor, job string, args map[
 		if f == nil {
 			return nil, errors.New("transfer session unavailable")
 		}
-		return f.step(ctx, op, args)
+		result, err := f.step(ctx, op, args)
+		// Release handles immediately after a confirmed terminal operation.
+		if err == nil && (op == "finish_source" || op == "commit") {
+			t.remove(key)
+		}
+		return result, err
 	default:
 		return nil, errors.New("unknown transfer operation")
 	}
@@ -207,7 +212,15 @@ func (f *transferFile) step(ctx context.Context, op string, args map[string]any)
 	}
 	switch op {
 	case "read":
-		n := min(f.size-f.offset, TransferChunkSize)
+		limit := int64(TransferChunkSize)
+		if value, exists := args["max_bytes"]; exists {
+			requested, ok := value.(float64)
+			if !ok || requested < 1 || requested > TransferChunkSize || requested != float64(int64(requested)) {
+				return nil, errors.New("invalid transfer read limit")
+			}
+			limit = int64(requested)
+		}
+		n := min(f.size-f.offset, limit)
 		if n <= 0 {
 			return nil, errors.New("transfer source exhausted")
 		}

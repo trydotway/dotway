@@ -39,6 +39,8 @@ type UIPreferences struct {
 	ViewMode                  ViewMode   `json:"viewMode"`
 	Theme                     Theme      `json:"theme"`
 	AdvancedViewEnabled       bool       `json:"advancedViewEnabled"`
+	LaunchAtLogin             bool       `json:"launchAtLogin"`
+	ShowWindowOnStartup       bool       `json:"showWindowOnStartup"`
 	CheckUpdatesAutomatically bool       `json:"checkUpdatesAutomatically"`
 	UpdateChannel             string     `json:"updateChannel"`
 	ScopeDefaults             [24]string `json:"scopeDefaults,omitzero"`
@@ -50,6 +52,8 @@ type UIPreferenceChanges struct {
 	ViewMode                  *ViewMode `json:"viewMode,omitempty"`
 	Theme                     *Theme    `json:"theme,omitempty"`
 	AdvancedViewEnabled       *bool     `json:"advancedViewEnabled,omitempty"`
+	LaunchAtLogin             *bool     `json:"launchAtLogin,omitempty"`
+	ShowWindowOnStartup       *bool     `json:"showWindowOnStartup,omitempty"`
 	CheckUpdatesAutomatically *bool     `json:"checkUpdatesAutomatically,omitempty"`
 	UpdateChannel             *string   `json:"updateChannel,omitempty"`
 }
@@ -60,6 +64,8 @@ func defaultPreferences() UIPreferences {
 		ViewMode:                  ViewModeDefault,
 		Theme:                     ThemeSystem,
 		AdvancedViewEnabled:       true,
+		LaunchAtLogin:             true,
+		ShowWindowOnStartup:       false,
 		CheckUpdatesAutomatically: true,
 		UpdateChannel:             "stable",
 	}
@@ -69,7 +75,7 @@ func validatePreferences(p UIPreferences) (UIPreferences, error) {
 	if p.Language == "" {
 		p.Language = "en-US"
 	}
-	if p.Language != "en-US" {
+	if p.Language != "en-US" && p.Language != "vi-VN" {
 		return UIPreferences{}, fmt.Errorf("unsupported language %q", p.Language)
 	}
 	if !p.ViewMode.valid() {
@@ -78,8 +84,12 @@ func validatePreferences(p UIPreferences) (UIPreferences, error) {
 	if !p.Theme.valid() {
 		return UIPreferences{}, fmt.Errorf("unsupported theme %q", p.Theme)
 	}
+	// Migrate the former QA channel without changing the user's update choice.
+	if p.UpdateChannel == "qa" {
+		p.UpdateChannel = "rc"
+	}
 	switch p.UpdateChannel {
-	case "stable", "qa":
+	case "stable", "rc":
 	default:
 		return UIPreferences{}, fmt.Errorf("unsupported update channel %q", p.UpdateChannel)
 	}
@@ -133,6 +143,12 @@ func (s *PreferenceStore) Update(changes UIPreferenceChanges) (bool, error) {
 	if changes.AdvancedViewEnabled != nil {
 		next.AdvancedViewEnabled = *changes.AdvancedViewEnabled
 	}
+	if changes.LaunchAtLogin != nil {
+		next.LaunchAtLogin = *changes.LaunchAtLogin
+	}
+	if changes.ShowWindowOnStartup != nil {
+		next.ShowWindowOnStartup = *changes.ShowWindowOnStartup
+	}
 	if changes.CheckUpdatesAutomatically != nil {
 		next.CheckUpdatesAutomatically = *changes.CheckUpdatesAutomatically
 	}
@@ -158,7 +174,8 @@ func (s *PreferenceStore) load() error {
 		}
 		return fmt.Errorf("read preferences: %w", err)
 	}
-	var p UIPreferences
+	// Overlay persisted fields on defaults so new preferences migrate safely.
+	p := defaultPreferences()
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return fmt.Errorf("decode preferences: %w", err)
 	}

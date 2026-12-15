@@ -6,6 +6,7 @@ import type {
   UIPreferences,
 } from "../bindings/dotway.dev/desktop";
 import "./style.css";
+import { translate, supportedLanguages } from "./i18n";
 
 const params = new URLSearchParams(globalThis.location.search);
 const windowKind = params.get("window") ?? "main";
@@ -85,6 +86,8 @@ if (windowKind === "settings") {
 
 async function renderMain() {
   let prefs = await UIService.GetPreferences();
+  const t = (text: string) => translate(prefs.language, text);
+  document.documentElement.lang = prefs.language;
   applyTheme(prefs.theme);
   let snapshot = await UIService.Snapshot();
   let sendingIntent = false;
@@ -111,26 +114,26 @@ async function renderMain() {
         <div class="main-header">
           <div class="view-indicator" aria-live="polite">
             ${icons.defaultView}
-            <span id="view-label">Default View</span>
+            <span id="view-label">${t("Default View")}</span>
           </div>
           <div class="menu-anchor">
             <button id="more-button" class="icon-button more-button" type="button" aria-haspopup="menu" aria-expanded="false">
               <span aria-hidden="true">${icons.more}</span>
-              <i class="status-dot" aria-hidden="true"></i>
+              <i class="status-dot" aria-hidden="true" hidden></i>
             </button>
             <div id="more-menu" class="overflow-menu" role="menu" hidden>
               <button type="button" data-menu="update" role="menuitem">
-                <span class="menu-icon accent">${icons.update}</span><span>Update</span>
+                <span class="menu-icon accent">${icons.update}</span><span>${t("Update")}</span>
               </button>
               <button type="button" data-menu="settings" role="menuitem">
-                <span class="menu-icon">${icons.settings}</span><span>Settings…</span><kbd>Ctrl+,</kbd>
+                <span class="menu-icon">${icons.settings}</span><span>${t("Settings…")}</span><kbd>Ctrl+,</kbd>
               </button>
               <div class="menu-separator"></div>
               <button type="button" data-menu="default" role="menuitemradio">
-                <span class="menu-icon">${icons.defaultView}</span><span>Default View</span><b class="menu-check" data-check="default"></b>
+                <span class="menu-icon">${icons.defaultView}</span><span>${t("Default View")}</span><b class="menu-check" data-check="default"></b>
               </button>
               <button type="button" data-menu="advanced" role="menuitemradio">
-                <span class="menu-icon">${icons.advancedView}</span><span>Advanced View</span><b class="menu-check" data-check="advanced"></b>
+                <span class="menu-icon">${icons.advancedView}</span><span>${t("Advanced View")}</span><b class="menu-check" data-check="advanced"></b>
               </button>
             </div>
           </div>
@@ -141,19 +144,19 @@ async function renderMain() {
             <button id="connection-switch" class="connection-switch" type="button" role="switch" aria-checked="false">
               <span class="switch-thumb"></span>
             </button>
-            <div id="connection-state" class="connection-state">Checking…</div>
+            <div id="connection-state" class="connection-state">${t("Checking…")}</div>
             <div id="device-meta" class="device-meta"></div>
             <div id="connection-detail" class="connection-detail"></div>
             <div id="connection-attention" class="connection-attention" hidden></div>
           </section>
 
-          <section class="log-pane" aria-label="Activity log">
+          <section class="log-pane" aria-label="${t("Activity log")}">
             <header>
               <span class="terminal-glyph">${icon("terminal-2")}</span>
-              <strong>Activity</strong>
-              <span class="safe-badge">Private</span>
+              <strong>${t("Activity")}</strong>
+              <span class="safe-badge">${t("Private")}</span>
             </header>
-            <pre id="activity-log">Loading safe activity…</pre>
+            <pre id="activity-log">${t("Loading safe activity…")}</pre>
           </section>
         </div>
       </section>
@@ -165,6 +168,12 @@ async function renderMain() {
   const switchButton = document.querySelector<HTMLButtonElement>("#connection-switch")!;
   const moreButton = document.querySelector<HTMLButtonElement>("#more-button")!;
   const menu = document.querySelector<HTMLDivElement>("#more-menu")!;
+  const refreshUpdateBadge = async () => {
+    const status = await UIService.GetUpdateStatus();
+    const dot = moreButton.querySelector<HTMLElement>(".status-dot")!;
+    dot.hidden = !status.available;
+    moreButton.title = status.available ? `${t("Update available")} · ${status.latestVersion}` : "";
+  };
 
   const applySnapshot = (next: AppSnapshot) => {
     snapshot = next;
@@ -177,11 +186,11 @@ async function renderMain() {
     switchButton.setAttribute("aria-busy", String(pending));
     switchButton.setAttribute(
       "aria-label",
-      wanted ? "Disconnect Dotway" : next.enrolled ? "Connect Dotway" : "Enroll and connect Dotway",
+      t(wanted ? "Disconnect Dotway" : next.enrolled ? "Connect Dotway" : "Enroll and connect Dotway"),
     );
-    setText("#connection-state", intendedOn === null ? next.state : intendedOn ? "Connecting…" : "Disconnecting…");
+    setText("#connection-state", t(intendedOn === null ? next.state : intendedOn ? "Connecting…" : "Disconnecting…"));
     setText("#device-meta", [next.deviceName, next.environment].filter(Boolean).join(" · "));
-    setText("#connection-detail", next.detail || (connected ? "Securely connected and ready" : ""));
+    setText("#connection-detail", next.detail || (connected ? t("Securely connected and ready") : ""));
     const attention = document.querySelector<HTMLElement>("#connection-attention")!;
     if (next.attention) {
       attention.hidden = false;
@@ -194,7 +203,7 @@ async function renderMain() {
 
   const syncViewControls = () => {
     surface.dataset.view = prefs.viewMode;
-    setText("#view-label", prefs.viewMode === ViewMode.ViewModeAdvanced ? "Advanced View" : "Default View");
+    setText("#view-label", t(prefs.viewMode === ViewMode.ViewModeAdvanced ? "Advanced View" : "Default View"));
     const checks = document.querySelectorAll<HTMLElement>("[data-check]");
     checks.forEach((check) => {
       check.innerHTML = check.dataset.check === prefs.viewMode ? icons.check : "";
@@ -209,12 +218,12 @@ async function renderMain() {
   const setViewMode = async (mode: ViewMode) => {
     if (prefs.viewMode === mode) return;
     try {
-      prefs = { ...prefs, viewMode: mode, advancedViewEnabled: true };
-      await UIService.SavePreferences(prefs);
+      await UIService.SavePreferences({ viewMode: mode, advancedViewEnabled: true });
+      prefs = await UIService.GetPreferences();
       syncViewControls();
     } catch (error) {
       console.error("change view mode", error);
-      showToast("Could not change the view.", "error");
+      showToast(t("Could not change the view."), "error");
     }
   };
 
@@ -245,7 +254,7 @@ async function renderMain() {
       if (fetchVersion === refreshVersion && requestedAt === intentVersion && maySettleIntent) {
         intendedOn = null;
         applySnapshot(snapshot);
-        showToast("Could not verify the connection state. Try again or open Diagnostics.", "error");
+        showToast(t("Could not verify the connection state. Try again or open Diagnostics."), "error");
       }
     } finally {
       refreshInFlight = false;
@@ -284,16 +293,16 @@ async function renderMain() {
     try {
       const safeActivity = localizeActivityLog(await UIService.ActivityLog());
       const system = [
-        `Status   ${snapshot.state}`,
-        `Device   ${snapshot.deviceName} · ${snapshot.environment}`,
-        `Agent    ${snapshot.serviceRunning ? "Running" : "Stopped"}`,
-        `Updated  ${formatLocalDateTime(new Date())}`,
+        `${t("Status")}   ${t(snapshot.state)}`,
+        `${t("Device")}   ${snapshot.deviceName} · ${snapshot.environment}`,
+        `${t("Agent")}    ${t(snapshot.serviceRunning ? "Running" : "Stopped")}`,
+        `${t("Updated")}  ${formatLocalDateTime(new Date())}`,
         "",
         safeActivity,
       ];
       target.textContent = system.join("\n");
     } catch (error) {
-      target.textContent = "Activity is unavailable. Open Diagnostics for details.";
+      target.textContent = t("Activity is unavailable. Open Diagnostics for details.");
     }
   };
 
@@ -358,11 +367,16 @@ async function renderMain() {
     if (result?.message) showToast(result.message, result.ok ? "info" : "error");
     void refresh();
   });
+  Events.On("dotway:update-status", () => void refreshUpdateBadge());
   Events.On("dotway:preferences-changed", async () => {
+    const previousLanguage = prefs.language;
     prefs = await UIService.GetPreferences();
+    if (previousLanguage !== prefs.language) { globalThis.location.reload(); return; }
     applyTheme(prefs.theme);
     syncViewControls();
+    void refreshUpdateBadge();
   });
+  void refreshUpdateBadge();
 
   applySnapshot(snapshot);
   syncViewControls();
@@ -371,8 +385,11 @@ async function renderMain() {
 
 async function renderSettings() {
   let prefs = await UIService.GetPreferences();
+  const t = (text: string) => translate(prefs.language, text);
+  document.documentElement.lang = prefs.language;
   applyTheme(prefs.theme);
   let settingsState = await UIService.SettingsState();
+  let updateStatus = await UIService.GetUpdateStatus();
   let snapshot = await UIService.DetailedSnapshot();
   let selectedTab = params.get("tab") ?? "general";
   const allowedTabs = new Set([
@@ -381,12 +398,12 @@ async function renderSettings() {
   if (!allowedTabs.has(selectedTab)) selectedTab = "general";
 
   const tabs = [
-    ["general", "settings", "General"],
-    ["connection", "plug-connected", "Connection"],
-    ["privacy", "shield-lock", "Privacy"],
-    ["updates", "download", "Updates"],
-    ["diagnostics", "activity", "Diagnostics"],
-    ["about", "info-circle", "About"],
+    ["general", "settings", t("General")],
+    ["connection", "plug-connected", t("Connection")],
+    ["privacy", "shield-lock", t("Privacy")],
+    ["updates", "download", t("Updates")],
+    ["diagnostics", "activity", t("Diagnostics")],
+    ["about", "info-circle", t("About")],
   ];
 
   app.innerHTML = `
@@ -394,11 +411,11 @@ async function renderSettings() {
       <header class="app-titlebar">
         <div class="title-brand">
           <img src="/dotway-logo.png" alt="" />
-          <span>Dotway Settings</span>
+          <span>${t("Dotway Settings")}</span>
         </div>
       </header>
       <div class="settings-layout">
-        <nav class="settings-nav" aria-label="Settings sections">
+        <nav class="settings-nav" aria-label="${t("Settings sections")}">
           ${tabs.map(([id, iconName, label]) => `
             <button type="button" data-tab="${id}" class="${id === selectedTab ? "active" : ""}">
               <span class="nav-icon">${icon(iconName)}</span><span>${label}</span>
@@ -413,10 +430,15 @@ async function renderSettings() {
 
   const content = document.querySelector<HTMLElement>("#settings-content")!;
 
-  const savePrefs = async (next: UIPreferences) => {
-    prefs = next;
-    await UIService.SavePreferences(next);
-    applyTheme(next.theme);
+  const savePrefs = async (next: Partial<UIPreferences>) => {
+    try {
+      await UIService.SavePreferences(next);
+      prefs = await UIService.GetPreferences();
+      applyTheme(prefs.theme);
+    } catch (error) {
+      showToast(t("Could not save preferences."), "error");
+      prefs = await UIService.GetPreferences();
+    }
   };
 
   const renderTab = () => {
@@ -451,11 +473,11 @@ async function renderSettings() {
   };
 
   const infoTip = (text: string) => text ? `
-    <span class="info-tip" role="img" aria-label="${escapeHTML(text)}" title="${escapeHTML(text)}">${icon("info-circle")}</span>` : "";
+    <span class="info-tip" role="img" aria-label="${escapeHTML(t(text))}" title="${escapeHTML(t(text))}">${icon("info-circle")}</span>` : "";
 
   const settingToggle = (id: string, label: string, description: string, checked: boolean, tooltip = "") => `
     <label class="setting-row toggle-row" for="${id}">
-      <span><strong>${label}</strong><small>${description}${infoTip(tooltip)}</small></span>
+      <span><strong>${t(label)}</strong><small>${t(description)}${infoTip(tooltip)}</small></span>
       <input id="${id}" type="checkbox" ${checked ? "checked" : ""} />
       <i class="toggle-ui" aria-hidden="true"></i>
     </label>
@@ -463,8 +485,8 @@ async function renderSettings() {
 
   const sectionHeader = (name: string, description = "") => `
     <header class="settings-section-header">
-      <span>${name.toUpperCase()}</span>
-      ${description ? `<p>${description}</p>` : ""}
+      <span>${t(name).toUpperCase()}</span>
+      ${description ? `<p>${t(description)}</p>` : ""}
     </header>
   `;
 
@@ -472,30 +494,24 @@ async function renderSettings() {
     return `
       ${sectionHeader("General")}
       <div class="setting-row">
-        <span><strong>Theme</strong><small>Applies to every Dotway window.${infoTip("System follows your operating-system appearance. Light and Dark override it for both the main window and Settings.")}</small></span>
-        <select id="theme">
-          <option value="system" ${prefs.theme === Theme.ThemeSystem ? "selected" : ""}>System</option>
-          <option value="dark" ${prefs.theme === Theme.ThemeDark ? "selected" : ""}>Dark</option>
-          <option value="light" ${prefs.theme === Theme.ThemeLight ? "selected" : ""}>Light</option>
+        <span><strong>${t("Display Language")}</strong><small>${t("Choose the language for the Dotway interface.")}</small></span>
+        <select id="language">
+          ${supportedLanguages.map(lang => `<option value="${lang.code}" ${prefs.language === lang.code ? "selected" : ""}>${lang.label}</option>`).join("")}
         </select>
       </div>
-      <div class="settings-divider"></div>
-      ${settingToggle("launch-login", "Open at login", "Show Dotway after sign-in.", settingsState.launchAtLogin, "This controls the desktop window. It does not change the connection switch.")}
-      ${settingToggle("connect-startup", "Connect at login", "Start the background Agent after sign-in.", settingsState.connectOnStartup, "Turning this off keeps pairing but preserves the stopped state after the next login.")}
-      ${settingToggle("auto-updates", "Check for updates", "Notify when a verified build is available.", prefs.checkUpdatesAutomatically)}
-      <div class="settings-divider"></div>
       <div class="setting-row">
-        <span><strong>Update channel</strong><small>Stable is recommended.${infoTip("QA receives pre-release builds for acceptance testing.")}</small></span>
-        <select id="channel">
-          <option value="stable" ${prefs.updateChannel === "stable" ? "selected" : ""}>Stable</option>
-          <option value="qa" ${prefs.updateChannel === "qa" ? "selected" : ""}>QA</option>
+        <span><strong>${t("Theme")}</strong><small>${t("Choose light or dark, or follow your system appearance.")}</small></span>
+        <select id="theme">
+          <option value="system" ${prefs.theme === Theme.ThemeSystem ? "selected" : ""}>${t("System")}</option>
+          <option value="light" ${prefs.theme === Theme.ThemeLight ? "selected" : ""}>${t("Light")}</option>
+          <option value="dark" ${prefs.theme === Theme.ThemeDark ? "selected" : ""}>${t("Dark")}</option>
         </select>
       </div>
-      <div class="settings-actions">
-        <button id="open-logs" class="secondary-button icon-label" type="button">${icon("folder-open")}<span>Open logs</span></button>
-        <button id="export-diagnostics" class="secondary-button icon-label" type="button">${icon("file-export")}<span>Export diagnostics</span></button>
-      </div>
-      <p class="settings-footnote">Device approval and tool access remain managed by Dotway Core and the Portal.</p>
+      <div class="settings-divider"></div>
+      ${settingToggle("launch-login", "Launch Dotway at login", "Start the desktop interface at login, independently of the Agent.", settingsState.launchAtLogin)}
+      ${settingToggle("connect-startup", "Connect on Startup", "Start the background Agent when its service starts.", settingsState.connectOnStartup, "Turning this off keeps pairing but preserves the stopped state after the next login.")}
+      ${settingToggle("show-window", "Show window after startup", "When off, Dotway stays in the system tray or menu bar.", prefs.showWindowOnStartup)}
+      <p class="settings-footnote">${t("Device approval and tool access remain managed by Dotway Core and the Portal.")}</p>
     `;
   }
 
@@ -503,15 +519,15 @@ async function renderSettings() {
     return `
       ${sectionHeader("Connection")}
       <div class="info-card">
-        <div><span>Status</span><strong>${escapeHTML(snapshot.state)}</strong></div>
-        <div><span>Device</span><strong>${escapeHTML(snapshot.deviceName)}</strong></div>
-        <div><span>Environment</span><strong>${escapeHTML(snapshot.environment)}</strong></div>
-        <div><span>Enrollment</span><strong>${snapshot.enrolled ? "Enrolled" : "Not enrolled"}</strong></div>
+        <div><span>${t("Status")}</span><strong>${escapeHTML(t(snapshot.state))}</strong></div>
+        <div><span>${t("Device")}</span><strong>${escapeHTML(snapshot.deviceName)}</strong></div>
+        <div><span>${t("Environment")}</span><strong>${escapeHTML(snapshot.environment)}</strong></div>
+        <div><span>${t("Enrollment")}</span><strong>${t(snapshot.enrolled ? "Enrolled" : "Not enrolled")}</strong></div>
       </div>
       <p class="body-copy">${escapeHTML(snapshot.detail)}</p>
       <div class="settings-actions">
-        <button id="open-portal" class="primary-button small icon-label" type="button">${icon("external-link")}<span>Open Portal</span></button>
-        <button id="logout-profile" class="secondary-button icon-label" type="button">${icon("logout")}<span>Log out</span></button>
+        <button id="open-portal" class="primary-button small icon-label" type="button">${icon("external-link")}<span>${t("Open Portal")}</span></button>
+        <button id="logout-profile" class="secondary-button icon-label" type="button">${icon("logout")}<span>${t("Log out")}</span></button>
       </div>
     `;
   }
@@ -522,28 +538,40 @@ async function renderSettings() {
       ${settingToggle("computer-use", "Computer Use on this computer", "Local kill switch: off blocks screen and input tools here, even when the Portal allows them.", settingsState.computerUseEnabled, "The device owner turns Computer Use on for this device in the Dotway Portal; this switch can only block it locally. OS screen and input consent still applies.")}
       <div class="settings-divider"></div>
       <div class="permission-list compact-permissions">
-        <div><strong>Device approval</strong><span>Owned and approved in Portal.</span></div>
-        <div><strong>Computer Use</strong><span>Turned on per device by its owner in Portal.</span></div>
-        <div><strong>OS consent</strong><span>Screen and input permissions stay under the operating system.</span></div>
+        <div><strong>${t("Device approval")}</strong><span>${t("Owned and approved in Portal.")}</span></div>
+        <div><strong>${t("Computer Use")}</strong><span>${t("Turned on per device by its owner in Portal.")}</span></div>
+        <div><strong>${t("OS consent")}</strong><span>${t("Screen and input permissions stay under the operating system.")}</span></div>
       </div>
-      <p class="settings-footnote">Stopping the Agent keeps pairing and device identity.</p>
+      <p class="settings-footnote">${t("Stopping the Agent keeps pairing and device identity.")}</p>
     `;
   }
 
   function updateSettings() {
+    const state = updateStatus;
+    const message = state.error ? t(state.error) : state.available ? t("A new release is available") : state.checkedAt ? t("No newer eligible release found") : t("Not checked yet");
     return `
       ${sectionHeader("Updates")}
-      ${settingToggle("updates-auto", "Automatic checks", "Notify when a verified build is available.", prefs.checkUpdatesAutomatically, "Dotway never installs an unsigned or unverified package.")}
+      ${settingToggle("updates-auto", "Automatic checks", "Check periodically for new official releases.", prefs.checkUpdatesAutomatically)}
       <div class="setting-row">
-        <span><strong>Channel</strong><small>Stable is recommended.</small></span>
+        <span><strong>${t("Channel")}</strong><small>${t("Stable is recommended.")}</small></span>
         <select id="updates-channel">
-          <option value="stable" ${prefs.updateChannel === "stable" ? "selected" : ""}>Stable</option>
-          <option value="qa" ${prefs.updateChannel === "qa" ? "selected" : ""}>QA</option>
+          <option value="stable" ${prefs.updateChannel === "stable" ? "selected" : ""}>${t("Stable")}</option>
+          <option value="rc" ${prefs.updateChannel === "rc" ? "selected" : ""}>${t("Release Candidate")}</option>
         </select>
+      </div>
+      <div class="info-card">
+        <div><span>${t("Current version")}</span><strong>${escapeHTML(state.currentVersion)}</strong></div>
+        <div><span>${t("Latest eligible release")}</span><strong>${escapeHTML(state.latestVersion || "—")}</strong></div>
+        <div><span>${t("Last checked")}</span><strong>${state.checkedAt ? escapeHTML(formatLocalDateTime(new Date(state.checkedAt))) : t("Not checked yet")}</strong></div>
+      </div>
+      <p class="body-copy">${escapeHTML(message)}</p>
+      <div class="settings-actions">
+        <button id="check-updates" class="secondary-button icon-label" type="button">${icon("refresh")}<span>${t("Check for updates")}</span></button>
+        <button id="open-releases" class="primary-button small icon-label" type="button">${icon("external-link")}<span>${t(state.available ? "View release and download" : "Open GitHub Releases")}</span></button>
       </div>
       <div class="notice-card compact-notice">
         ${icon("shield-lock")}
-        <div><strong>Verified packages only</strong><p>Unsigned updates are never activated.</p></div>
+        <div><strong>${t("Verified packages only")}</strong><p>${t("Release discovery does not verify the installer. Check the signed checksum before installation.")}</p></div>
       </div>
     `;
   }
@@ -552,19 +580,19 @@ async function renderSettings() {
     return `
       ${sectionHeader("Diagnostics")}
       <div class="info-card">
-        <div><span>Desktop</span><strong>${escapeHTML(snapshot.desktopVersion)}</strong></div>
-        <div><span>Core</span><strong>${escapeHTML(snapshot.coreVersion)}</strong></div>
-        <div><span>Agent</span><strong>${snapshot.serviceRunning ? "Running" : snapshot.serviceInstalled ? "Stopped" : "Not installed"}</strong></div>
-        <div><span>Autostart</span><strong>${snapshot.serviceEnabled ? "Enabled" : "Disabled"}</strong></div>
-        <div><span>Attention</span><strong>${escapeHTML(snapshot.attention || "None")}</strong></div>
+        <div><span>${t("Desktop")}</span><strong>${escapeHTML(snapshot.desktopVersion)}</strong></div>
+        <div><span>${t("Core")}</span><strong>${escapeHTML(snapshot.coreVersion)}</strong></div>
+        <div><span>${t("Agent")}</span><strong>${t(snapshot.serviceRunning ? "Running" : snapshot.serviceInstalled ? "Stopped" : "Not installed")}</strong></div>
+        <div><span>${t("Autostart")}</span><strong>${t(snapshot.serviceEnabled ? "Enabled" : "Disabled")}</strong></div>
+        <div><span>${t("Attention")}</span><strong>${escapeHTML(snapshot.attention || t("None"))}</strong></div>
       </div>
       <div class="notice-card compact-notice">
         ${icon("terminal-2")}
-        <div><strong>Go Core + Wails UI</strong><p>Connection, enrollment and tool execution remain in the native Core.</p></div>
+        <div><strong>${t("Go Core + Wails UI")}</strong><p>${t("Connection, enrollment and tool execution remain in the native Core.")}</p></div>
       </div>
       <div class="settings-actions">
-        <button id="diag-open-logs" class="secondary-button icon-label" type="button">${icon("folder-open")}<span>Open logs</span></button>
-        <button id="diag-export" class="secondary-button icon-label" type="button">${icon("file-export")}<span>Export</span></button>
+        <button id="diag-open-logs" class="secondary-button icon-label" type="button">${icon("folder-open")}<span>${t("Open logs")}</span></button>
+        <button id="diag-export" class="secondary-button icon-label" type="button">${icon("file-export")}<span>${t("Export")}</span></button>
       </div>
     `;
   }
@@ -573,23 +601,32 @@ async function renderSettings() {
     return `
       ${sectionHeader("About")}
       <div class="info-card">
-        <div><span>Desktop</span><strong>${escapeHTML(snapshot.desktopVersion)}</strong></div>
-        <div><span>Core</span><strong>${escapeHTML(snapshot.coreVersion)}</strong></div>
-        <div><span>Platform</span><strong>${escapeHTML(navigator.platform || "Desktop")}</strong></div>
+        <div><span>${t("Desktop")}</span><strong>${escapeHTML(snapshot.desktopVersion)}</strong></div>
+        <div><span>${t("Core")}</span><strong>${escapeHTML(snapshot.coreVersion)}</strong></div>
+        <div><span>${t("Platform")}</span><strong>${escapeHTML(navigator.platform || "Desktop")}</strong></div>
       </div>
-      <p class="settings-footnote">Native Go Core with a Wails v3 desktop interface.</p>
+      <p class="settings-footnote">${t("Native Go Core with a Wails v3 desktop interface.")}</p>
     `;
   }
 
   function bindGeneral() {
+    document.querySelector<HTMLSelectElement>("#language")?.addEventListener("change", async (event) => {
+      await savePrefs({ language: (event.target as HTMLSelectElement).value });
+      globalThis.location.reload();
+    });
+    document.querySelector<HTMLInputElement>("#show-window")?.addEventListener("change", async (event) => {
+      await savePrefs({ showWindowOnStartup: (event.target as HTMLInputElement).checked });
+      renderTab();
+    });
     document.querySelector<HTMLSelectElement>("#theme")?.addEventListener("change", async (event) => {
-      await savePrefs({ ...prefs, theme: (event.target as HTMLSelectElement).value as Theme });
+      await savePrefs({ theme: (event.target as HTMLSelectElement).value as Theme });
     });
     document.querySelector<HTMLInputElement>("#launch-login")?.addEventListener("change", async (event) => {
       const input = event.target as HTMLInputElement;
       try {
         await UIService.SetLaunchAtLogin(input.checked);
         settingsState = { ...settingsState, launchAtLogin: input.checked };
+        prefs = await UIService.GetPreferences();
       } catch (error) {
         input.checked = !input.checked;
         showToast(String(error), "error");
@@ -606,23 +643,16 @@ async function renderSettings() {
         showToast(String(error), "error");
       }
     });
-    document.querySelector<HTMLInputElement>("#auto-updates")?.addEventListener("change", async (event) => {
-      await savePrefs({ ...prefs, checkUpdatesAutomatically: (event.target as HTMLInputElement).checked });
-    });
-    document.querySelector<HTMLSelectElement>("#channel")?.addEventListener("change", async (event) => {
-      await savePrefs({ ...prefs, updateChannel: (event.target as HTMLSelectElement).value });
-    });
-    bindDiagnosticButtons("#open-logs", "#export-diagnostics");
   }
 
   function bindConnection() {
     document.querySelector("#open-portal")?.addEventListener("click", () => void UIService.OpenPortal().catch((e) => showToast(String(e), "error")));
     document.querySelector("#logout-profile")?.addEventListener("click", async () => {
-      if (!globalThis.confirm("Log out this Dotway profile? The Agent will stop and this device will need a new enrollment before reconnecting.")) return;
+      if (!globalThis.confirm(t("Log out this Dotway profile? The Agent will stop and this device will need a new enrollment before reconnecting."))) return;
       try {
         await UIService.LogoutProfile();
         snapshot = await UIService.Snapshot();
-        showToast("Dotway profile logged out. Connect again to enroll this device.");
+        showToast(t("Dotway profile logged out. Connect again to enroll this device."));
         renderTab();
       } catch (error) {
         showToast(String(error), "error");
@@ -640,7 +670,7 @@ async function renderSettings() {
         settingsState = { ...settingsState, computerUseEnabled: requested };
         snapshot = await UIService.Snapshot();
         input.checked = snapshot.computerUseEnabled;
-        showToast(snapshot.computerUseEnabled ? "Computer Use enabled." : "Computer Use disabled.");
+        showToast(t(snapshot.computerUseEnabled ? "Computer Use enabled." : "Computer Use disabled."));
       } catch (error) {
         input.checked = !requested;
         showToast(String(error), "error");
@@ -652,11 +682,22 @@ async function renderSettings() {
 
   function bindUpdates() {
     document.querySelector<HTMLInputElement>("#updates-auto")?.addEventListener("change", async (event) => {
-      await savePrefs({ ...prefs, checkUpdatesAutomatically: (event.target as HTMLInputElement).checked });
+      await savePrefs({ checkUpdatesAutomatically: (event.target as HTMLInputElement).checked });
+      renderTab();
     });
     document.querySelector<HTMLSelectElement>("#updates-channel")?.addEventListener("change", async (event) => {
-      await savePrefs({ ...prefs, updateChannel: (event.target as HTMLSelectElement).value });
+      await savePrefs({ updateChannel: (event.target as HTMLSelectElement).value });
+      updateStatus = await UIService.GetUpdateStatus();
+      renderTab();
     });
+    document.querySelector<HTMLButtonElement>("#check-updates")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget as HTMLButtonElement;
+      button.disabled = true;
+      try { updateStatus = await UIService.CheckForUpdates(); }
+      catch (error) { showToast(String(error), "error"); }
+      if (selectedTab === "updates") renderTab();
+    });
+    document.querySelector("#open-releases")?.addEventListener("click", () => void UIService.OpenOfficialReleases().catch(error => showToast(String(error), "error")));
   }
 
   function bindDiagnosticButtons(logSelector: string, exportSelector: string) {
@@ -666,7 +707,7 @@ async function renderSettings() {
     document.querySelector(exportSelector)?.addEventListener("click", async () => {
       try {
         const path = await UIService.ExportDiagnostics();
-        showToast(`Diagnostics exported to ${path}`);
+        showToast(`${t("Diagnostics exported to")} ${path}`);
       } catch (error) {
         showToast(String(error), "error");
       }
@@ -684,5 +725,9 @@ async function renderSettings() {
     });
   });
 
+  Events.On("dotway:update-status", async () => {
+    updateStatus = await UIService.GetUpdateStatus();
+    if (selectedTab === "updates") renderTab();
+  });
   renderTab();
 }

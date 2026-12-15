@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -47,12 +48,13 @@ func main() {
 
 func runApp() error {
 	var agentPath, stateDir, serverURL, portalURL string
-	var showVersion bool
+	var showVersion, startedAtLogin bool
 	flag.StringVar(&agentPath, "agent", defaultAgentPath(), "absolute path to dotway-agent")
 	flag.StringVar(&stateDir, "state-dir", "", "Dotway Agent state directory")
 	flag.StringVar(&serverURL, "server", "", "Dotway Gateway origin")
 	flag.StringVar(&portalURL, "portal", "", "Dotway Portal URL")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
+	flag.BoolVar(&startedAtLogin, "autostart", false, "launch at login, respecting the window visibility preference")
 	flag.Parse()
 
 	if showVersion {
@@ -117,9 +119,10 @@ func runApp() error {
 	}
 	app := application.New(options)
 	windows = NewWindowManager(app, prefs)
-	windows.CreateMain()
 	close(ready)
-	windows.ShowMain()
+	if !startedAtLogin || prefs.Get().ShowWindowOnStartup {
+		windows.ShowMain()
+	}
 	ui := NewUIService(app, controller, prefs, windows, version, portalURL, serverURL)
 	app.RegisterService(application.NewService(ui))
 
@@ -159,6 +162,29 @@ func runApp() error {
 		app.Quit()
 	})
 	tray.SetMenu(menu)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
+		go ui.startUpdateChecks(ctx)
+		if runtime.GOOS == "linux" && startedAtLogin && !prefs.Get().ShowWindowOnStartup {
+			// Some Linux desktop sessions have no working tray. Do not make the
+			// application inaccessible when the launch-at-login window is hidden.
+			go func() {
+				for range 10 {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(250 * time.Millisecond):
+						if canReopenFromTray() {
+							return
+						}
+					}
+				}
+				windows.ShowMain()
+			}()
+		}
+	})
 
 	if err := app.Run(); err != nil {
 		return err

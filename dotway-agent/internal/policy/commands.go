@@ -181,7 +181,9 @@ func inspectCommand(command string, blocked map[string]bool, depth int) error {
 				continue
 			}
 			switch name {
-			case "eval", "source", ".", "xargs", "find", "busybox", "parallel", "alias", "shopt":
+			case "find":
+				err = fmt.Errorf("indirect execution %q denied in restricted mode; use list_directory, start_search or read_file for authorized file audits", name)
+			case "eval", "source", ".", "xargs", "busybox", "parallel", "alias", "shopt":
 				err = fmt.Errorf("indirect execution %q denied in restricted mode", name)
 			case "bash", "sh", "dash", "ksh":
 				// Starting an interactive shell is a supported Dotway workflow.

@@ -325,7 +325,7 @@ func (h *nativeHelpHarness) run(wm *WindowManager) error {
 		time.Sleep(50 * time.Millisecond)
 	}
 	for _, item := range []struct{ tab, file string }{
-		{"general", "general-settings.png"}, {"privacy", "privacy-settings.png"}, {"diagnostics", "diagnostics.png"},
+		{"general", "general-settings.png"}, {"updates", "updates-settings.png"}, {"privacy", "privacy-settings.png"}, {"diagnostics", "diagnostics.png"},
 	} {
 		if item.tab != "general" {
 			if err = h.click("[data-tab=" + item.tab + "]"); err != nil {
@@ -337,6 +337,42 @@ func (h *nativeHelpHarness) run(wm *WindowManager) error {
 		})
 		if err != nil {
 			return err
+		}
+		if item.tab == "general" {
+			got, err := h.eval(`(()=>({language:document.querySelector('#language')?.value,show:document.querySelector('#show-window')?.checked,theme:document.querySelector('#theme')?.value,duplicate:!!document.querySelector('#auto-updates,#channel'),startup:!!document.querySelector('#connect-startup'),launch:!!document.querySelector('#launch-login')}))()`)
+			if err != nil || got["language"] != "en-US" || got["show"] != false || got["theme"] != "dark" || got["duplicate"] != false || got["startup"] != true || got["launch"] != true {
+				return fmt.Errorf("RC7 native General controls: %v (%v)", got, err)
+			}
+			if err = h.click("#show-window"); err != nil {
+				return err
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				got, err = h.eval(`(()=>({show:document.querySelector('#show-window')?.checked}))()`)
+				if err == nil && got["show"] == true && wm.prefs.Get().ShowWindowOnStartup {
+					break
+				}
+				if time.Now().After(deadline) {
+					return fmt.Errorf("RC7 native startup preference did not persist: %v", err)
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			if err = h.click("#show-window"); err != nil {
+				return err
+			}
+			deadline = time.Now().Add(5 * time.Second)
+			for wm.prefs.Get().ShowWindowOnStartup {
+				if time.Now().After(deadline) {
+					return errors.New("RC7 native startup preference did not restore")
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+		if item.tab == "updates" {
+			got, err := h.eval(`(()=>({auto:document.querySelector('#updates-auto')?.checked,channel:document.querySelector('#updates-channel')?.value,check:!!document.querySelector('#check-updates'),release:!!document.querySelector('#open-releases')}))()`)
+			if err != nil || got["auto"] != true || got["channel"] != "stable" || got["check"] != true || got["release"] != true {
+				return fmt.Errorf("RC7 native Updates controls: %v (%v)", got, err)
+			}
 		}
 		if err = h.capture(item.file, "Dotway Settings", dom); err != nil {
 			return err

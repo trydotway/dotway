@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Dotway Computer Use</title>
+  <style>
+    :root { color-scheme: light dark; font: 15px system-ui, sans-serif; }
+    body { margin: 24px; }
+    h1 { font-size: 20px; margin: 0; }
+    h2 { font-size: 16px; margin: 22px 0 6px; }
+    p { line-height: 1.45; }
+    button { font: inherit; padding: 5px 10px; white-space: nowrap; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .state { border: 1px solid currentColor; padding: 2px 8px; border-radius: 4px; font-weight: 600; }
+    table { border-collapse: collapse; width: 100%; text-align: left; }
+    th, td { padding: 8px 6px; border-bottom: 1px solid GrayText; }
+    td:first-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .phase { border: 1px solid currentColor; padding: 2px 5px; border-radius: 4px; }
+    .phase.verified { font-weight: 600; }
+  </style>
+</head>
+<body data-prefix="{{.Prefix}}">
+  <h1>Computer Use</h1>
+  <p>Last reported Agent mode · {{.ScopeMode}}</p>
+
+  <h2>Permission</h2>
+  <p>The device owner turns Computer Use on or off for this computer in the Dotway Portal. Dotway no longer asks for approval per application.</p>
+  {{if .CanOpenPortal}}<button data-action="portal">Open the Computer Use switch in the Dotway Portal</button>{{else}}<p>Open the Dotway Portal to change it.</p>{{end}}
+
+  <h2>Local kill switch</h2>
+  <p>Blocks Computer Use on this computer even when it is turned on in the Dotway Portal. Nobody can turn it back on remotely.</p>
+  {{if .StatusError}}
+  <p role="alert">{{.StatusError}}</p>
+  {{else}}
+  <div class="row">
+    <span>{{if .LocalBlocked}}<span class="state">Blocked on this computer</span>{{else}}<span class="state">Not blocked</span> · the Portal switch decides{{end}}</span>
+    {{if .LocalBlocked}}
+    <button data-action="settings">Allow again in Settings…</button>
+    {{else}}
+    <button data-action="block" data-confirm="Block Computer Use on this computer? The background Agent restarts to apply it.">Block on this computer</button>
+    {{end}}
+  </div>
+  {{end}}
+
+  <h2>Recent activity</h2>
+  {{if .ActivityError}}
+  <p role="alert">{{.ActivityError}}</p>
+  {{else if .Activity}}
+  <table aria-label="Recent Computer Use actions">
+    <thead><tr><th>Time (UTC)</th><th>Action</th><th>Phase</th><th>Scope</th></tr></thead>
+    <tbody>
+    {{range .Activity}}
+    <tr><td>{{.Timestamp}}</td><td>{{.Action}}</td><td><span class="phase {{.Phase}}">{{.Label}}</span></td>
+        <td>{{if .Scope}}{{.Scope}}{{else}}—{{end}}</td></tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <p>No Computer Use actions recorded.</p>
+  {{end}}
+  <button data-action="refresh">Refresh</button>
+  <p id="status" role="status" aria-live="polite"></p>
+<script>
+  document.addEventListener("DOMContentLoaded", function () {
+    const status = document.getElementById("status");
+    if (!status || !window.wails) return;
+    const buttons = Array.from(document.querySelectorAll("button[data-action]"));
+    window.wails.Events.On("dotway:scope-status", function (event) {
+      const message = Array.isArray(event.data) ? event.data[0] : event.data;
+      status.textContent = String(message || "The Agent did not apply the change.");
+      buttons.forEach(button => { button.disabled = false; });
+    });
+    buttons.forEach(button => {
+      button.addEventListener("click", function () {
+        if (button.dataset.confirm && !window.confirm(button.dataset.confirm)) return;
+        buttons.forEach(item => { item.disabled = true; });
+        status.textContent = button.dataset.action === "block" ? "Blocking Computer Use on this computer." : "";
+        window.wails.Events.Emit(document.body.dataset.prefix + button.dataset.action);
+      });
+    });
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,1002 @@
+// Build versioned Spec001 Desktop packages from an exact committed canonical release revision.
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
+	"embed"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"io/fs"
+	"log"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type artifact struct {
+	Name       string `json:"name"`
+	Platform   string `json:"platform"`
+	Arch       string `json:"arch"`
+	Type       string `json:"type"`
+	Bytes      int64  `json:"bytes"`
+	SHA256     string `json:"sha256"`
+	Signing    string `json:"signing"`
+	Acceptance string `json:"acceptance"`
+}
+
+type manifest struct {
+	Schema              int           `json:"schema"`
+	Product             string        `json:"product"`
+	Version             string        `json:"version"`
+	BuildNumber         uint64        `json:"build_number,omitempty"`
+	Revision            string        `json:"revision"`
+	Channel             string        `json:"channel"`
+	GatewayOrigin       string        `json:"gateway_origin,omitempty"`
+	PortalOrigin        string        `json:"portal_origin,omitempty"`
+	BuiltAt             string        `json:"built_at"`
+	ThirdPartyNotices   string        `json:"third_party_notices"`
+	ThirdPartyNoticeSHA string        `json:"third_party_notices_sha256"`
+	CoreNotices         payloadFile   `json:"core_notices"`
+	SBOMs               []payloadFile `json:"sboms"`
+	Payloads            []payloadFile `json:"payloads,omitempty"`
+	Toolchain           string        `json:"go_toolchain"`
+	Artifacts           []artifact    `json:"artifacts"`
+}
+
+type payloadFile struct {
+	Name   string `json:"name"`
+	Bytes  int64  `json:"bytes"`
+	SHA256 string `json:"sha256"`
+}
+
+type payloadManifest struct {
+	Schema      int           `json:"schema"`
+	Version     string        `json:"version"`
+	BuildNumber uint64        `json:"build_number,omitempty"`
+	Revision    string        `json:"revision"`
+	Channel     string        `json:"channel,omitempty"`
+	BuiltAt     string        `json:"built_at,omitempty"`
+	Files       []payloadFile `json:"files"`
+}
+
+type canonicalReleaseSource struct {
+	Schema     int      `json:"schema"`
+	Product    string   `json:"product"`
+	Components []string `json:"components"`
+	Stable     string   `json:"stable"`
+	RC         string   `json:"rc"`
+}
+
+type releaseIdentity struct {
+	Version     string
+	BuildNumber uint64
+	Revision    string
+	Channel     string
+	BuiltAt     string
+}
+
+//go:embed windows_installer.tmpl
+var installerTemplate embed.FS
+
+const (
+	whiteIcon         = "assets/brand/dotway-logo-white.png"
+	thirdPartyNotices = "third_party/THIRD_PARTY_NOTICES.txt"
+	coreNotices       = "third_party/CORE_THIRD_PARTY_NOTICES.txt"
+	sbomTool          = "scripts/release/spec001-sbom/main.go"
+	releaseSourcePath = "release/dotway-release.json"
+)
+
+var versionRE = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
+
+func main() {
+	revision := flag.String("revision", "", "exact committed Dotway source SHA")
+	version := flag.String("version", "", "canonical Stable or RC release version from release/dotway-release.json")
+	out := flag.String("out", "", "existing absolute parent directory")
+	targets := flag.String("targets", "windows-amd64,darwin-amd64,darwin-arm64", "comma-separated OS-architecture pairs")
+	gateway := flag.String("gateway-origin", "", "packaged HTTPS Gateway origin (paired with --portal-origin)")
+	portal := flag.String("portal-origin", "", "packaged HTTPS Portal origin (paired with --gateway-origin)")
+	flag.Parse()
+	if err := buildWithOrigins(*revision, *version, *out, *targets, *gateway, *portal); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func build(revision, version, out, requestedTargets string) error {
+	return buildWithOrigins(revision, version, out, requestedTargets, "", "")
+}
+
+func buildWithOrigins(revision, version, out, requestedTargets, gateway, portal string) error {
+	gateway, portal, err := releaseOrigins(gateway, portal)
+	if err != nil {
+		return err
+	}
+	if decoded, err := hex.DecodeString(revision); err != nil || len(decoded) != 20 || strings.ToLower(revision) != revision {
+		return errors.New("revision must be a full lowercase Git commit SHA")
+	}
+	if !validVersion(version) {
+		return errors.New("version must be a product SemVer of at most 54 characters")
+	}
+	targets, err := parseTargets(requestedTargets)
+	if err != nil {
+		return err
+	}
+	if !filepath.IsAbs(out) {
+		return errors.New("out must be an absolute directory")
+	}
+	if info, err := os.Stat(out); err != nil || !info.IsDir() {
+		return errors.New("out must already exist")
+	}
+	resolved, err := exec.Command("git", "rev-parse", "--verify", revision+"^{commit}").Output()
+	if err != nil || strings.TrimSpace(string(resolved)) != revision {
+		return errors.New("revision does not resolve to the requested commit")
+	}
+	if err := exec.Command("git", "diff", "--quiet", revision, "--", "scripts/release/spec001-desktop").Run(); err != nil {
+		return errors.New("desktop package builder must match the requested source revision")
+	}
+	channel, err := canonicalReleaseAtRevision(revision, version)
+	if err != nil {
+		return err
+	}
+	builtAt, err := revisionBuiltAt(revision)
+	if err != nil {
+		return err
+	}
+	buildNumber, err := revisionBuildNumber(revision)
+	if err != nil {
+		return err
+	}
+	identity := releaseIdentity{Version: version, BuildNumber: buildNumber, Revision: revision, Channel: channel, BuiltAt: builtAt}
+	if object, err := exec.Command("git", "cat-file", "-t", revision+":"+whiteIcon).Output(); err != nil || strings.TrimSpace(string(object)) != "blob" {
+		return fmt.Errorf("required white desktop icon %s is missing at %s", whiteIcon, revision)
+	}
+	if object, err := exec.Command("git", "cat-file", "-t", revision+":"+thirdPartyNotices).Output(); err != nil || strings.TrimSpace(string(object)) != "blob" {
+		return fmt.Errorf("required third-party notice %s is missing at %s", thirdPartyNotices, revision)
+	}
+	dest := filepath.Join(out, version+"-"+revision[:12])
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("destination already exists or is inaccessible: %s", dest)
+	}
+
+	work, err := os.MkdirTemp(out, ".dotway-desktop-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(work)
+	sourceZip := filepath.Join(work, "source.zip")
+	git := exec.Command("git", "archive", "--format=zip", "-o", sourceZip, revision,
+		"dotway-agent", "dotway-desktop", "release", whiteIcon, thirdPartyNotices, coreNotices, sbomTool,
+		"scripts/release/spec001-desktop/installer_autostart.go")
+	git.Stderr = os.Stderr
+	if err := git.Run(); err != nil {
+		return fmt.Errorf("archive source: %w", err)
+	}
+	source := filepath.Join(work, "source")
+	if err := unzip(sourceZip, source); err != nil {
+		return err
+	}
+	if err := stageReleaseOrigins(source, gateway, portal); err != nil {
+		return err
+	}
+	icon, err := stageDesktopIcon(source)
+	if err != nil {
+		return err
+	}
+	stage := filepath.Join(work, "release")
+	if err := os.MkdirAll(stage, 0o700); err != nil {
+		return err
+	}
+	noticePath := filepath.Join(source, filepath.FromSlash(thirdPartyNotices))
+	noticeItem, err := fileDigest(noticePath)
+	if err != nil {
+		return fmt.Errorf("digest third-party notices: %w", err)
+	}
+	if noticeItem.Name != "THIRD_PARTY_NOTICES.txt" {
+		return errors.New("unexpected third-party notice filename")
+	}
+	if err := copyFile(noticePath, filepath.Join(stage, noticeItem.Name), 0o400); err != nil {
+		return err
+	}
+
+	corePath := filepath.Join(source, coreNotices)
+	coreItem, err := fileDigest(corePath)
+	if err != nil {
+		return err
+	}
+	if err := copyFile(corePath, filepath.Join(stage, coreItem.Name), 0o400); err != nil {
+		return err
+	}
+	goEnv := exec.Command("go", "env", "GOVERSION", "GOMODCACHE")
+	goEnv.Dir = filepath.Join(source, "dotway-desktop")
+	envRaw, err := goEnv.Output()
+	if err != nil {
+		return fmt.Errorf("read Desktop Go environment: %w", err)
+	}
+	toolchain, cache, ok := strings.Cut(strings.TrimSpace(string(envRaw)), "\n")
+	if !ok || !filepath.IsAbs(cache) {
+		return errors.New("unexpected Go build environment")
+	}
+	release := manifest{
+		Schema: 2, Product: "dotway", Version: identity.Version, BuildNumber: identity.BuildNumber, Revision: identity.Revision,
+		Channel: identity.Channel, BuiltAt: identity.BuiltAt, Toolchain: toolchain,
+		GatewayOrigin: gateway, PortalOrigin: portal,
+		ThirdPartyNotices: noticeItem.Name, ThirdPartyNoticeSHA: noticeItem.SHA256, CoreNotices: coreItem,
+	}
+	for _, target := range targets {
+		platform, arch, _ := strings.Cut(target, "-")
+		var item artifact
+		var binaries []string
+		switch platform {
+		case "windows":
+			var payload payloadFile
+			item, payload, err = buildWindows(source, work, stage, identity, noticePath, corePath)
+			if err == nil {
+				release.Payloads = append(release.Payloads, payload)
+			}
+			bin := filepath.Join(work, "windows-payload")
+			binaries = []string{filepath.Join(bin, "dotway-agent.exe"), filepath.Join(bin, "dotway.exe"), filepath.Join(stage, item.Name)}
+		case "darwin":
+			item, err = buildMac(source, work, stage, identity, arch, icon, noticePath, corePath)
+			bin := filepath.Join(work, "mac-"+arch, "dotway.app", "Contents", "MacOS")
+			binaries = []string{filepath.Join(bin, "dotway-agent"), filepath.Join(bin, "dotway")}
+		case "linux":
+			item, err = buildLinux(source, work, stage, identity, arch)
+			bin := filepath.Join(work, "linux-"+arch, "usr", "lib", "dotway")
+			binaries = []string{filepath.Join(bin, "dotway-agent"), filepath.Join(bin, "dotway")}
+		}
+		if err != nil {
+			return err
+		}
+		inventory, err := writeSBOM(source, stage, target, revision, builtAt, cache, binaries)
+		if err != nil {
+			return err
+		}
+		release.Artifacts = append(release.Artifacts, item)
+		release.SBOMs = append(release.SBOMs, inventory)
+	}
+	sort.Slice(release.Artifacts, func(i, j int) bool { return release.Artifacts[i].Name < release.Artifacts[j].Name })
+	raw, err := json.MarshalIndent(release, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(stage, "manifest.json"), append(raw, '\n'), 0o400); err != nil {
+		return err
+	}
+	var sums strings.Builder
+	for _, item := range release.Artifacts {
+		fmt.Fprintf(&sums, "%s  %s\n", item.SHA256, item.Name)
+	}
+	for _, input := range release.Payloads {
+		fmt.Fprintf(&sums, "%s  %s\n", input.SHA256, input.Name)
+	}
+	for _, input := range append(release.SBOMs, noticeItem, coreItem) {
+		fmt.Fprintf(&sums, "%s  %s\n", input.SHA256, input.Name)
+	}
+	if err := os.WriteFile(filepath.Join(stage, "SHA256SUMS"), []byte(sums.String()), 0o400); err != nil {
+		return err
+	}
+	if err := os.Rename(stage, dest); err != nil {
+		return err
+	}
+	fmt.Println(dest)
+	return nil
+}
+
+func canonicalReleaseAtRevision(revision, requested string) (string, error) {
+	raw, err := exec.Command("git", "show", revision+":"+releaseSourcePath).Output()
+	if err != nil {
+		return "", fmt.Errorf("canonical release source %s is missing at %s", releaseSourcePath, revision)
+	}
+	return canonicalReleaseChannel(raw, requested)
+}
+
+func canonicalReleaseChannel(raw []byte, requested string) (string, error) {
+	var source canonicalReleaseSource
+	if json.Unmarshal(raw, &source) != nil || source.Schema != 1 || source.Product != "Dotway" {
+		return "", errors.New("invalid canonical Dotway release source")
+	}
+	components := map[string]bool{}
+	for _, component := range source.Components {
+		components[component] = true
+	}
+	if !components["dotway-agent"] || !components["dotway-desktop"] || !validVersion(source.Stable) ||
+		!validVersion(source.RC) || strings.Contains(source.Stable, "-") || !strings.HasPrefix(source.RC, source.Stable+"-rc.") {
+		return "", errors.New("canonical Dotway release source does not define one Desktop/GoCore stable and RC line")
+	}
+	rcNumber := strings.TrimPrefix(source.RC, source.Stable+"-rc.")
+	if n, err := strconv.ParseUint(rcNumber, 10, 32); err != nil || n == 0 || strconv.FormatUint(n, 10) != rcNumber {
+		return "", errors.New("canonical Dotway RC must use <stable>-rc.N with N >= 1")
+	}
+	switch requested {
+	case source.Stable:
+		return "stable", nil
+	case source.RC:
+		return "rc", nil
+	default:
+		return "", fmt.Errorf("requested version %q is not the canonical stable or RC version", requested)
+	}
+}
+
+func revisionBuiltAt(revision string) (string, error) {
+	raw, err := exec.Command("git", "show", "-s", "--format=%ct", revision).Output()
+	if err != nil {
+		return "", errors.New("cannot read revision timestamp")
+	}
+	seconds, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil || seconds < 0 {
+		return "", errors.New("invalid revision timestamp")
+	}
+	return time.Unix(seconds, 0).UTC().Format(time.RFC3339), nil
+}
+
+func revisionBuildNumber(revision string) (uint64, error) {
+	raw, err := exec.Command("git", "rev-list", "--count", revision).Output()
+	if err != nil {
+		return 0, errors.New("cannot read revision build number")
+	}
+	number, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil || number == 0 {
+		return 0, errors.New("invalid revision build number")
+	}
+	return number, nil
+}
+
+func buildWindows(source, work, stage string, identity releaseIdentity, noticePath, corePath string) (artifact, payloadFile, error) {
+	payloadDir := filepath.Join(work, "windows-payload")
+	if err := os.MkdirAll(payloadDir, 0o700); err != nil {
+		return artifact{}, payloadFile{}, err
+	}
+	agent := filepath.Join(payloadDir, "dotway-agent.exe")
+	desktop := filepath.Join(payloadDir, "dotway.exe")
+	if err := goBuild(filepath.Join(source, "dotway-agent"), "./cmd/dotway-agent", agent, "windows", "amd64", agentReleaseLDFlags(identity)); err != nil {
+		return artifact{}, payloadFile{}, err
+	}
+	if err := wailsBuildDesktop(source, desktop, "windows", "amd64", identity.Version); err != nil {
+		return artifact{}, payloadFile{}, err
+	}
+	payloadZip := filepath.Join(work, "payload.zip")
+	if err := makePayloadZip(payloadZip, identity, []string{agent, desktop, noticePath, corePath}); err != nil {
+		return artifact{}, payloadFile{}, err
+	}
+	payloadName := "dotway-" + identity.Version + "-windows-amd64-payload.zip"
+	stagedPayload := filepath.Join(stage, payloadName)
+	if err := copyFile(payloadZip, stagedPayload, 0o400); err != nil {
+		return artifact{}, payloadFile{}, err
+	}
+	payloadItem, err := fileDigest(stagedPayload)
+	if err != nil {
+		return artifact{}, payloadFile{}, err
+	}
+	installerDir := filepath.Join(work, "windows-installer")
+	if err := os.MkdirAll(installerDir, 0o700); err != nil {
+		return artifact{}, payloadFile{}, err
+	}
+	template, err := fs.ReadFile(installerTemplate, "windows_installer.tmpl")
+	if err != nil {
+		return artifact{}, payloadFile{}, err
+	}
+	if err := os.WriteFile(filepath.Join(installerDir, "main.go"), template, 0o600); err != nil {
+		return artifact{}, payloadFile{}, err
+	}
+	if err := copyFile(filepath.Join(source, "scripts", "release", "spec001-desktop", "installer_autostart.go"),
+		filepath.Join(installerDir, "installer_autostart.go"), 0o600); err != nil {
+		return artifact{}, payloadFile{}, err
+	}
+	if err := copyFile(payloadZip, filepath.Join(installerDir, "payload.zip"), 0o600); err != nil {
+		return artifact{}, payloadFile{}, err
+	}
+	if err := os.WriteFile(filepath.Join(installerDir, "go.mod"), []byte("module dotway.dev/engineering-installer\n\ngo 1.26.0\n\ntoolchain go1.27.4\n"), 0o600); err != nil {
+		return artifact{}, payloadFile{}, err
+	}
+	name := "dotway-" + identity.Version + "-windows-amd64-setup.exe"
+	target := filepath.Join(stage, name)
+	if err := goBuild(installerDir, ".", target, "windows", "amd64",
+		"-X main.releaseVersion="+identity.Version); err != nil {
+		return artifact{}, payloadFile{}, err
+	}
+	setupItem, err := describe(target, "windows", "amd64", "exe", artifactSigning(identity), "manual-native-acceptance-pending")
+	return setupItem, payloadItem, err
+}
+
+func buildMac(source, work, stage string, identity releaseIdentity, arch string, icon []byte, noticePath, corePath string) (artifact, error) {
+	appRoot := filepath.Join(work, "mac-"+arch, "dotway.app")
+	macos := filepath.Join(appRoot, "Contents", "MacOS")
+	resources := filepath.Join(appRoot, "Contents", "Resources")
+	if err := os.MkdirAll(macos, 0o700); err != nil {
+		return artifact{}, err
+	}
+	if err := os.MkdirAll(resources, 0o700); err != nil {
+		return artifact{}, err
+	}
+	if err := goBuild(filepath.Join(source, "dotway-agent"), "./cmd/dotway-agent",
+		filepath.Join(macos, "dotway-agent"), "darwin", arch, agentReleaseLDFlags(identity)); err != nil {
+		return artifact{}, err
+	}
+	if err := wailsBuildDesktop(source, filepath.Join(macos, "dotway"), "darwin", arch, identity.Version); err != nil {
+		return artifact{}, err
+	}
+	if err := os.WriteFile(filepath.Join(resources, "dotway-logo-white.icns"), macIcon(icon), 0o400); err != nil {
+		return artifact{}, err
+	}
+	if err := copyFile(noticePath, filepath.Join(resources, "THIRD_PARTY_NOTICES.txt"), 0o400); err != nil {
+		return artifact{}, err
+	}
+	if err := copyFile(corePath, filepath.Join(resources, "CORE_THIRD_PARTY_NOTICES.txt"), 0o400); err != nil {
+		return artifact{}, err
+	}
+	marketingVersion, _, _ := strings.Cut(identity.Version, "-")
+	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Dotway</string>
+<key>CFBundleDisplayName</key><string>Dotway</string>
+<key>CFBundleIdentifier</key><string>app.dotway.desktop</string>
+<key>CFBundleExecutable</key><string>dotway</string>
+<key>CFBundleIconFile</key><string>dotway-logo-white.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>%s</string>
+<key>CFBundleVersion</key><string>%s</string>
+<key>DotwayProductVersion</key><string>%s</string>
+<key>LSUIElement</key><false/>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+`, marketingVersion, strconv.FormatUint(identity.BuildNumber, 10), identity.Version)
+	if err := os.WriteFile(filepath.Join(appRoot, "Contents", "Info.plist"), []byte(plist), 0o400); err != nil {
+		return artifact{}, err
+	}
+	name := "dotway-" + identity.Version + "-darwin-" + arch + "-app.zip"
+	target := filepath.Join(stage, name)
+	if err := zipTree(target, filepath.Dir(appRoot), "dotway.app"); err != nil {
+		return artifact{}, err
+	}
+	return describe(target, "darwin", arch, "app-zip", artifactSigning(identity), "manual-native-acceptance-pending")
+}
+
+func agentReleaseLDFlags(identity releaseIdentity) string {
+	return strings.Join([]string{
+		"-X", "dotway.dev/agent/internal/buildinfo.Version=" + identity.Version,
+		"-X", "dotway.dev/agent/internal/buildinfo.BuildNumber=" + strconv.FormatUint(identity.BuildNumber, 10),
+		"-X", "dotway.dev/agent/internal/buildinfo.Revision=" + identity.Revision,
+		"-X", "dotway.dev/agent/internal/buildinfo.BuiltAt=" + identity.BuiltAt,
+	}, " ")
+}
+
+func goBuild(dir, entry, out, goos, goarch, ldflags string) error {
+	args := []string{"build", "-p=2", "-mod=readonly", "-trimpath", "-buildvcs=false"}
+	if strings.TrimSpace(ldflags) != "" {
+		args = append(args, "-ldflags", ldflags)
+	}
+	args = append(args, "-o", out, entry)
+	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=auto", "GOENV=off", "GOWORK=off", "GOFLAGS=", "GO111MODULE=on",
+		"GOEXPERIMENT=", "GOMAXPROCS=2", "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+goarch)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("build %s/%s %s: %w", goos, goarch, entry, err)
+	}
+	return nil
+}
+
+func wailsBuildDesktop(source, out, goos, goarch, version string) error {
+	wailsBin := strings.TrimSpace(os.Getenv("WAILS3"))
+	if wailsBin == "" {
+		var err error
+		wailsBin, err = exec.LookPath("wails3")
+		if err != nil {
+			return errors.New("wails3 is required to build Dotway Desktop")
+		}
+	}
+	desktopDir := filepath.Join(source, "dotway-desktop")
+	var args []string
+	switch goos {
+	case "windows":
+		args = []string{"task", "windows:build", "ARCH=" + goarch}
+		_ = os.Remove(filepath.Join(desktopDir, "bin", "dotway.exe"))
+	case "darwin":
+		args = []string{"task", "darwin:build", "ARCH=" + goarch, "OUTPUT=" + out}
+	case "linux":
+		args = []string{"task", "linux:build", "ARCH=" + goarch, "OUTPUT=" + out}
+	default:
+		return fmt.Errorf("unsupported Wails target %s/%s", goos, goarch)
+	}
+	cacheRoot, err := os.UserCacheDir()
+	if err != nil {
+		return fmt.Errorf("resolve Wails build cache: %w", err)
+	}
+	wailsCache := filepath.Join(cacheRoot, "dotway", "go-build-wails-1.26.11")
+	if err = os.MkdirAll(wailsCache, 0o700); err != nil {
+		return fmt.Errorf("create Wails build cache: %w", err)
+	}
+	cmd := exec.Command(wailsBin, args...)
+	cmd.Dir = desktopDir
+	cmd.Env = append(os.Environ(),
+		"PATH="+filepath.Dir(wailsBin)+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"GOTOOLCHAIN=go1.26.11",
+		"GOCACHE="+wailsCache,
+		"GO111MODULE=on",
+		"GOENV=off",
+		"GOWORK=off",
+		"GOFLAGS=",
+		"DOTWAY_VERSION="+version,
+	)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("build Wails Desktop %s/%s: %w", goos, goarch, err)
+	}
+	if goos == "windows" {
+		built := filepath.Join(desktopDir, "bin", "dotway.exe")
+		if err := copyFile(built, out, 0o700); err != nil {
+			return fmt.Errorf("copy Wails Desktop %s/%s: %w", goos, goarch, err)
+		}
+	}
+	return nil
+}
+
+func makePayloadZip(path string, identity releaseIdentity, files []string) error {
+	manifest := payloadManifest{
+		Schema: 2, Version: identity.Version, BuildNumber: identity.BuildNumber, Revision: identity.Revision,
+		Channel: identity.Channel, BuiltAt: identity.BuiltAt,
+	}
+	for _, file := range files {
+		item, err := fileDigest(file)
+		if err != nil {
+			return err
+		}
+		manifest.Files = append(manifest.Files, item)
+	}
+	raw, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	dst, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	zw := zip.NewWriter(dst)
+	for _, file := range files {
+		mode := fs.FileMode(0o755)
+		if strings.HasSuffix(filepath.Base(file), "THIRD_PARTY_NOTICES.txt") {
+			mode = 0o444
+		}
+		if err := zipFile(zw, file, filepath.Base(file), mode); err != nil {
+			_ = zw.Close()
+			_ = dst.Close()
+			return err
+		}
+	}
+	h, err := zw.CreateHeader(&zip.FileHeader{Name: "payload.json", Method: zip.Deflate})
+	if err == nil {
+		_, err = h.Write(append(raw, '\n'))
+	}
+	return errors.Join(err, zw.Close(), dst.Close())
+}
+
+func fileDigest(path string) (payloadFile, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return payloadFile{}, err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	n, err := io.Copy(hash, f)
+	if err != nil {
+		return payloadFile{}, err
+	}
+	return payloadFile{Name: filepath.Base(path), Bytes: n, SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
+}
+
+func artifactSigning(identity releaseIdentity) string {
+	return "unsigned-" + identity.Channel
+}
+
+func describe(path, platform, arch, kind, signing, acceptance string) (artifact, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return artifact{}, err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	n, err := io.Copy(hash, f)
+	if err != nil {
+		return artifact{}, err
+	}
+	return artifact{Name: filepath.Base(path), Platform: platform, Arch: arch, Type: kind, Bytes: n,
+		SHA256: hex.EncodeToString(hash.Sum(nil)), Signing: signing, Acceptance: acceptance}, nil
+}
+
+func unzip(path, dest string) error {
+	r, err := zip.OpenReader(path)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	for _, entry := range r.File {
+		if !filepath.IsLocal(entry.Name) {
+			return fmt.Errorf("unsafe archive path %q", entry.Name)
+		}
+		target := filepath.Join(dest, entry.Name)
+		if entry.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0o700); err != nil {
+				return err
+			}
+			continue
+		}
+		if !entry.Mode().IsRegular() {
+			return fmt.Errorf("unexpected source entry %q", entry.Name)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			return err
+		}
+		in, err := entry.Open()
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			_ = in.Close()
+			return err
+		}
+		_, copyErr := io.Copy(out, in)
+		closeErr := errors.Join(out.Close(), in.Close())
+		if err := errors.Join(copyErr, closeErr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func zipTree(path, root, relative string) error {
+	dst, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	zw := zip.NewWriter(dst)
+	base := filepath.Join(root, relative)
+	err = filepath.WalkDir(base, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(rel)
+		if entry.IsDir() {
+			if name == relative {
+				return nil
+			}
+			_, err := zw.Create(name + "/")
+			return err
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("unexpected bundle entry %q", name)
+		}
+		return zipFile(zw, path, name, 0o755)
+	})
+	return errors.Join(err, zw.Close(), dst.Close())
+}
+
+func zipFile(zw *zip.Writer, path, name string, mode fs.FileMode) error {
+	header := &zip.FileHeader{Name: filepath.ToSlash(name), Method: zip.Deflate}
+	header.SetMode(mode)
+	w, err := zw.CreateHeader(header)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(w, f)
+	return err
+}
+
+func copyFile(source, dest string, mode fs.FileMode) error {
+	in, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	return errors.Join(copyErr, out.Close())
+}
+
+func stageDesktopIcon(source string) ([]byte, error) {
+	raw, err := os.ReadFile(filepath.Join(source, whiteIcon))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", whiteIcon, err)
+	}
+	icon, err := nativeDesktopIcon(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", whiteIcon, err)
+	}
+	// Wails owns Windows/macOS/Linux application resources. The release
+	// builder only validates and returns the canonical PNG for the macOS
+	// bundle assembled below; it must never recreate the removed Native Go UI.
+	return icon, nil
+}
+
+func nativeDesktopIcon(raw []byte) ([]byte, error) {
+	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || min(cfg.Width, cfg.Height) < 32 || max(cfg.Width, cfg.Height) > 4096 {
+		return nil, errors.New("expected a PNG between 32 and 4096 pixels on each side")
+	}
+	im, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	var transparent, visible bool
+	for y := 0; y < cfg.Height; y++ {
+		for x := 0; x < cfg.Width; x++ {
+			pixel := color.NRGBAModel.Convert(im.At(x, y)).(color.NRGBA)
+			if pixel.A == 0 {
+				transparent = true
+				continue
+			}
+			if pixel.R != 255 || pixel.G != 255 || pixel.B != 255 {
+				return nil, errors.New("all visible pixels must be white")
+			}
+			visible = true
+		}
+	}
+	if !transparent || !visible {
+		return nil, errors.New("expected visible white artwork on a transparent background")
+	}
+	if cfg.Width == 256 && cfg.Height == 256 {
+		return raw, nil
+	}
+	const size = 256
+	longer := max(cfg.Width, cfg.Height)
+	width := max(1, size*cfg.Width/longer)
+	height := max(1, size*cfg.Height/longer)
+	left, top := (size-width)/2, (size-height)/2
+	icon := image.NewNRGBA(image.Rect(0, 0, size, size))
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			icon.Set(left+x, top+y, im.At(x*cfg.Width/width, y*cfg.Height/height))
+		}
+	}
+	var buf bytes.Buffer
+	err = png.Encode(&buf, icon)
+	return buf.Bytes(), err
+}
+
+func macIcon(png []byte) []byte {
+	// ICNS ic08 stores a 256-by-256 PNG.
+	out := binary.BigEndian.AppendUint32([]byte("icns"), uint32(len(png)+16))
+	out = append(out, "ic08"...)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(png)+8))
+	return append(out, png...)
+}
+
+func validVersion(version string) bool {
+	if len(version) > 54 || !versionRE.MatchString(version) {
+		return false
+	}
+	_, pre, _ := strings.Cut(version, "-")
+	for _, part := range strings.Split(pre, ".") {
+		if len(part) > 1 && part[0] == '0' && strings.Trim(part, "0123456789") == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func parseTargets(raw string) ([]string, error) {
+	targets := strings.Split(raw, ",")
+	seen := map[string]bool{}
+	for _, target := range targets {
+		switch target {
+		case "windows-amd64", "darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64":
+		default:
+			return nil, fmt.Errorf("unsupported desktop package target %q", target)
+		}
+		if seen[target] {
+			return nil, fmt.Errorf("duplicate desktop package target %q", target)
+		}
+		seen[target] = true
+	}
+	sort.Strings(targets)
+	return targets, nil
+}
+
+func writeSBOM(source, stage, target, revision, builtAt, cache string, binaries []string) (payloadFile, error) {
+	path := filepath.Join(stage, target+".spdx.json")
+	out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o400)
+	if err != nil {
+		return payloadFile{}, err
+	}
+	args := append([]string{"run", filepath.Join(source, sbomTool), "-name", "Dotway desktop " + target,
+		"-source-rev", revision, "-created", builtAt, "-module-cache", cache}, binaries...)
+	cmd := exec.Command("go", args...)
+	cmd.Dir = filepath.Join(source, "dotway-desktop")
+	cmd.Stdout, cmd.Stderr = out, os.Stderr
+	if err := errors.Join(cmd.Run(), out.Close()); err != nil {
+		return payloadFile{}, fmt.Errorf("write %s SBOM: %w", target, err)
+	}
+	return fileDigest(path)
+}
+
+const linuxAppArmorProfile = `abi <abi/4.0>,
+include <tunables/global>
+
+/usr/lib/dotway/dotway flags=(unconfined) {
+  userns,
+  include if exists <local/dotway-desktop>
+}
+`
+
+const linuxAppArmorPostinst = `#!/bin/sh
+set -e
+if command -v apparmor_parser >/dev/null 2>&1 && [ -f /etc/apparmor.d/dotway-desktop ]; then
+  apparmor_parser -r /etc/apparmor.d/dotway-desktop || true
+fi
+exit 0
+`
+
+const linuxAppArmorPrerm = `#!/bin/sh
+set -e
+case "${1:-}" in
+  remove|deconfigure)
+    if command -v apparmor_parser >/dev/null 2>&1 && [ -f /etc/apparmor.d/dotway-desktop ]; then
+      apparmor_parser -R /etc/apparmor.d/dotway-desktop || true
+    fi
+    ;;
+esac
+exit 0
+`
+
+func writeLinuxSandboxPackaging(root string) error {
+	profileDir := filepath.Join(root, "etc", "apparmor.d")
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		return err
+	}
+	files := []struct {
+		path string
+		body string
+		mode fs.FileMode
+	}{
+		{filepath.Join(profileDir, "dotway-desktop"), linuxAppArmorProfile, 0o644},
+		{filepath.Join(root, "DEBIAN", "postinst"), linuxAppArmorPostinst, 0o755},
+		{filepath.Join(root, "DEBIAN", "prerm"), linuxAppArmorPrerm, 0o755},
+	}
+	for _, file := range files {
+		if err := os.WriteFile(file.path, []byte(file.body), file.mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func buildLinux(source, work, stage string, identity releaseIdentity, arch string) (artifact, error) {
+	root := filepath.Join(work, "linux-"+arch)
+	bin := filepath.Join(root, "usr", "lib", "dotway")
+	doc := filepath.Join(root, "usr", "share", "doc", "dotway-desktop")
+	app := filepath.Join(root, "usr", "share", "applications")
+	for _, dir := range []string{bin, doc, app, filepath.Join(root, "DEBIAN")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return artifact{}, err
+		}
+	}
+	if err := writeLinuxSandboxPackaging(root); err != nil {
+		return artifact{}, err
+	}
+	agent, desktop := filepath.Join(bin, "dotway-agent"), filepath.Join(bin, "dotway")
+	if err := goBuild(filepath.Join(source, "dotway-agent"), "./cmd/dotway-agent", agent, "linux", arch, agentReleaseLDFlags(identity)); err != nil {
+		return artifact{}, err
+	}
+	if err := wailsBuildDesktop(source, desktop, "linux", arch, identity.Version); err != nil {
+		return artifact{}, err
+	}
+	for _, path := range []string{thirdPartyNotices, coreNotices} {
+		if err := copyFile(filepath.Join(source, path), filepath.Join(doc, filepath.Base(path)), 0o644); err != nil {
+			return artifact{}, err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(doc, "SOURCE"), []byte(identity.Revision+"\n"), 0o644); err != nil {
+		return artifact{}, err
+	}
+	if err := stageLinuxLauncher(source, root); err != nil {
+		return artifact{}, err
+	}
+	control := fmt.Sprintf("Package: dotway-desktop\nVersion: %s\nSection: utils\nPriority: optional\nArchitecture: %s\nMaintainer: Dotway\nDepends: dbus-user-session, libgtk-4-1, libwebkitgtk-6.0-4\nDescription: Dotway desktop and native Go Agent\n Engineering package for GTK4 and WebKitGTK 6.0.\n",
+		strings.Replace(identity.Version, "-", "~", 1)+"-"+strconv.FormatUint(identity.BuildNumber, 10), arch)
+	if err := os.WriteFile(filepath.Join(root, "DEBIAN", "control"), []byte(control), 0o644); err != nil {
+		return artifact{}, err
+	}
+	name := "dotway-" + identity.Version + "-linux-" + arch + ".deb"
+	target := filepath.Join(stage, name)
+	stamp, err := time.Parse(time.RFC3339, identity.BuiltAt)
+	if err != nil {
+		return artifact{}, err
+	}
+	cmd := exec.Command("dpkg-deb", "--root-owner-group", "--uniform-compression", "-Zxz", "--build", root, target)
+	cmd.Env = append(os.Environ(), "SOURCE_DATE_EPOCH="+strconv.FormatInt(stamp.Unix(), 10))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return artifact{}, fmt.Errorf("build DEB: %w: %s", err, out)
+	}
+	return describe(target, "linux", arch, "deb", artifactSigning(identity), "manual-native-acceptance-pending")
+}
+
+func releaseOrigins(gateway, portal string) (string, string, error) {
+	gateway, portal = strings.TrimSpace(gateway), strings.TrimSpace(portal)
+	if gateway == "" && portal == "" {
+		return "", "", nil
+	}
+	if gateway == "" || portal == "" {
+		return "", "", errors.New("gateway-origin and portal-origin must be configured together")
+	}
+	normalize := func(raw string) (string, error) {
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return "", errors.New("packaged endpoint must be an HTTPS origin without credentials, path, query or fragment")
+		}
+		u.Host = strings.ToLower(u.Host)
+		return strings.TrimSuffix(u.String(), "/"), nil
+	}
+	var err error
+	if gateway, err = normalize(gateway); err != nil {
+		return "", "", fmt.Errorf("gateway-origin: %w", err)
+	}
+	if portal, err = normalize(portal); err != nil {
+		return "", "", fmt.Errorf("portal-origin: %w", err)
+	}
+	return gateway, portal, nil
+}
+
+// Stage public distribution defaults only in the exact-revision build export.
+// Explicit CLI arguments and registered Core profiles take precedence at runtime.
+func stageReleaseOrigins(source, gateway, portal string) error {
+	gateway, portal, err := releaseOrigins(gateway, portal)
+	if err != nil || gateway == "" {
+		return err
+	}
+	body := fmt.Sprintf("// Code generated by the Dotway release builder; DO NOT EDIT.\npackage main\n\nfunc init() {\n releaseGatewayOrigin = %q\n releasePortalOrigin = %q\n}\n", gateway, portal)
+	path := filepath.Join(source, "dotway-desktop", "zz_release_environment.go")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("stage public release origins: %w", err)
+	}
+	_, err = io.WriteString(f, body)
+	return errors.Join(err, f.Close())
+}
+
+func stageLinuxLauncher(source, root string) error {
+	appDir := filepath.Join(root, "usr", "share", "applications")
+	iconDir := filepath.Join(root, "usr", "share", "pixmaps")
+	for _, dir := range []string{appDir, iconDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	launcher := filepath.Join(source, "dotway-desktop", "build", "linux", "dotway.desktop")
+	if err := copyFile(launcher, filepath.Join(appDir, "dotway.desktop"), 0o644); err != nil {
+		return fmt.Errorf("stage Linux launcher: %w", err)
+	}
+	icon, err := stageDesktopIcon(source)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(iconDir, "dotway.png"), icon, 0o644)
+}

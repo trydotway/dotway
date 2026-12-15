@@ -8,7 +8,7 @@ import (
 	"dotway.dev/agent/internal/computer"
 )
 
-// launchedBehind replays ALOVIP-PC 2026-12-09: Excel starts, but Windows keeps
+// launchedBehind replays the Windows test host 2026-12-09: Excel starts, but Windows keeps
 // the foreground on the browser window, so the new Excel window waits behind
 // until the Agent activates it.
 type launchedBehind struct {

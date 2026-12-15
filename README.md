@@ -1,4 +1,4 @@
-# Dotway Agent
+# Dotway Desktop and Agent
 
 **[v2.0.0-rc.5 · Pre-release](https://github.com/trydotway/dotway/releases/tag/v2.0.0-rc.5)** · [All releases](https://github.com/trydotway/dotway/releases) · [Portal downloads](https://trydotway.com/portal/downloads) · [SHA-256 checksums](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/SHA256SUMS)
 
@@ -30,6 +30,10 @@ go build ./cmd/dotway-agent
 ```
 
 The Go toolchain requirement is declared by `dotway-agent/go.mod`.
+
+## Desktop builds
+
+The Wails v3 app bundles the native Agent. Use the Go toolchain specified by each module, Wails CLI v3.0.0 and Node 22. Linux builds require GTK4 and WebKitGTK 6.0 development headers. macOS builds require macOS and the Xcode command line tools. The [release workflow](.github/workflows/release.yml) records the exact build commands and pinned actions.
 
 ## Official releases
 

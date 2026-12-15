@@ -317,7 +317,7 @@ func ocrRecognize(img image.Image) (string, string, error) {
 // ocrBitmap copies img as 8-bit gray into a new SoftwareBitmap. The bitmap is
 // created already filled, so no buffer lock is ever held while OCR reads it
 // (holding a LockBuffer reference made RecognizeAsync fail intermittently
-// with WINCODEC_ERR_ALREADYLOCKED / E_ACCESSDENIED on ALOVIP-PC).
+// with WINCODEC_ERR_ALREADYLOCKED / E_ACCESSDENIED on the Windows test host).
 func ocrBitmap(img image.Image) (*ocrObject, error) {
 	bounds := img.Bounds()
 	gray := make([]byte, bounds.Dx()*bounds.Dy())

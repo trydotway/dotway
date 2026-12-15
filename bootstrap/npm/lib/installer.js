@@ -89,8 +89,19 @@ function validateNativeRelease(manifest, platform) {
   return { ...artifact, entry };
 }
 
+function archiveCommand(platform, env = process.env) {
+  if (platform.os !== 'windows') return 'tar';
+  // Git Bash may put GNU tar ahead of Windows bsdtar. It treats drive letters
+  // as remote hosts and cannot inspect the ZIP distributed for this platform.
+  const root = env.SystemRoot || env.WINDIR;
+  if (!root || !/^[A-Za-z]:[\\/]/.test(root)) {
+    throw new Error('An absolute Windows system directory is required to inspect the Agent ZIP');
+  }
+  return path.win32.join(root, 'System32', 'tar.exe');
+}
+
 function archiveList(platform, archive) {
-  const command = platform.os === 'windows' ? 'tar.exe' : 'tar';
+  const command = archiveCommand(platform);
   const args = platform.os === 'windows' ? ['-tf', archive] : ['-tzf', archive];
   const result = runCapture(command, args, { timeout: 30000 });
   if (result.error || result.status !== 0) {
@@ -106,7 +117,7 @@ function extractNativeArchive(platform, archive, destination, artifact) {
   if (normalized.some((entry) => !entry)) throw new Error('Dotway native release archive contains an unsafe path');
   if (!normalized.includes(artifact.entry)) throw new Error('Dotway native release archive does not contain the expected Agent');
   fs.mkdirSync(destination, { recursive: true, mode: 0o700 });
-  const command = platform.os === 'windows' ? 'tar.exe' : 'tar';
+  const command = archiveCommand(platform);
   const args = platform.os === 'windows' ? ['-xf', archive, '-C', destination] : ['-xzf', archive, '-C', destination];
   runChecked(command, args, { timeout: 120000 });
   const expected = path.join(destination, ...artifact.entry.split('/'));
@@ -245,6 +256,7 @@ function isWindowsAdministrator() {
 
 module.exports = {
   NATIVE_RELEASE,
+  archiveCommand,
   beginBinarySwap,
   commitBinarySwap,
   extractNativeArchive,

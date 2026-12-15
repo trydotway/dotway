@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -21,6 +22,27 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// A separate real server process keeps this fixture independent of the
+	// system Python installation and reverse DNS on hosted macOS runners.
+	if len(os.Args) == 2 && os.Args[1] == "serve-loopback-fixture" {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			panic(err)
+		}
+		defer ln.Close()
+		fmt.Printf("PORT %d READY\n", ln.Addr().(*net.TCPAddr).Port)
+		server := &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "fixture", http.StatusNotImplemented)
+			}),
+		}
+		time.AfterFunc(time.Minute, func() { _ = server.Close() })
+		if err := server.Serve(ln); err != nil && err != http.ErrServerClosed {
+			panic(err)
+		}
+		return
+	}
 	dir, err := os.MkdirTemp("", "dotway-core-tests-")
 	if err != nil {
 		panic(err)
@@ -353,18 +375,37 @@ func TestInstalledREPLFixtures(t *testing.T) {
 }
 func TestLongRunningDevServer(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("Unix Python fixture")
+		t.Skip("Unix PTY fixture")
 	}
-	command := `python3 -u -c 'from http.server import HTTPServer,BaseHTTPRequestHandler; s=HTTPServer(("127.0.0.1",0),BaseHTTPRequestHandler); print("PORT",s.server_port,flush=True); s.serve_forever()'`
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := "exec '" + strings.ReplaceAll(exe, "'", "'\\''") + "' serve-loopback-fixture"
 	result, err := startProcess(context.Background(), map[string]any{"command": command, "timeout_ms": 2000})
 	if err != nil {
 		t.Fatal(err)
 	}
 	pid := resultPID(t, result)
 	defer closeSession(t, pid)
-	match := regexp.MustCompile(`PORT (\d+)`).FindStringSubmatch(extractText(result))
-	if len(match) != 2 {
-		t.Fatal(result)
+	// A cold runner may still be starting the HTTP process when the initial
+	// response returns. Use the same bounded continuation contract as a client.
+	port := regexp.MustCompile(`PORT ([0-9]+) READY`)
+	text := extractText(result)
+	match := port.FindStringSubmatch(text)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for len(match) != 2 {
+		page, readErr := readProcessOutput(ctx, map[string]any{"pid": pid, "timeout_ms": 1000})
+		if readErr != nil {
+			t.Fatalf("HTTP fixture did not become ready: %v, output: %s", readErr, text)
+		}
+		output := extractText(page)
+		text += "\n" + output
+		match = port.FindStringSubmatch(text)
+		if len(match) != 2 && strings.Contains(output, "is finished") {
+			t.Fatalf("HTTP fixture exited before reporting its port: %s", text)
+		}
 	}
 	client := &http.Client{Timeout: time.Second}
 	for i := 0; i < 3; i++ {

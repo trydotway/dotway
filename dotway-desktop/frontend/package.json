@@ -1,0 +1,19 @@
+{
+  "name": "dotway-desktop-ui",
+  "private": true,
+  "version": "2.0.0-dev",
+  "type": "module",
+  "scripts": {
+    "dev": "node dev.mjs",
+    "typecheck": "tsc --noEmit",
+    "build:dev": "DOTWAY_DEV=1 node build.mjs",
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@wailsio/runtime": "3.0.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "typescript": "5.9.3"
+  }
+}

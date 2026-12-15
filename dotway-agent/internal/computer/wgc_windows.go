@@ -441,7 +441,7 @@ func captureScopedWindowWGC(ctx context.Context, item windowsScopeLayer, rect im
 		return nil, ErrUncontrollableWindow
 	}
 	// WGC captures the DWM extended frame bounds, which exclude the invisible
-	// resize borders that GetWindowRect includes (ALOVIP-PC, 125 %: item
+	// resize borders that GetWindowRect includes (the Windows test host, 125 %: item
 	// 1440x892 for a 1456x900 HWND). Capture exactly the frame bounds and
 	// place them in the layer; the invisible borders stay opaque black.
 	frame, err := windowsExtendedFrameBounds(item.hwnd)

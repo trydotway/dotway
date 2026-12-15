@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Name=Dotway
+Comment=Securely connect this device to Dotway.
+# The Exec line includes %u to pass the URL to the application
+Exec=/usr/local/bin/dotway %u
+Terminal=false
+Type=Application
+Icon=dotway
+Categories=Network;Utility;
+StartupWMClass=dotway

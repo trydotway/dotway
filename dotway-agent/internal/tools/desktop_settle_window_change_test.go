@@ -48,7 +48,7 @@ func TestDesktopUseV2SettleWaitsOutClosingDialog(t *testing.T) {
 	}
 }
 
-// stackMovingCapture replays ALOVIP-PC 2026-12-09: Enter closes Excel's Go To
+// stackMovingCapture replays the Windows test host 2026-12-09: Enter closes Excel's Go To
 // dialog; the settle capture sees the window stack change and must retry
 // instead of failing the action that already worked.
 type stackMovingCapture struct {

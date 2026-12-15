@@ -355,16 +355,31 @@ func TestLongRunningDevServer(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix Python fixture")
 	}
-	command := `python3 -u -c 'from http.server import HTTPServer,BaseHTTPRequestHandler; s=HTTPServer(("127.0.0.1",0),BaseHTTPRequestHandler); print("PORT",s.server_port,flush=True); s.serve_forever()'`
+	command := `python3 -u -c 'from http.server import HTTPServer,BaseHTTPRequestHandler; s=HTTPServer(("127.0.0.1",0),BaseHTTPRequestHandler); print(f"PORT {s.server_port} READY",flush=True); s.serve_forever()'`
 	result, err := startProcess(context.Background(), map[string]any{"command": command, "timeout_ms": 2000})
 	if err != nil {
 		t.Fatal(err)
 	}
 	pid := resultPID(t, result)
 	defer closeSession(t, pid)
-	match := regexp.MustCompile(`PORT (\d+)`).FindStringSubmatch(extractText(result))
-	if len(match) != 2 {
-		t.Fatal(result)
+	// A cold macOS runner may still be importing http.server when the initial
+	// response returns. Use the same bounded continuation contract as a client.
+	port := regexp.MustCompile(`PORT ([0-9]+) READY`)
+	text := extractText(result)
+	match := port.FindStringSubmatch(text)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for len(match) != 2 {
+		page, readErr := readProcessOutput(ctx, map[string]any{"pid": pid, "timeout_ms": 1000})
+		if readErr != nil {
+			t.Fatalf("HTTP fixture did not become ready: %v, output: %s", readErr, text)
+		}
+		output := extractText(page)
+		text += "\n" + output
+		match = port.FindStringSubmatch(text)
+		if len(match) != 2 && strings.Contains(output, "is finished") {
+			t.Fatalf("HTTP fixture exited before reporting its port: %s", text)
+		}
 	}
 	client := &http.Client{Timeout: time.Second}
 	for i := 0; i < 3; i++ {

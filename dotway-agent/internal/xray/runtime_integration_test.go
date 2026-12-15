@@ -141,12 +141,24 @@ func TestCDPExistingChromeEndToEnd(t *testing.T) {
 	if _, err := runtime.Tabs(context.Background(), "select", newIndex, "", sessionID, "alice"); err != nil {
 		t.Fatal(err)
 	}
-	selectedSnapshot, err := runtime.Snapshot(context.Background(), "", 20, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(resultText(selectedSnapshot), "Demo") {
-		t.Fatalf("selected tab snapshot is wrong: %s", resultText(selectedSnapshot))
+	// A tab can be listed at the destination URL before navigation commits.
+	// Require the selected tab and its content, including after an initial blank page.
+	ready, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	for {
+		selectedSnapshot, err := runtime.Snapshot(ready, "", 20, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := resultText(selectedSnapshot)
+		if strings.Contains(text, "tab=2") && strings.Contains(text, "Demo") {
+			break
+		}
+		select {
+		case <-ready.Done():
+			t.Fatalf("selected tab snapshot is wrong: %s", text)
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 	if _, err := runtime.Tabs(context.Background(), "close", newIndex, "", sessionID, "alice"); err != nil {
 		t.Fatal(err)

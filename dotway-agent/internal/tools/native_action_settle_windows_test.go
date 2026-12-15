@@ -151,7 +151,7 @@ func runSettleFixtureWindow() error {
 	}
 	createWindow := settleUser32.NewProc("CreateWindowExW")
 	const style = 0x00ca0000 | 0x02000000 // caption, sysmenu, minimize box; clip children
-	// Topmost: a maximized window that re-raises itself (ALOVIP-PC EgoLite)
+	// Topmost: a maximized window that re-raises itself (the Windows test host EgoLite)
 	// must not cover the fixture between the bind and the click hit-test.
 	const topmost = 0x00000008 // WS_EX_TOPMOST
 	hwnd, _, err := createWindow.Call(topmost, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(title)),

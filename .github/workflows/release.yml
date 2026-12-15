@@ -1,4 +1,4 @@
-name: Release public GoCore
+name: Release Dotway Desktop and Agent
 
 on:
   push:
@@ -105,6 +105,12 @@ jobs:
             echo "::error::SOURCE_SHA is missing or invalid"
             exit 1
           }
+      - name: Test packaging and SBOM generation
+        shell: bash
+        run: |
+          set -eu
+          (cd scripts/release/spec001-desktop && GO111MODULE=off go test .)
+          (cd scripts/release/spec001-sbom && GO111MODULE=off go test .)
       - name: Test
         working-directory: dotway-agent
         run: go test ./...
@@ -206,8 +212,93 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  desktop:
+    needs: gate
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            group: pc
+            targets: windows-amd64,linux-amd64
+          - runner: macos-15-intel
+            group: mac
+            targets: darwin-amd64,darwin-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.gate.outputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: |
+            dotway-desktop/go.sum
+            dotway-agent/go.sum
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+      - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libwebkitgtk-6.0-dev libx11-dev pkg-config
+      - name: Build installers from the resolved public commit
+        shell: bash
+        env:
+          REVISION: ${{ needs.gate.outputs.source_sha }}
+          TARGETS: ${{ matrix.targets }}
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0
+          export WAILS3="$RUNNER_TEMP/bin/wails3"
+          mkdir -p "$RUNNER_TEMP/out" desktop-dist
+          version="${RELEASE_REF#v}"
+          go run ./scripts/release/spec001-desktop/main.go \
+            --revision "$REVISION" --version "$version" --out "$RUNNER_TEMP/out" \
+            --gateway-origin https://mcp.trydotway.com --portal-origin https://trydotway.com \
+            --targets "$TARGETS"
+          pkg="$RUNNER_TEMP/out/$version-${REVISION:0:12}"
+          (cd "$pkg" && shasum -a 256 -c SHA256SUMS)
+          cp "$pkg/"*.spdx.json desktop-dist/
+          cp "$pkg/manifest.json" "desktop-dist/desktop-$GROUP.json"
+          if [[ "$GROUP" == mac ]]; then
+            for arch in amd64 arm64; do
+              archive="$pkg/dotway-$version-darwin-$arch-app.zip"
+              unpack="$RUNNER_TEMP/check-$arch"
+              unzip -q "$archive" -d "$unpack"
+              app="$unpack/dotway.app/Contents"
+              test "$(plutil -extract DotwayProductVersion raw "$app/Info.plist")" = "$version"
+              cpu=arm64
+              if [[ "$arch" == amd64 ]]; then cpu=x86_64; fi
+              for bin in dotway dotway-agent; do
+                test -x "$app/MacOS/$bin"
+                test "$(lipo -archs "$app/MacOS/$bin")" = "$cpu"
+              done
+              if [[ "$(uname -m)" == "$cpu" ]]; then
+                test "$("$app/MacOS/dotway-agent" version)" = "dotway-agent $version"
+              fi
+              cp "$archive" desktop-dist/
+            done
+          else
+            dpkg-deb --info "$pkg/"*.deb
+            cp "$pkg/"*.deb "$pkg/"*-setup.exe "$pkg/"*-payload.zip "$pkg/"*NOTICES.txt desktop-dist/
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dotway-desktop-${{ matrix.group }}
+          path: desktop-dist/*
+          if-no-files-found: error
+
   publish:
-    needs: [gate, build]
+    needs: [gate, build, desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -263,6 +354,21 @@ jobs:
           dist = Path("dist")
           version = os.environ["VERSION"].removeprefix("v")
           channel = "rc" if "-rc." in version else ("dev" if "-dev" in version else "stable")
+          for group in ('pc', 'mac'):
+              meta = json.loads((dist / ('desktop-' + group + '.json')).read_text())
+              if (meta['revision'] != os.environ['PUBLIC_SHA'] or meta['version'] != version or
+                  meta['gateway_origin'] != 'https://mcp.trydotway.com' or meta['portal_origin'] != 'https://trydotway.com'):
+                  raise SystemExit('Desktop release identity mismatch')
+              for item in meta['artifacts'] + meta['sboms'] + meta.get('payloads', []):
+                  name = item['name']
+                  if Path(name).name != name or hashlib.sha256((dist / name).read_bytes()).hexdigest() != item['sha256']:
+                      raise SystemExit('Invalid Desktop asset')
+          required = {f'dotway-{version}-{suffix}' for suffix in (
+              'darwin-amd64-app.zip', 'darwin-arm64-app.zip', 'linux-amd64.deb', 'windows-amd64-setup.exe')}
+          required.update(f'dotway-agent-{version}-{osname}-{arch}.' + ('exe.zip' if osname=='windows' else 'tar.gz')
+                          for osname in ('linux','windows','darwin') for arch in ('amd64','arm64'))
+          if not required.issubset({f.name for f in dist.iterdir()}):
+              raise SystemExit('Missing Desktop or Agent download')
           entries = []
           for path in sorted(p for p in dist.iterdir() if p.is_file()):
               data = path.read_bytes()
@@ -273,7 +379,7 @@ jobs:
               })
           manifest = {
               "schema": 1,
-              "product": "Dotway Agent",
+              "product": "Dotway Desktop and Agent",
               "version": version,
               "channel": channel,
               "publicSourceCommit": os.environ["PUBLIC_SHA"],
@@ -318,14 +424,19 @@ jobs:
           version="${VERSION#v}"
           private_sha="$(cat SOURCE_SHA)"
           {
-            echo "## Dotway GoCore ${version}"
+            echo "## Dotway Desktop and Agent ${version}"
+            echo
+            echo "For the desktop app, choose the Windows x64 setup, Linux x64 DEB or the macOS app archive for Intel (amd64) or Apple silicon (arm64)."
+            echo "For terminal use, choose a dotway-agent archive. The Windows payload archive is an installer component."
+            echo
+            echo "This update corrects stale Windows Agent registration and ZIP handling under Git Bash."
             echo
             echo "- Public source commit: \`${PUBLIC_SHA}\`"
             echo "- Private canonical source: \`${private_sha}\`"
             echo "- Integrity: SHA256SUMS + Sigstore bundle + GitHub build provenance + SBOM"
             echo
             if [[ "${version}" == *"-rc."* || "${version}" == *"-dev"* ]]; then
-              echo "> This is a prerelease for UAT. Windows/macOS OS-level code signing/notarization is not yet the stable release gate. Do not treat this build as stable."
+              echo "> For testing. The packages connect to production. Windows binaries are unsigned and macOS apps are not notarized."
             else
               echo "This stable release must satisfy the platform signing/notarization gates documented by Dotway."
             fi

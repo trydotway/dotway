@@ -246,7 +246,7 @@ func runNativeWindow(title string, stop <-chan struct{}, emit func(any) error) e
 	// Wake as soon as a message arrives (at most 10 ms otherwise). UI
 	// Automation reaches this window through cross-process WM_GETOBJECT
 	// messages; pumping only on a 10 ms ticker made every UIA call wait and
-	// the bounded 750 ms semantic walk time out on ALOVIP-PC.
+	// the bounded 750 ms semantic walk time out on the Windows test host.
 	msgWait := user32.NewProc("MsgWaitForMultipleObjectsEx")
 	const allInput, inputAvailable = 0x04FF, 0x0004 // QS_ALLINPUT, MWMO_INPUTAVAILABLE
 	for {

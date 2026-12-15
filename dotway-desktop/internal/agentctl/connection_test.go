@@ -1,0 +1,542 @@
+package agentctl
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakeConnectionBackend struct {
+	mu        sync.Mutex
+	status    Status
+	counts    map[string]int
+	hooks     map[string]func(context.Context) error
+	active    int
+	maxActive int
+	order     []string
+}
+
+func connectionFixture(enrolled, installed, running bool) *fakeConnectionBackend {
+	wanted := running
+	state := "stopped"
+	if running {
+		state = "ready"
+	}
+	return &fakeConnectionBackend{
+		status: Status{Enrolled: enrolled, ConnectionWanted: &wanted,
+			Lifecycle: Lifecycle{State: state},
+			Service:   ServiceStatus{Installed: installed, Enabled: installed, Running: running}},
+		counts: map[string]int{}, hooks: map[string]func(context.Context) error{},
+	}
+}
+
+func (f *fakeConnectionBackend) call(ctx context.Context, action string) error {
+	f.mu.Lock()
+	f.counts[action]++
+	f.order = append(f.order, action)
+	f.active++
+	if f.active > f.maxActive {
+		f.maxActive = f.active
+	}
+	hook := f.hooks[action]
+	f.mu.Unlock()
+	defer func() { f.mu.Lock(); f.active--; f.mu.Unlock() }()
+	if hook != nil {
+		return hook(ctx)
+	}
+	return nil
+}
+
+func (f *fakeConnectionBackend) Status(ctx context.Context) (Status, error) {
+	if err := f.call(ctx, "status"); err != nil {
+		return Status{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.status, nil
+}
+
+func (f *fakeConnectionBackend) update(action string, ctx context.Context, change func()) error {
+	if err := f.call(ctx, action); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	change()
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeConnectionBackend) Start(ctx context.Context) error {
+	return f.update("start", ctx, func() {
+		wanted := true
+		f.status.ConnectionWanted = &wanted
+		f.status.Service.Running = true
+		f.status.Lifecycle.State = "ready"
+	})
+}
+
+func (f *fakeConnectionBackend) RepairBackground(ctx context.Context) error {
+	return f.update("install", ctx, func() {
+		wanted := true
+		f.status.ConnectionWanted = &wanted
+		f.status.Service.Installed = true
+		f.status.Service.Enabled = true
+		f.status.Service.Running = true
+		f.status.Lifecycle.State = "ready"
+	})
+}
+
+func (f *fakeConnectionBackend) Disconnect(ctx context.Context) error {
+	return f.update("stop", ctx, func() {
+		wanted := false
+		f.status.ConnectionWanted = &wanted
+		f.status.Service.Running = false
+		f.status.AgentRunning = false
+		f.status.Lifecycle.State = "stopped"
+	})
+}
+
+func (f *fakeConnectionBackend) Enroll(ctx context.Context, _ func(string) error) error {
+	return f.update("enroll", ctx, func() {
+		f.status.Enrolled = true
+		f.status.Lifecycle.State = "enrolled_offline"
+	})
+}
+
+func (f *fakeConnectionBackend) LogoutProfile(ctx context.Context) error {
+	return f.update("logout", ctx, func() {
+		wanted := false
+		f.status.ConnectionWanted = &wanted
+		f.status.Enrolled = false
+		f.status.Service.Running = false
+		f.status.Lifecycle.State = "logged_out"
+	})
+}
+
+func waitSignal(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for controlled operation")
+	}
+}
+
+func waitSettled(t *testing.T, m *ConnectionManager) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for m.State().Pending {
+		if time.Now().After(deadline) {
+			t.Fatal("connection intent did not settle")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func checkConnection(t *testing.T, f *fakeConnectionBackend, running bool) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.status.Service.Running != running {
+		t.Fatalf("running=%v, want=%v; counts=%v", f.status.Service.Running, running, f.counts)
+	}
+	if f.maxActive > 1 {
+		t.Fatalf("overlapping Core operations: %d", f.maxActive)
+	}
+}
+
+func TestConnectionFreshOpenDoesNotStartAgent(t *testing.T) {
+	f := connectionFixture(false, false, false)
+	m := NewConnectionManager(f, nil, nil)
+	if m.State().Pending || f.status.SwitchOn() || len(f.counts) != 0 {
+		t.Fatal("opening desktop started an action")
+	}
+}
+
+func TestConnectionApprovalAutomaticallyStarts(t *testing.T) {
+	f := connectionFixture(false, false, false)
+	m := NewConnectionManager(f, nil, nil)
+	m.Request(true)
+	waitSettled(t, m)
+	checkConnection(t, f, true)
+	if f.counts["enroll"] != 1 || f.counts["install"] != 1 {
+		t.Fatalf("first approval did not install/start exactly once: %v", f.counts)
+	}
+}
+
+func TestConnectionOnAndOffAreIdempotent(t *testing.T) {
+	f := connectionFixture(true, true, false)
+	m := NewConnectionManager(f, nil, nil)
+	m.Request(true)
+	waitSettled(t, m)
+	m.Request(true)
+	waitSettled(t, m)
+	m.Request(false)
+	waitSettled(t, m)
+	m.Request(false)
+	waitSettled(t, m)
+	checkConnection(t, f, false)
+	if f.counts["start"] != 1 || f.counts["stop"] != 1 || f.counts["enroll"] != 0 {
+		t.Fatalf("repeated intent repeated an OS mutation: %v", f.counts)
+	}
+}
+
+func TestConnectionStaleReadyStartsStoppedAgent(t *testing.T) {
+	f := connectionFixture(true, true, false)
+	f.status.Lifecycle.State = "ready"
+	m := NewConnectionManager(f, nil, nil)
+	m.Request(true)
+	waitSettled(t, m)
+	checkConnection(t, f, true)
+	if f.counts["start"] != 1 {
+		t.Fatalf("stale ready skipped start: %v", f.counts)
+	}
+}
+
+func TestConnectionOffCancelsEnrollmentAndLateApproval(t *testing.T) {
+	f := connectionFixture(false, false, false)
+	entered := make(chan struct{})
+	f.hooks["enroll"] = func(ctx context.Context) error {
+		close(entered)
+		<-ctx.Done()
+		return nil // Simulate approval racing with cancellation.
+	}
+	m := NewConnectionManager(f, nil, nil)
+	m.Request(true)
+	waitSignal(t, entered)
+	if !m.State().Enrolling {
+		t.Fatal("enrollment state not visible")
+	}
+	m.Request(false)
+	waitSettled(t, m)
+	checkConnection(t, f, false)
+	if f.counts["install"] != 0 || f.counts["start"] != 0 {
+		t.Fatalf("late approval restarted Agent: %v", f.counts)
+	}
+	if m.State().Failure != "" {
+		t.Fatal("superseded enrollment error leaked")
+	}
+}
+
+func TestConnectionOnThenOffDuringStart(t *testing.T) {
+	f := connectionFixture(true, true, false)
+	entered := make(chan struct{})
+	f.hooks["start"] = func(ctx context.Context) error {
+		close(entered)
+		<-ctx.Done()
+		return nil // systemd may have accepted the start before CLI cancellation.
+	}
+	m := NewConnectionManager(f, nil, nil)
+	m.Request(true)
+	waitSignal(t, entered)
+	m.Request(false)
+	waitSettled(t, m)
+	checkConnection(t, f, false)
+	if f.counts["stop"] != 1 {
+		t.Fatalf("accepted start was not stopped: %v", f.counts)
+	}
+}
+
+func TestConnectionOffThenOnFinishesStopFirst(t *testing.T) {
+	f := connectionFixture(true, true, true)
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.hooks["stop"] = func(ctx context.Context) error {
+		close(entered)
+		select {
+		case <-ctx.Done():
+			return errors.New("stop was incorrectly canceled by ON")
+		case <-release:
+			return nil
+		}
+	}
+	m := NewConnectionManager(f, nil, nil)
+	m.Request(false)
+	waitSignal(t, entered)
+	m.Request(true)
+	close(release)
+	waitSettled(t, m)
+	checkConnection(t, f, true)
+	if f.counts["stop"] != 1 || f.counts["start"] != 1 {
+		t.Fatalf("bad order: %v", f.order)
+	}
+}
+
+func TestConnectionRapidToggleLastIntentWins(t *testing.T) {
+	for _, final := range []bool{true, false} {
+		name := "OFF"
+		if final {
+			name = "ON"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := connectionFixture(true, true, false)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			f.hooks["start"] = func(context.Context) error {
+				once.Do(func() { close(entered); <-release })
+				return nil
+			}
+			m := NewConnectionManager(f, nil, nil)
+			m.Request(true)
+			waitSignal(t, entered)
+			for i := 0; i < 10; i++ {
+				m.Request(i%2 == 0)
+			}
+			m.Request(final)
+			close(release)
+			waitSettled(t, m)
+			checkConnection(t, f, final)
+			if f.counts["enroll"] != 0 {
+				t.Fatal("toggle reenrolled device")
+			}
+		})
+	}
+}
+
+func TestConnectionOffDuringInstallStopsLateService(t *testing.T) {
+	f := connectionFixture(true, false, false)
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.hooks["install"] = func(context.Context) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	m := NewConnectionManager(f, nil, nil)
+	m.Request(true)
+	waitSignal(t, entered)
+	m.Request(false)
+	close(release)
+	waitSettled(t, m)
+	checkConnection(t, f, false)
+	if f.counts["stop"] != 1 {
+		t.Fatalf("late install escaped OFF: %v", f.counts)
+	}
+}
+
+func TestConnectionOffDuringHandshake(t *testing.T) {
+	f := connectionFixture(true, true, true)
+	f.status.Lifecycle.State = "connecting"
+	m := NewConnectionManager(f, nil, nil)
+	m.Request(false)
+	waitSettled(t, m)
+	checkConnection(t, f, false)
+}
+
+func TestConnectionSlowProbeDoesNotBlockOffRequest(t *testing.T) {
+	f := connectionFixture(true, true, false)
+	entered := make(chan struct{})
+	var once sync.Once
+	f.hooks["status"] = func(ctx context.Context) error {
+		var wait bool
+		once.Do(func() { close(entered); wait = true })
+		if wait {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}
+	m := NewConnectionManager(f, nil, nil)
+	m.Request(true)
+	waitSignal(t, entered)
+	m.Request(false)
+	waitSettled(t, m)
+	checkConnection(t, f, false)
+}
+
+func TestConnectionStartFailureSettlesAndAllowsRetry(t *testing.T) {
+	f := connectionFixture(true, true, false)
+	f.hooks["start"] = func(context.Context) error { return errors.New("start denied") }
+	m := NewConnectionManager(f, nil, nil)
+	m.Request(true)
+	waitSettled(t, m)
+	if m.State().Failure == "" {
+		t.Fatal("failed start not surfaced")
+	}
+	f.mu.Lock()
+	delete(f.hooks, "start")
+	f.mu.Unlock()
+	m.Request(true)
+	waitSettled(t, m)
+	checkConnection(t, f, true)
+	if m.State().Failure != "" {
+		t.Fatal("failure survived successful retry")
+	}
+}
+
+func TestConnectionLogoutCancelsLateEnrollment(t *testing.T) {
+	f := connectionFixture(false, false, false)
+	entered := make(chan struct{})
+	f.hooks["enroll"] = func(ctx context.Context) error { close(entered); <-ctx.Done(); return nil }
+	m := NewConnectionManager(f, nil, nil)
+	m.Request(true)
+	waitSignal(t, entered)
+	if err := m.Logout(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	waitSettled(t, m)
+	checkConnection(t, f, false)
+	if f.status.Enrolled || f.counts["install"] != 0 || f.counts["start"] != 0 {
+		t.Fatalf("logout resurrected profile: %v", f.counts)
+	}
+}
+
+func TestConnectionLogoutBarrierThenOnEnrollsAgain(t *testing.T) {
+	f := connectionFixture(true, true, true)
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.hooks["logout"] = func(context.Context) error { close(entered); <-release; return nil }
+	m := NewConnectionManager(f, nil, nil)
+	done := make(chan error, 1)
+	go func() { done <- m.Logout(t.Context()) }()
+	waitSignal(t, entered)
+	m.Request(true)
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	waitSettled(t, m)
+	checkConnection(t, f, true)
+	if f.counts["logout"] != 1 || f.counts["enroll"] != 1 {
+		t.Fatalf("new ON bypassed logout/new enrollment: %v", f.counts)
+	}
+}
+
+func TestConnectionReopenPreservesOffIntent(t *testing.T) {
+	f := connectionFixture(true, true, false)
+	m := NewConnectionManager(f, nil, nil)
+	if m.State().Pending || f.status.SwitchOn() {
+		t.Fatal("reopen changed durable OFF")
+	}
+	if len(f.counts) != 0 {
+		t.Fatal("reopen touched service")
+	}
+}
+
+func TestConnectionAuthFailureSwitchStaysOff(t *testing.T) {
+	wanted := true
+	for _, state := range []string{"auth_required", "revoked", "logged_out"} {
+		status := Status{Enrolled: true, ConnectionWanted: &wanted, Lifecycle: Lifecycle{State: state}}
+		if status.SwitchOn() {
+			t.Fatalf("%s must require explicit user action", state)
+		}
+	}
+}
+
+func TestConnectionAuthPresentationSurvivesMissingPairing(t *testing.T) {
+	status := Status{Lifecycle: Lifecycle{State: "auth_required"}}
+	state, _ := status.Presentation()
+	if state != "Sign in required" || status.SwitchOn() {
+		t.Fatalf("authorization error masked by missing cache: %s", state)
+	}
+}
+
+func TestConnectionOnReenablesInstalledDisabledService(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		name := "stopped"
+		if running {
+			name = "connected"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := connectionFixture(true, true, running)
+			f.status.Service.Enabled = false
+			m := NewConnectionManager(f, nil, nil)
+			m.Request(true)
+			waitSettled(t, m)
+			checkConnection(t, f, true)
+			if !f.status.Service.Enabled || !f.status.Enrolled || f.counts["install"] != 1 || f.counts["enroll"] != 0 {
+				t.Fatalf("ON did not restore login registration without reenrollment: %+v counts=%v", f.status, f.counts)
+			}
+			m.Request(true)
+			waitSettled(t, m)
+			if f.counts["install"] != 1 || f.counts["start"] != 0 {
+				t.Fatalf("repeated ON repeated repair/start: %v", f.counts)
+			}
+			m.Request(false)
+			waitSettled(t, m)
+			checkConnection(t, f, false)
+			if !f.status.Service.Installed || !f.status.Enrolled || *f.status.ConnectionWanted {
+				t.Fatalf("OFF removed registration/pairing or lost stopped intent: %+v", f.status)
+			}
+		})
+	}
+}
+
+func TestConnectionShutdownCancelsAndWaitsForPendingEnrollment(t *testing.T) {
+	f := connectionFixture(false, false, false)
+	entered, exited := make(chan struct{}), make(chan struct{})
+	f.hooks["enroll"] = func(ctx context.Context) error {
+		close(entered)
+		<-ctx.Done()
+		close(exited)
+		return ctx.Err()
+	}
+	m := NewConnectionManager(f, nil, nil)
+	m.Request(true)
+	waitSignal(t, entered)
+	if err := m.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-exited:
+	default:
+		t.Fatal("shutdown returned before enrollment worker exited")
+	}
+	checkConnection(t, f, false)
+	if m.State().Pending || f.counts["install"] != 0 || f.counts["start"] != 0 || f.counts["stop"] != 0 {
+		t.Fatalf("shutdown changed service state or left pending work: %v", f.counts)
+	}
+	m.Request(true)
+	if f.counts["enroll"] != 1 || m.State().Pending {
+		t.Fatal("closed desktop accepted new interactive enrollment")
+	}
+}
+
+func TestConnectionShutdownPreservesSettledIntentAndAgent(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		name := "OFF"
+		if running {
+			name = "ON"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := connectionFixture(true, true, running)
+			m := NewConnectionManager(f, nil, nil)
+			m.Request(running)
+			waitSettled(t, m)
+			beforeCalls := len(f.order)
+			if err := m.Shutdown(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			checkConnection(t, f, running)
+			if *f.status.ConnectionWanted != running || len(f.order) != beforeCalls || f.counts["stop"] != 0 {
+				t.Fatalf("desktop Quit changed established runtime state: %+v calls=%v", f.status, f.counts)
+			}
+		})
+	}
+}
+
+func TestConnectionShutdownFinishesAcceptedOff(t *testing.T) {
+	f := connectionFixture(true, true, true)
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.hooks["stop"] = func(ctx context.Context) error {
+		close(entered)
+		select {
+		case <-ctx.Done():
+			return errors.New("shutdown canceled an accepted OFF")
+		case <-release:
+			return nil
+		}
+	}
+	m := NewConnectionManager(f, nil, nil)
+	m.Request(false)
+	waitSignal(t, entered)
+	done := make(chan error, 1)
+	go func() { done <- m.Shutdown(t.Context()) }()
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	checkConnection(t, f, false)
+	if *f.status.ConnectionWanted || f.counts["stop"] != 1 {
+		t.Fatalf("shutdown lost OFF intent: %+v calls=%v", f.status, f.counts)
+	}
+}

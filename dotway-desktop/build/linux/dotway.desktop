@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Dotway
+Comment=Securely connect this device to Dotway.
+Exec=/usr/lib/dotway/dotway
+Icon=dotway
+Categories=Network;Utility;
+Terminal=false
+StartupNotify=false
+StartupWMClass=dotway

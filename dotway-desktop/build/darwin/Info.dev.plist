@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+	<dict>
+		<key>CFBundleExecutable</key>
+		<string>dotway</string>
+		<key>CFBundleGetInfoString</key>
+		<string>Dotway Desktop</string>
+		<key>CFBundleIconFile</key>
+		<string>icons.icns</string>
+		<key>CFBundleIdentifier</key>
+		<string>app.dotway.desktop</string>
+		<key>CFBundleDisplayName</key>
+		<string>Dotway</string>
+		<key>CFBundleName</key>
+		<string>Dotway</string>
+		<key>CFBundlePackageType</key>
+		<string>APPL</string>
+		<key>CFBundleShortVersionString</key>
+		<string>2.0.0</string>
+		<key>CFBundleVersion</key>
+		<string>2.0.0</string>
+		<key>LSMinimumSystemVersion</key>
+		<string>13.0</string>
+		<key>NSAppTransportSecurity</key>
+		<dict>
+			<key>NSAllowsLocalNetworking</key>
+			<true/>
+		</dict>
+		<key>NSHighResolutionCapable</key>
+		<true/>
+		<key>NSHumanReadableCopyright</key>
+		<string>(c) 2026 Dotway</string>
+	</dict>
+</plist>

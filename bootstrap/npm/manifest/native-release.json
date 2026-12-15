@@ -1,57 +1,14 @@
 {
   "schema": 1,
-  "enabled": true,
-  "version": "2.0.0-rc.5",
+  "enabled": false,
+  "version": "2.0.0-rc.6",
   "channel": "rc",
-  "sourceCommit": "9d76eb05aa8743850a9957ed22edc6cdfb4e1d59",
+  "sourceCommit": "",
   "allowedHosts": [
     "github.com",
     "release-assets.githubusercontent.com",
     "objects.githubusercontent.com"
   ],
-  "artifacts": {
-    "windows-amd64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/dotway-agent-2.0.0-rc.5-windows-amd64.exe.zip",
-      "sha256": "fcde82a225436a5b511f93ad445a61eb7fd035e5734a8e29c1b705b145a1c9be",
-      "size": 11870189,
-      "format": "zip",
-      "entry": "dotway-agent-2.0.0-rc.5-windows-amd64.exe"
-    },
-    "windows-arm64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/dotway-agent-2.0.0-rc.5-windows-arm64.exe.zip",
-      "sha256": "9100786822e34459b43e2bb7a2f937df47db6d595d607f9183819c2ea7fd8993",
-      "size": 10967841,
-      "format": "zip",
-      "entry": "dotway-agent-2.0.0-rc.5-windows-arm64.exe"
-    },
-    "linux-amd64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/dotway-agent-2.0.0-rc.5-linux-amd64.tar.gz",
-      "sha256": "002da0ff903b927adbf17d2625d87957c2a71dd15914b91051fb9f47c72d43cf",
-      "size": 11950107,
-      "format": "tar.gz",
-      "entry": "dotway-agent-2.0.0-rc.5-linux-amd64"
-    },
-    "linux-arm64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/dotway-agent-2.0.0-rc.5-linux-arm64.tar.gz",
-      "sha256": "db65a90467f1b4130b68672704037a5fed0a7f10441921141cf0f2da66bc6773",
-      "size": 11123570,
-      "format": "tar.gz",
-      "entry": "dotway-agent-2.0.0-rc.5-linux-arm64"
-    },
-    "darwin-amd64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/dotway-agent-2.0.0-rc.5-darwin-amd64.tar.gz",
-      "sha256": "b5a3a53a1961430e16f56593334ffaa3085a93872b212aaecc560d8b20dde5e3",
-      "size": 11886940,
-      "format": "tar.gz",
-      "entry": "dotway-agent-2.0.0-rc.5-darwin-amd64"
-    },
-    "darwin-arm64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.5/dotway-agent-2.0.0-rc.5-darwin-arm64.tar.gz",
-      "sha256": "c32825a3e77bd33e28d4b370379769c602d273a1aefce3b1176fa6537a813193",
-      "size": 11307770,
-      "format": "tar.gz",
-      "entry": "dotway-agent-2.0.0-rc.5-darwin-arm64"
-    }
-  },
-  "note": "Pinned to immutable GitHub prerelease v2.0.0-rc.5 after exact asset/hash/Sigstore/SBOM verification; approved for RC bootstrap only, not stable."
+  "artifacts": {},
+  "note": "Enable only after verifying the published GitHub release, archive contents, hashes and provenance."
 }

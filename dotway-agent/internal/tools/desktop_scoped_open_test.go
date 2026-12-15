@@ -8,7 +8,7 @@ import (
 	"dotway.dev/agent/internal/computer"
 )
 
-// notRunningApp replays ALOVIP-PC 2026-12-09: Excel is not running and the
+// notRunningApp replays the Windows test host 2026-12-09: Excel is not running and the
 // scoped launcher cannot resolve it. That is APP_NOT_FOUND; nothing asks the
 // user for a local approval any more.
 type notRunningApp struct {

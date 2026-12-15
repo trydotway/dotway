@@ -9,3 +9,4 @@
 - Forks/custom builds are welcome under BSD-3-Clause, but must not imply official Dotway endorsement.
 - Publish every RC and stable version to GitHub Releases with its platform downloads, checksums, SBOM and provenance. RCs are prereleases. Confirm the Latest label for the newest approved stable. A tag alone is incomplete.
 - Verify anonymous downloads for each OS and architecture, including macOS Intel and Apple Silicon. Keep the README and Portal download links aligned with that release.
+- Desktop releases use the checked-in Wails sources and the Windows, Linux and macOS recipes in this tree. Build the Agent and Desktop packages from the same release source. Publish all supported installers, Agent archives and their SBOMs on GitHub. Desktop packages must have the same production origins as the release manifest.

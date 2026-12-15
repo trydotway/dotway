@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -94,5 +95,36 @@ func TestPreferenceUpdatesComposeAndPersist(t *testing.T) {
 	before := store.Get()
 	if changed, err := store.Update(UIPreferenceChanges{Theme: &invalid}); changed || err == nil || store.Get() != before {
 		t.Fatalf("invalid edit changed = %t, error = %v", changed, err)
+	}
+}
+
+func TestStartupDefaultsAndLegacyMigration(t *testing.T) {
+	p := defaultPreferences()
+	if !p.LaunchAtLogin || p.ShowWindowOnStartup || !p.CheckUpdatesAutomatically {
+		t.Fatalf("unexpected startup defaults: %+v", p)
+	}
+	path := filepath.Join(t.TempDir(), "preferences.json")
+	raw := []byte(`{"language":"en-US","theme":"dark","viewMode":"default","updateChannel":"qa","advancedViewEnabled":true}`)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := &PreferenceStore{path: path, current: defaultPreferences()}
+	if err := store.load(); err != nil {
+		t.Fatal(err)
+	}
+	got := store.Get()
+	if got.UpdateChannel != "rc" || !got.LaunchAtLogin || got.ShowWindowOnStartup || got.Theme != ThemeDark {
+		t.Fatalf("unexpected migrated preferences: %+v", got)
+	}
+	vi := "vi-VN"
+	yes := true
+	if _, err := store.Update(UIPreferenceChanges{Language: &vi, ShowWindowOnStartup: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.load(); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Get(); got.Language != vi || !got.ShowWindowOnStartup {
+		t.Fatalf("persisted settings lost: %+v", got)
 	}
 }

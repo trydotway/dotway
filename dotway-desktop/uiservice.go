@@ -58,6 +58,7 @@ type UIService struct {
 
 	connections *agentctl.ConnectionManager
 	metadata    snapshotMetadataCache
+	updates     updateCache
 }
 
 func NewUIService(app *application.App, controller *agentctl.Controller, prefs *PreferenceStore, windows *WindowManager, version, portalURL, serverURL string) *UIService {
@@ -257,6 +258,9 @@ func (s *UIService) SavePreferences(_ context.Context, changes UIPreferenceChang
 	}
 	if changed {
 		s.app.Event.Emit("dotway:preferences-changed")
+		if after.CheckUpdatesAutomatically && (!before.CheckUpdatesAutomatically || before.UpdateChannel != after.UpdateChannel) {
+			go s.CheckForUpdates(context.Background())
+		}
 	}
 	return nil
 }
@@ -309,21 +313,39 @@ func (s *UIService) SetLaunchAtLogin(_ context.Context, enabled bool) error {
 	if s.app.Autostart == nil {
 		return errors.New("launch at login is unavailable on this platform")
 	}
-	if enabled {
-		return s.app.Autostart.EnableWithOptions(application.AutostartOptions{
-			Arguments: autostartArguments(os.Args),
-		})
+	previous, err := s.app.Autostart.IsEnabled()
+	if err != nil {
+		return err
 	}
-	return s.app.Autostart.Disable()
+	setEnabled := func(value bool) error {
+		if value {
+			return s.app.Autostart.EnableWithOptions(application.AutostartOptions{
+				Arguments: autostartArguments(os.Args),
+			})
+		}
+		return s.app.Autostart.Disable()
+	}
+	if err := setEnabled(enabled); err != nil {
+		return err
+	}
+	if _, err := s.prefs.Update(UIPreferenceChanges{LaunchAtLogin: &enabled}); err != nil {
+		return errors.Join(err, setEnabled(previous))
+	}
+	return nil
 }
 
 // Keep the same explicit environment and profile on the next login. Wails
 // validates and escapes each argument for the platform registration format.
 func autostartArguments(processArgs []string) []string {
-	if len(processArgs) < 2 {
-		return nil
+	args := []string{"--autostart"}
+	if len(processArgs) > 1 {
+		for _, arg := range processArgs[1:] {
+			if arg != "--autostart" && arg != "-autostart" && !strings.HasPrefix(arg, "--autostart=") && !strings.HasPrefix(arg, "-autostart=") {
+				args = append(args, arg)
+			}
+		}
 	}
-	return append([]string(nil), processArgs[1:]...)
+	return args
 }
 
 func (s *UIService) SetConnectOnStartup(_ context.Context, enabled bool) error {

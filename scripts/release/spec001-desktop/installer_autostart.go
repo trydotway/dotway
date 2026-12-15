@@ -293,6 +293,13 @@ func desktopAutostartArguments(exe, command string) ([]string, bool) {
 			return nil, false
 		}
 		seen[name] = true
+		// The Desktop login marker is a boolean flag, not an argument carrying a path.
+		if name == "autostart" {
+			if inline && value != "true" {
+				return nil, false
+			}
+			continue
+		}
 		if !inline {
 			i++
 			if i == len(argv) {
@@ -364,6 +371,16 @@ func readDesktopAutostartArguments(exe string) ([]string, error) {
 	return args, nil
 }
 
+func containsAutostartMarker(args []string) bool {
+	for _, arg := range args {
+		switch arg {
+		case "--autostart", "-autostart", "--autostart=true", "-autostart=true":
+			return true
+		}
+	}
+	return false
+}
+
 func configureDesktopAutostart(exe string, enabled bool) error {
 	if runtime.GOOS != "windows" {
 		return nil
@@ -375,6 +392,10 @@ func configureDesktopAutostart(exe string, enabled bool) error {
 		args, err := readDesktopAutostartArguments(exe)
 		if err != nil {
 			return err
+		}
+		// Preserve validated profile flags but add the marker to legacy registrations.
+		if !containsAutostartMarker(args) {
+			args = append([]string{"--autostart"}, args...)
 		}
 		cmd := exec.Command("reg.exe", "ADD", desktopAutostartRegistryKey,
 			"/v", desktopAutostartRegistryName, "/t", "REG_SZ",

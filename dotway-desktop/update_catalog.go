@@ -76,7 +76,7 @@ func desktopAssetName(version, osName, arch string) string {
 	prefix := "dotway-" + version + "-" + osName + "-" + arch
 	switch osName {
 	case "windows":
-		return prefix + "-setup.exe"
+		return prefix + ".msi"
 	case "linux":
 		return prefix + ".deb"
 	case "darwin":
@@ -115,7 +115,8 @@ func chooseUpdate(current, channel, osName, arch string, releases []githubReleas
 		}
 		// Metadata is discovery only, not a signature verification result.
 		// The signed-checksum verification remains mandatory before activation.
-		if !found[want] || !found["SHA256SUMS"] || !found["SHA256SUMS.sigstore.json"] || !found["release-manifest.json"] {
+		eligible := found[want] || (osName == "windows" && found[strings.TrimSuffix(want, ".msi")+"-setup.exe"])
+		if !eligible || !found["SHA256SUMS"] || !found["SHA256SUMS.sigstore.json"] || !found["release-manifest.json"] {
 			continue
 		}
 		best = candidate

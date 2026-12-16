@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Dotway" Manufacturer="Dotway" Language="1033" InstallerVersion="500"
+           Version="$(var.MsiVersion)" UpgradeCode="806E3C32-373D-4E07-A498-799126A0B376" Scope="perMachine">
+    <SummaryInformation Description="Dotway $(var.Version) for Windows x64" />
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of Dotway is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Launch Condition="Installed OR (VersionNT64)" Message="Dotway requires 64-bit Windows." />
+    <Icon Id="Dotway.exe" SourceFile="dotway.exe" />
+    <Property Id="ARPPRODUCTICON" Value="Dotway.exe" />
+    <Property Id="ARPURLINFOABOUT" Value="https://trydotway.com" />
+    <Property Id="ARPCOMMENTS" Value="Dotway $(var.Version)" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Dotway">
+        <Component Id="Desktop" Guid="*">
+          <File Id="DotwayDesktop" Source="dotway.exe" KeyPath="yes">
+            <Shortcut Id="StartDotway" Name="Dotway" Directory="ProgramMenuFolder" Advertise="yes"
+                      WorkingDirectory="INSTALLFOLDER" Icon="Dotway.exe" />
+          </File>
+        </Component>
+        <Component Id="Core" Guid="*"><File Source="dotway-agent.exe" KeyPath="yes" /></Component>
+        <Component Id="Payload" Guid="*"><File Source="payload.json" KeyPath="yes" /></Component>
+        <Component Id="VersionFile" Guid="*"><File Source="VERSION" KeyPath="yes" /></Component>
+        <Component Id="Notices" Guid="*"><File Source="THIRD_PARTY_NOTICES.txt" KeyPath="yes" /></Component>
+        <Component Id="CoreNotices" Guid="*"><File Source="CORE_THIRD_PARTY_NOTICES.txt" KeyPath="yes" /></Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="DotwayData" Name="Dotway">
+        <Directory Id="MachineConfig" Name="Config" />
+        <Directory Id="MachineLogs" Name="Logs" />
+        <Directory Id="MachineUpdates" Name="Updates" />
+        <Component Id="MachineData" Guid="2A30E2BF-1E5E-448F-A750-615CED58CCE7">
+          <RegistryValue Root="HKLM" Key="Software\Dotway\Desktop" Name="Version" Type="string" Value="$(var.Version)" KeyPath="yes" />
+          <CreateFolder><PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)" /></CreateFolder>
+          <CreateFolder Directory="MachineConfig"><PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)" /></CreateFolder>
+          <CreateFolder Directory="MachineLogs"><PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" /></CreateFolder>
+          <CreateFolder Directory="MachineUpdates"><PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" /></CreateFolder>
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Main" Title="Dotway" Level="1">
+      <ComponentRef Id="Desktop" /><ComponentRef Id="Core" /><ComponentRef Id="MachineData" />
+      <ComponentRef Id="Notices" /><ComponentRef Id="CoreNotices" />
+      <ComponentRef Id="Payload" /><ComponentRef Id="VersionFile" />
+    </Feature>
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Dotway" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <CustomAction Id="LaunchDotway" FileRef="DotwayDesktop" ExeCommand="" Execute="immediate" Return="asyncNoWait" Impersonate="yes" />
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="NOT Installed" Order="99" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="NOT Installed" Order="99" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchDotway" Order="1"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed AND NOT REMOVE" />
+    </UI>
+  </Package>
+</Wix>

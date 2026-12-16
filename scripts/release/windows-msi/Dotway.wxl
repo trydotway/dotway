@@ -1,0 +1,5 @@
+<WixLocalization xmlns="http://wixtoolset.org/schemas/v4/wxl" Culture="en-US">
+  <String Id="WelcomeDlgDescription" Value="Install or upgrade Dotway Desktop and its background Agent. Your account, device identity and settings will be kept. Exit the old Dotway app before upgrading." />
+  <String Id="VerifyReadyDlgInstallText" Value="Click Install to set up Dotway for all users in Program Files. Each Windows account keeps its own private device profile." />
+  <String Id="ExitDialogDescription" Value="Select Finish to close setup. Your account and device identity stay in your Windows profile." />
+</WixLocalization>

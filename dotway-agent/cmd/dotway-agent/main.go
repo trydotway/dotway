@@ -575,6 +575,11 @@ func serviceCommand(args []string) error {
 		return err
 	}
 	switch action {
+	case "adopt-msi":
+		if len(args) != 1 {
+			return errors.New("adopt-msi does not take arguments")
+		}
+		return platformservice.AdoptMachineInstallation()
 	case "install":
 		if err := platformservice.PreflightInstall(); err != nil {
 			return err

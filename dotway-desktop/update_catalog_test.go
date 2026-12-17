@@ -47,7 +47,7 @@ func TestChooseUpdate(t *testing.T) {
 	}
 }
 func TestAssetNames(t *testing.T) {
-	for _, tc := range []struct{ os, arch, want string }{{"windows", "amd64", "dotway-2.0.0-rc.6-windows-amd64-setup.exe"}, {"linux", "amd64", "dotway-2.0.0-rc.6-linux-amd64.deb"}, {"darwin", "amd64", "dotway-2.0.0-rc.6-darwin-amd64-app.zip"}, {"darwin", "arm64", "dotway-2.0.0-rc.6-darwin-arm64-app.zip"}} {
+	for _, tc := range []struct{ os, arch, want string }{{"windows", "amd64", "dotway-2.0.0-rc.6-windows-amd64.msi"}, {"linux", "amd64", "dotway-2.0.0-rc.6-linux-amd64.deb"}, {"darwin", "amd64", "dotway-2.0.0-rc.6-darwin-amd64-app.zip"}, {"darwin", "arm64", "dotway-2.0.0-rc.6-darwin-arm64-app.zip"}} {
 		if got := desktopAssetName("2.0.0-rc.6", tc.os, tc.arch); got != tc.want {
 			t.Errorf("got %s want %s", got, tc.want)
 		}
@@ -58,5 +58,18 @@ func TestRejectUnsafeVersion(t *testing.T) {
 		if _, ok := parseReleaseVersion(v); ok {
 			t.Errorf("accepted %q", v)
 		}
+	}
+}
+
+func TestLegacyWindowsDiscovery(t *testing.T) {
+	release := fixtureRelease("v2.0.0-rc.7", true, "windows", "amd64")
+	release.Assets[0].Name = "dotway-2.0.0-rc.7-windows-amd64-setup.exe"
+	if !chooseUpdate("2.0.0-rc.6", "rc", "windows", "amd64", []githubRelease{release}).Available {
+		t.Fatal("lost EXE compatibility")
+	}
+	release.Assets[0].Name = "dotway-2.0.0-rc.7-windows-amd64.msi"
+	release.Assets = release.Assets[:2]
+	if chooseUpdate("2.0.0-rc.6", "rc", "windows", "amd64", []githubRelease{release}).Available {
+		t.Fatal("accepted incomplete integrity metadata")
 	}
 }

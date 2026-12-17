@@ -67,6 +67,11 @@ func runApp() error {
 		}
 	}
 
+	if len(os.Args) == 1 {
+		if err := prepareMachineLaunch(); err != nil {
+			return err
+		}
+	}
 	cfg, err := agentctl.ResolveRegisteredProfile(context.Background(), agentctl.Config{
 		AgentPath: agentPath,
 		StateDir:  stateDir,

@@ -171,6 +171,13 @@ func start() error {
 	if pid, pidErr := readRunningPID(); pidErr == nil && processMatches(pid, cfg.BinaryPath) {
 		return nil
 	}
+	return startRegistered(cfg)
+}
+
+func startRegistered(cfg Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
 	stdout, err := os.OpenFile(filepath.Join(cfg.StateDir, "agent.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -215,6 +222,10 @@ func stop() error {
 	if err != nil {
 		return err
 	}
+	return stopRegistered(cfg, pid)
+}
+
+func stopRegistered(cfg Config, pid uint32) error {
 	if !processMatches(pid, cfg.BinaryPath) {
 		clearRunningPID(pid)
 		return nil

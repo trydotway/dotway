@@ -111,6 +111,7 @@ jobs:
           set -eu
           (cd scripts/release/spec001-desktop && GO111MODULE=off go test .)
           (cd scripts/release/spec001-sbom && GO111MODULE=off go test .)
+          (cd scripts/release/windows-msi && GO111MODULE=off go test .)
       - name: Test
         working-directory: dotway-agent
         run: go test ./...
@@ -223,7 +224,7 @@ jobs:
           - runner: ubuntu-24.04
             group: pc
             targets: windows-amd64,linux-amd64
-          - runner: macos-26-intel
+          - runner: macos-15
             group: mac
             targets: darwin-amd64,darwin-arm64
     runs-on: ${{ matrix.runner }}
@@ -289,16 +290,65 @@ jobs:
             done
           else
             dpkg-deb --info "$pkg/"*.deb
-            cp "$pkg/"*.deb "$pkg/"*-setup.exe "$pkg/"*-payload.zip "$pkg/"*NOTICES.txt desktop-dist/
+            cp "$pkg/"*.deb "$pkg/"*-payload.zip "$pkg/"*NOTICES.txt desktop-dist/
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: dotway-desktop-${{ matrix.group }}
+          name: ${{ matrix.group == 'pc' && 'input-desktop-pc' || 'dotway-desktop-mac' }}
+          path: desktop-dist/*
+          if-no-files-found: error
+
+  windows-msi:
+    needs: [gate, desktop]
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.gate.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: input-desktop-pc
+          path: input-pc
+      - name: Verify payload, bind x64 MSI and exercise installer
+        shell: pwsh
+        env:
+          REVISION: ${{ needs.gate.outputs.source_sha }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD) -ne $env:REVISION) {throw 'Source changed'}
+          $pins=@{
+            'wix'='F30EF0C74E2A986126539C5780BE93AC24E8136EAF723B1937B26272703AE173'
+            'wixtoolset.ui.wixext'='5EF2C707614B9F70B6BBADD2D4ABCB4124EFEE215E9B16BFBC80113079A604C7'
+          }
+          foreach ($name in $pins.Keys) {
+            $zip=Join-Path $env:RUNNER_TEMP "$name.zip"
+            Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/$name/5.0.2/$name.5.0.2.nupkg" -OutFile $zip
+            if ((Get-FileHash $zip).Hash -ne $pins[$name]) {throw 'WiX package hash mismatch'}
+            Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP $name)
+          }
+          $wix=Join-Path $env:RUNNER_TEMP 'wix/tools/net6.0/any/wix.dll'
+          $ui=Join-Path $env:RUNNER_TEMP 'wixtoolset.ui.wixext/wixext5/WixToolset.UI.wixext.dll'
+          $version=$env:RELEASE_REF.Substring(1)
+          New-Item -ItemType Directory -Path desktop-dist | Out-Null
+          go run ./scripts/release/windows-msi/main.go -manifest input-pc/desktop-pc.json -version $version -revision $env:REVISION -wix $wix -ui $ui -out desktop-dist
+          if ($LASTEXITCODE -ne 0) {throw 'Windows MSI assembly failed'}
+          Get-ChildItem input-pc -File -Include *.deb,*.spdx.json,*NOTICES.txt -Recurse | Copy-Item -Destination desktop-dist
+          ./scripts/release/windows-msi/verify.ps1 -Directory desktop-dist -Lifecycle
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dotway-desktop-pc
           path: desktop-dist/*
           if-no-files-found: error
 
   publish:
-    needs: [gate, build, desktop]
+    needs: [gate, build, desktop, windows-msi]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -364,7 +414,7 @@ jobs:
                   if Path(name).name != name or hashlib.sha256((dist / name).read_bytes()).hexdigest() != item['sha256']:
                       raise SystemExit('Invalid Desktop asset')
           required = {f'dotway-{version}-{suffix}' for suffix in (
-              'darwin-amd64-app.zip', 'darwin-arm64-app.zip', 'linux-amd64.deb', 'windows-amd64-setup.exe')}
+              'darwin-amd64-app.zip', 'darwin-arm64-app.zip', 'linux-amd64.deb', 'windows-amd64.msi')}
           required.update(f'dotway-agent-{version}-{osname}-{arch}.' + ('exe.zip' if osname=='windows' else 'tar.gz')
                           for osname in ('linux','windows','darwin') for arch in ('amd64','arm64'))
           if not required.issubset({f.name for f in dist.iterdir()}):
@@ -426,14 +476,10 @@ jobs:
           {
             echo "## Dotway Desktop and Agent ${version}"
             echo
-            echo "For the desktop app, choose the Windows x64 setup, Linux x64 DEB or the macOS app archive for Intel (amd64) or Apple silicon (arm64)."
-            echo "For terminal use, choose a dotway-agent archive. The Windows payload archive is an installer component."
+            echo "For the desktop app, choose the Windows x64 MSI, Linux x64 DEB or the macOS app archive for Intel (amd64) or Apple silicon (arm64)."
+            echo "For terminal use, choose a dotway-agent archive."
             echo
-            if [[ "$version" == "2.0.0-rc.7" ]]; then
-              echo "Desktop Settings: independent login and window-visibility preferences, English/Vietnamese UI, official release discovery and an update indicator. Administrator relaunch and full native platform acceptance are not included in this candidate."
-            else
-              echo "This update corrects stale Windows Agent registration and ZIP handling under Git Bash."
-            fi
+            echo "Close the previous Dotway app, install the MSI and launch Dotway from Start as the same Windows user. Keep your existing account, device identity and startup preferences."
             echo
             echo "- Public source commit: \`${PUBLIC_SHA}\`"
             echo "- Private canonical source: \`${private_sha}\`"

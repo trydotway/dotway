@@ -180,8 +180,7 @@ func buildWithOrigins(revision, version, out, requestedTargets, gateway, portal 
 	defer os.RemoveAll(work)
 	sourceZip := filepath.Join(work, "source.zip")
 	git := exec.Command("git", "archive", "--format=zip", "-o", sourceZip, revision,
-		"dotway-agent", "dotway-desktop", "release", whiteIcon, thirdPartyNotices, coreNotices, sbomTool,
-		"scripts/release/spec001-desktop/installer_autostart.go")
+		"dotway-agent", "dotway-desktop", "release", whiteIcon, thirdPartyNotices, coreNotices, sbomTool)
 	git.Stderr = os.Stderr
 	if err := git.Run(); err != nil {
 		return fmt.Errorf("archive source: %w", err)
@@ -244,12 +243,12 @@ func buildWithOrigins(revision, version, out, requestedTargets, gateway, portal 
 		switch platform {
 		case "windows":
 			var payload payloadFile
-			item, payload, err = buildWindows(source, work, stage, identity, noticePath, corePath)
+			payload, err = buildWindows(source, work, stage, identity, noticePath, corePath)
 			if err == nil {
 				release.Payloads = append(release.Payloads, payload)
 			}
 			bin := filepath.Join(work, "windows-payload")
-			binaries = []string{filepath.Join(bin, "dotway-agent.exe"), filepath.Join(bin, "dotway.exe"), filepath.Join(stage, item.Name)}
+			binaries = []string{filepath.Join(bin, "dotway-agent.exe"), filepath.Join(bin, "dotway.exe")}
 		case "darwin":
 			item, err = buildMac(source, work, stage, identity, arch, icon, noticePath, corePath)
 			bin := filepath.Join(work, "mac-"+arch, "dotway.app", "Contents", "MacOS")
@@ -266,7 +265,9 @@ func buildWithOrigins(revision, version, out, requestedTargets, gateway, portal 
 		if err != nil {
 			return err
 		}
-		release.Artifacts = append(release.Artifacts, item)
+		if platform != "windows" { // The Windows worker binds the verified payload into the final MSI.
+			release.Artifacts = append(release.Artifacts, item)
+		}
 		release.SBOMs = append(release.SBOMs, inventory)
 	}
 	sort.Slice(release.Artifacts, func(i, j int) bool { return release.Artifacts[i].Name < release.Artifacts[j].Name })
@@ -356,61 +357,63 @@ func revisionBuildNumber(revision string) (uint64, error) {
 	return number, nil
 }
 
-func buildWindows(source, work, stage string, identity releaseIdentity, noticePath, corePath string) (artifact, payloadFile, error) {
+func buildWindows(source, work, stage string, identity releaseIdentity, noticePath, corePath string) (payloadFile, error) {
 	payloadDir := filepath.Join(work, "windows-payload")
 	if err := os.MkdirAll(payloadDir, 0o700); err != nil {
-		return artifact{}, payloadFile{}, err
+		return payloadFile{}, err
 	}
 	agent := filepath.Join(payloadDir, "dotway-agent.exe")
 	desktop := filepath.Join(payloadDir, "dotway.exe")
 	if err := goBuild(filepath.Join(source, "dotway-agent"), "./cmd/dotway-agent", agent, "windows", "amd64", agentReleaseLDFlags(identity)); err != nil {
-		return artifact{}, payloadFile{}, err
+		return payloadFile{}, err
+	}
+	// Stamp the resource in the isolated export, never the source checkout.
+	info := filepath.Join(source, "dotway-desktop", "build", "windows", "info.json")
+	raw, err := os.ReadFile(info)
+	if err != nil {
+		return payloadFile{}, err
+	}
+	var metadata map[string]map[string]any
+	if err = json.Unmarshal(raw, &metadata); err != nil {
+		return payloadFile{}, err
+	}
+	props, ok := metadata["info"]["0409"].(map[string]any)
+	if !ok || metadata["fixed"] == nil {
+		return payloadFile{}, errors.New("invalid Windows resource metadata")
+	}
+	props["ProductVersion"] = identity.Version
+	base, rc, preview := strings.Cut(identity.Version, "-rc.")
+	build := "65535"
+	if preview {
+		build = rc
+		metadata["fixed"]["flags"] = "Prerelease"
+	}
+	numeric := base + "." + build
+	props["FileVersion"] = numeric
+	props["OriginalFilename"] = "dotway.exe"
+	metadata["fixed"]["file_version"] = numeric
+	metadata["fixed"]["product_version"] = numeric
+	raw, err = json.Marshal(metadata)
+	if err != nil {
+		return payloadFile{}, err
+	}
+	if err = os.WriteFile(info, raw, 0600); err != nil {
+		return payloadFile{}, err
 	}
 	if err := wailsBuildDesktop(source, desktop, "windows", "amd64", identity.Version); err != nil {
-		return artifact{}, payloadFile{}, err
+		return payloadFile{}, err
 	}
 	payloadZip := filepath.Join(work, "payload.zip")
 	if err := makePayloadZip(payloadZip, identity, []string{agent, desktop, noticePath, corePath}); err != nil {
-		return artifact{}, payloadFile{}, err
+		return payloadFile{}, err
 	}
 	payloadName := "dotway-" + identity.Version + "-windows-amd64-payload.zip"
 	stagedPayload := filepath.Join(stage, payloadName)
 	if err := copyFile(payloadZip, stagedPayload, 0o400); err != nil {
-		return artifact{}, payloadFile{}, err
+		return payloadFile{}, err
 	}
-	payloadItem, err := fileDigest(stagedPayload)
-	if err != nil {
-		return artifact{}, payloadFile{}, err
-	}
-	installerDir := filepath.Join(work, "windows-installer")
-	if err := os.MkdirAll(installerDir, 0o700); err != nil {
-		return artifact{}, payloadFile{}, err
-	}
-	template, err := fs.ReadFile(installerTemplate, "windows_installer.tmpl")
-	if err != nil {
-		return artifact{}, payloadFile{}, err
-	}
-	if err := os.WriteFile(filepath.Join(installerDir, "main.go"), template, 0o600); err != nil {
-		return artifact{}, payloadFile{}, err
-	}
-	if err := copyFile(filepath.Join(source, "scripts", "release", "spec001-desktop", "installer_autostart.go"),
-		filepath.Join(installerDir, "installer_autostart.go"), 0o600); err != nil {
-		return artifact{}, payloadFile{}, err
-	}
-	if err := copyFile(payloadZip, filepath.Join(installerDir, "payload.zip"), 0o600); err != nil {
-		return artifact{}, payloadFile{}, err
-	}
-	if err := os.WriteFile(filepath.Join(installerDir, "go.mod"), []byte("module dotway.dev/engineering-installer\n\ngo 1.26.0\n\ntoolchain go1.27.4\n"), 0o600); err != nil {
-		return artifact{}, payloadFile{}, err
-	}
-	name := "dotway-" + identity.Version + "-windows-amd64-setup.exe"
-	target := filepath.Join(stage, name)
-	if err := goBuild(installerDir, ".", target, "windows", "amd64",
-		"-X main.releaseVersion="+identity.Version); err != nil {
-		return artifact{}, payloadFile{}, err
-	}
-	setupItem, err := describe(target, "windows", "amd64", "exe", artifactSigning(identity), "manual-native-acceptance-pending")
-	return setupItem, payloadItem, err
+	return fileDigest(stagedPayload)
+
 }
 
 func buildMac(source, work, stage string, identity releaseIdentity, arch string, icon []byte, noticePath, corePath string) (artifact, error) {

@@ -1,6 +1,6 @@
 # Dotway Desktop and Agent
 
-**[v2.0.0-rc.6 · Pre-release](https://github.com/trydotway/dotway/releases/tag/v2.0.0-rc.6)** · [All releases](https://github.com/trydotway/dotway/releases) · [Portal downloads](https://trydotway.com/portal/downloads) · [SHA-256 checksums](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/SHA256SUMS)
+**[v2.0.0-rc.8 · Pre-release](https://github.com/trydotway/dotway/releases/tag/v2.0.0-rc.8)** · [All releases](https://github.com/trydotway/dotway/releases) · [Portal downloads](https://trydotway.com/portal/downloads) · [SHA-256 checksums](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/SHA256SUMS)
 
 **Dotway Desktop** includes the Agent. Install the app and use the connection switch. For terminal access alone, choose the Agent CLI archive.
 
@@ -8,16 +8,16 @@ This release candidate connects to production. It is intended for testing. Windo
 
 | System | Desktop | Agent CLI |
 | --- | --- | --- |
-| Windows x64 | [Setup EXE](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-2.0.0-rc.6-windows-amd64-setup.exe) | [ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-agent-2.0.0-rc.6-windows-amd64.exe.zip) |
-| Windows Arm64 | — | [ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-agent-2.0.0-rc.6-windows-arm64.exe.zip) |
-| macOS Apple silicon | [App ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-2.0.0-rc.6-darwin-arm64-app.zip) | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-agent-2.0.0-rc.6-darwin-arm64.tar.gz) |
-| macOS Intel | [App ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-2.0.0-rc.6-darwin-amd64-app.zip) | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-agent-2.0.0-rc.6-darwin-amd64.tar.gz) |
-| Linux x64 | [DEB](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-2.0.0-rc.6-linux-amd64.deb) | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-agent-2.0.0-rc.6-linux-amd64.tar.gz) |
-| Linux Arm64 | — | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.6/dotway-agent-2.0.0-rc.6-linux-arm64.tar.gz) |
+| Windows x64 | [Windows Installer (MSI)](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-2.0.0-rc.8-windows-amd64.msi) | [ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-windows-amd64.exe.zip) |
+| Windows Arm64 | — | [ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-windows-arm64.exe.zip) |
+| macOS Apple silicon | [App ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-2.0.0-rc.8-darwin-arm64-app.zip) | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-darwin-arm64.tar.gz) |
+| macOS Intel | [App ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-2.0.0-rc.8-darwin-amd64-app.zip) | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-darwin-amd64.tar.gz) |
+| Linux x64 | [DEB](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-2.0.0-rc.8-linux-amd64.deb) | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-linux-amd64.tar.gz) |
+| Linux Arm64 | — | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-linux-arm64.tar.gz) |
 
 ### Windows MSI upgrades
 
-Starting with the MSI candidate, close the previous Dotway app, run the x64 MSI and launch Dotway from Start under the same Windows account. Installation is machine-wide. Each user's profile, device identity and preferences stay separate. Keep the previous version until the upgraded client is verified. The download table tracks the last verified public release.
+To upgrade on Windows, close the previous Dotway app, run the x64 MSI and launch Dotway from Start under the same Windows account. Installation is machine-wide. Each user's profile, device identity and preferences stay separate. Keep the previous version until the upgraded client is verified. The download table tracks the last verified public release.
 
 ### Agent CLI setup
 

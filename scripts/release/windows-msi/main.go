@@ -69,31 +69,46 @@ func unpack(path, dir, version, revision, channel string) error {
 		return err
 	}
 	defer z.Close()
-	allowed := map[string]bool{"dotway.exe": true, "dotway-agent.exe": true, "THIRD_PARTY_NOTICES.txt": true, "CORE_THIRD_PARTY_NOTICES.txt": true, "payload.json": true}
+	// Match the full archive before writing. Destinations come only from this
+	// fixed list, never from ZIP names, even when compiling on Windows.
+	names := [...]string{"dotway.exe", "dotway-agent.exe", "THIRD_PARTY_NOTICES.txt", "CORE_THIRD_PARTY_NOTICES.txt", "payload.json"}
+	if len(z.File) != len(names) {
+		return errors.New("unexpected payload member count")
+	}
+	members := make(map[string]*zip.File, len(names))
 	for _, entry := range z.File {
-		if !allowed[entry.Name] || !entry.Mode().IsRegular() || entry.UncompressedSize64 > 100<<20 || entry.UncompressedSize64 == 0 {
+		if members[entry.Name] != nil || !entry.Mode().IsRegular() || entry.UncompressedSize64 > 100<<20 || entry.UncompressedSize64 == 0 {
 			return errors.New("invalid or duplicate payload member")
 		}
-		delete(allowed, entry.Name)
+		members[entry.Name] = entry
+	}
+	for _, name := range names {
+		if members[name] == nil {
+			return errors.New("missing payload files")
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, name := range names {
+		entry := members[name]
 		in, err := entry.Open()
 		if err != nil {
 			return err
 		}
-		target := filepath.Join(dir, entry.Name)
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		out, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			in.Close()
 			return err
 		}
-		n, err := io.Copy(out, io.LimitReader(in, 101<<20))
+		n, err := io.Copy(out, io.LimitReader(in, int64(entry.UncompressedSize64)+1))
 		if errors.Join(err, in.Close(), out.Close()) != nil || n != int64(entry.UncompressedSize64) {
 			return errors.New("corrupt payload")
 		}
 	}
-	if len(allowed) != 0 {
-		return errors.New("missing payload files")
-	}
-	data, err := os.ReadFile(filepath.Join(dir, "payload.json"))
+	data, err := root.ReadFile("payload.json")
 	if err != nil {
 		return err
 	}

@@ -21,7 +21,11 @@ func TestMSIVersion(t *testing.T) {
 	}
 }
 func TestUnpackRejectsUntrustedFiles(t *testing.T) {
-	for _, entries := range [][]string{{"../outside"}, {"dotway.exe", "dotway.exe"}, {"dotway-agent.exe"}, {"payload.json", "unapproved.dll"}} {
+	for _, last := range []string{"../outside", `..\outside`, "dir/../payload.json", "./payload.json", "/payload.json", `C:\payload.json`, "payload.json:stream", "PAYLOAD.JSON", "dotway.exe", "unapproved.dll", "", "symlink"} {
+		entries := []string{"dotway.exe", "dotway-agent.exe", "THIRD_PARTY_NOTICES.txt", "CORE_THIRD_PARTY_NOTICES.txt"}
+		if last != "" {
+			entries = append(entries, last)
+		}
 		root := t.TempDir()
 		path := filepath.Join(root, "test.zip")
 		f, e := os.Create(path)
@@ -30,7 +34,12 @@ func TestUnpackRejectsUntrustedFiles(t *testing.T) {
 		}
 		w := zip.NewWriter(f)
 		for _, name := range entries {
-			part, err := w.Create(name)
+			hdr := &zip.FileHeader{Name: name}
+			if name == "symlink" {
+				hdr.Name = "payload.json"
+				hdr.SetMode(os.ModeSymlink | 0777)
+			}
+			part, err := w.CreateHeader(hdr)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -41,9 +50,14 @@ func TestUnpackRejectsUntrustedFiles(t *testing.T) {
 		}
 		f.Close()
 		dir := filepath.Join(root, "extract")
-		os.Mkdir(dir, 0700)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
 		if unpack(path, dir, "2.0.0", strings.Repeat("a", 40), "stable") == nil {
-			t.Fatal("invalid archive accepted")
+			t.Fatalf("invalid archive accepted for %q", last)
+		}
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+			t.Fatalf("invalid member %q must fail before extraction: %v %v", last, files, err)
 		}
 		if _, e = os.Stat(filepath.Join(root, "outside")); !os.IsNotExist(e) {
 			t.Fatal("extracted outside the work directory")

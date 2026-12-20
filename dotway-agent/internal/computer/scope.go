@@ -76,11 +76,20 @@ type ScopedApps interface {
 	OpenScoped(context.Context, string, func(string) bool) (string, error)
 }
 
+// WindowLister enumerates visible top-level application windows, topmost
+// first, with the same identities ActivateScoped accepts as window_id. It
+// never changes focus or sends input.
+type WindowLister interface {
+	ListWindows(context.Context) ([]Window, error)
+}
+
 // scopeLayer holds isolated window pixels aligned with the window rectangle.
 // A layer without pixels is fully masked, including any lower layers it covers.
+// masked lists the parts of a rendered window that policy painted black.
 type scopeLayer struct {
 	rect   image.Rectangle
 	pixels image.Image
+	masked []image.Rectangle
 }
 
 // scopedCaptureBound caps one scoped render: PrintWindow is synchronous and

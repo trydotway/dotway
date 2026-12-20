@@ -1,7 +1,7 @@
 {
   "manifest": {
     "protocol": "013.1",
-    "digest": "sha256:c5d612aa713b0ef5df45d8807044e18e5b997c84f05edb0a5638e3bfe485b6dd",
+    "digest": "sha256:848756848d63d382af93ccb1da3664c984a8e9f853dcd5380c62369760f051bf",
     "count": 34
   },
   "tools": [
@@ -67,6 +67,11 @@
                 "type": "null"
               }
             ]
+          },
+          "expectedRevision": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$",
+            "description": "Optional revision from get_config. A stale revision is rejected without changing policy."
           },
           "origin": {
             "type": "string",
@@ -930,7 +935,7 @@
     },
     {
       "name": "screen.capture_region",
-      "description": "Capture a rectangular desktop region and return a PNG image.",
+      "description": "Capture a rectangular desktop region. Use format=jpeg and max_edge to reduce image payload and model vision tokens; PNG at native size remains the default.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -949,6 +954,20 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 8192
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "jpeg",
+              "png"
+            ],
+            "default": "png"
+          },
+          "max_edge": {
+            "type": "integer",
+            "minimum": 128,
+            "maximum": 4096,
+            "description": "Optional longest output edge; downscales only and never upscales."
           }
         },
         "required": [

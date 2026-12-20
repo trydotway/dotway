@@ -138,3 +138,25 @@ func BenchmarkDesktopScopedSyntheticActionSettle(b *testing.B) {
 	b.ReportMetric(float64(samples[(len(samples)-1)/2])/float64(time.Millisecond), "p50-ms")
 	b.ReportMetric(float64(samples[(95*len(samples)+99)/100-1])/float64(time.Millisecond), "p95-ms")
 }
+
+// Match the declared byte budget against the actual wire image, including
+// JPEG/PNG lengths requiring one or two Base64 padding characters.
+func TestDesktopUseV2ImageByteCountMatchesWirePayload(t *testing.T) {
+	for _, format := range []string{"jpeg", "png"} {
+		for width := 128; width <= 136; width++ {
+			v, f, g := newScopedFixture()
+			g.granted[f.window.ScopeID] = true
+			args := v2Args(map[string]any{"type": "observe", "mode": "region", "region": map[string]any{"x": 40, "y": 30, "width": width, "height": 91}, "format": format, "max_edge": 256})
+			response, state, _ := runV2(t, v, args)
+			block := response["content"].([]any)[0].(map[string]any)
+			raw, err := base64.StdEncoding.DecodeString(block["data"].(string))
+			if err != nil {
+				t.Fatal(err)
+			}
+			obs := state["observation"].(map[string]any)
+			if got := obs["bytes"]; got != len(raw) {
+				t.Errorf("%s width=%d bytes=%v want actual payload=%d", format, width, got, len(raw))
+			}
+		}
+	}
+}

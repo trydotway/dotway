@@ -221,3 +221,38 @@ func TestDesktopVerifyFileUsesExplicitPolicyRoots(t *testing.T) {
 		}
 	}
 }
+
+// Focus or permission that changes while the frame is being rendered must not
+// deliver that frame, whichever window the pixels came from.
+func TestDesktopFocusChangeDuringCaptureReturnsNoImage(t *testing.T) {
+	for name, change := range map[string]func(*scopedFixture, *fakeGrants){
+		"other app": func(f *scopedFixture, _ *fakeGrants) {
+			f.window.ScopeID, f.window.WindowID = strings.Repeat("c", 32), strings.Repeat("d", 32)
+		},
+		"other granted app": func(f *scopedFixture, g *fakeGrants) {
+			f.window.ScopeID, f.window.WindowID = strings.Repeat("c", 32), strings.Repeat("d", 32)
+			g.granted[f.window.ScopeID] = true
+		},
+		"other window of the app": func(f *scopedFixture, _ *fakeGrants) { f.window.WindowID = strings.Repeat("d", 32) },
+		"protected window":        func(f *scopedFixture, _ *fakeGrants) { f.window.Controllable = false },
+		"grant withdrawn": func(f *scopedFixture, g *fakeGrants) {
+			delete(g.granted, f.window.ScopeID)
+			g.generation++
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v, f, g := newScopedFixture()
+			g.granted[f.window.ScopeID] = true
+			f.beforeFrame = func() { change(f, g); f.beforeFrame = nil }
+			response, state, _ := runV2(t, v, v2Args(map[string]any{"type": "observe", "mode": "window"}))
+			if state["status"] == "ready" || response["isError"] != true || state["observation"] != nil {
+				t.Fatalf("frame delivered after the change: %+v", state)
+			}
+			for _, item := range response["content"].([]any) {
+				if item.(map[string]any)["type"] == "image" {
+					t.Fatal("image returned after the change")
+				}
+			}
+		})
+	}
+}

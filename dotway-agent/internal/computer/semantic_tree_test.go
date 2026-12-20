@@ -227,3 +227,74 @@ func TestDesktopSemanticTreeEntersGridsOnlyForCellQueries(t *testing.T) {
 		t.Fatalf("a cell query did not reach the cell: %v / %v", got, err)
 	}
 }
+
+type staleSemanticFixtureNode struct {
+	child, sibling                                      semanticTreeNode
+	staleChild, staleSibling, staleOwned, staleDescribe bool
+	released                                            int
+}
+
+func (n *staleSemanticFixtureNode) firstChild(context.Context) (semanticTreeNode, error) {
+	if n.staleChild {
+		return nil, ErrSemanticStale
+	}
+	return n.child, nil
+}
+func (n *staleSemanticFixtureNode) nextSibling(context.Context) (semanticTreeNode, error) {
+	if n.staleSibling {
+		return nil, ErrSemanticStale
+	}
+	return n.sibling, nil
+}
+func (n *staleSemanticFixtureNode) owned(context.Context) (bool, error) {
+	if n.staleOwned {
+		return false, ErrSemanticStale
+	}
+	return true, nil
+}
+func (n *staleSemanticFixtureNode) describe(context.Context) (SemanticElement, bool, error) {
+	if n.staleDescribe {
+		return SemanticElement{}, false, ErrSemanticStale
+	}
+	return SemanticElement{
+		NativeID: "live-node",
+		Role:     "button",
+		Name:     "safe",
+		Bounds:   image.Rect(1, 1, 4, 4),
+	}, true, nil
+}
+func (n *staleSemanticFixtureNode) value(context.Context) (string, error) { return "", nil }
+func (n *staleSemanticFixtureNode) release()                              { n.released++ }
+
+func TestDesktopSemanticTreePrunesStaleNativeBranches(t *testing.T) {
+	query := SemanticQuery{Role: "button", Limit: 4, MaxDepth: 4}
+	tests := map[string]semanticTreeNode{
+		"stale child branch": &staleSemanticFixtureNode{
+			child: &staleSemanticFixtureNode{staleChild: true},
+		},
+		"stale owned node": &staleSemanticFixtureNode{
+			child: &staleSemanticFixtureNode{staleOwned: true},
+		},
+		"stale describe node": &staleSemanticFixtureNode{
+			child: &staleSemanticFixtureNode{staleDescribe: true},
+		},
+		"stale sibling link": &staleSemanticFixtureNode{
+			child: &staleSemanticFixtureNode{staleSibling: true},
+		},
+	}
+	for name, root := range tests {
+		t.Run(name, func(t *testing.T) {
+			if _, err := findSemanticTree(t.Context(), root, query); err != nil {
+				t.Fatalf("stale native branch failed the whole bounded read: %v", err)
+			}
+		})
+	}
+}
+
+func TestDesktopSemanticTreeRootStaleStillFailsClosed(t *testing.T) {
+	root := &staleSemanticFixtureNode{staleOwned: true}
+	_, err := findSemanticTree(t.Context(), root, SemanticQuery{Role: "button", Limit: 1, MaxDepth: 2})
+	if !errors.Is(err, ErrSemanticStale) {
+		t.Fatalf("root stale must be reacquired by the platform reader, got %v", err)
+	}
+}

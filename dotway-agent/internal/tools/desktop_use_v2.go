@@ -62,17 +62,35 @@ type v2Options struct {
 var v2Fields = map[string]map[string]bool{
 	"activate": {"type": true, "app": true, "window_id": true, "scope_id": true, "settle": true, "verify": true},
 	"open":     {"type": true, "app": true, "expect_title": true, "settle": true, "verify": true},
-	"key":      {"type": true, "keys": true, "repeat": true, "platform_shortcuts": true, "settle": true, "verify": true},
-	"type":     {"type": true, "text": true, "newline": true, "tab": true, "commit": true, "settle": true, "verify": true},
-	"click":    {"type": true, "x": true, "y": true, "space": true, "button": true, "count": true, "modifiers": true, "settle": true, "verify": true},
-	"move":     {"type": true, "x": true, "y": true, "space": true, "settle": true, "verify": true},
-	"scroll":   {"type": true, "x": true, "y": true, "dx": true, "dy": true, "space": true, "settle": true, "verify": true},
-	"drag":     {"type": true, "from": true, "to": true, "space": true, "steps": true, "hold_ms": true, "settle": true, "verify": true},
-	"wait_for": {"type": true, "condition": true, "timeout_ms": true},
-	"observe":  {"type": true, "mode": true, "max_edge": true, "format": true, "region": true},
-	"verify":   {"type": true, "condition": true},
-	"invoke":   {"type": true, "element_ref": true, "settle": true, "verify": true},
+	"key":      {"type": true, "keys": true, "repeat": true, "platform_shortcuts": true, "scope_id": true, "settle": true, "verify": true},
+	"type":     {"type": true, "text": true, "newline": true, "tab": true, "commit": true, "scope_id": true, "settle": true, "verify": true},
+	"click":    {"type": true, "x": true, "y": true, "space": true, "button": true, "count": true, "modifiers": true, "scope_id": true, "settle": true, "verify": true},
+	"move":     {"type": true, "x": true, "y": true, "space": true, "scope_id": true, "settle": true, "verify": true},
+	"scroll":   {"type": true, "x": true, "y": true, "dx": true, "dy": true, "space": true, "scope_id": true, "settle": true, "verify": true},
+	"drag":     {"type": true, "from": true, "to": true, "space": true, "steps": true, "hold_ms": true, "scope_id": true, "settle": true, "verify": true},
+	"wait_for": {"type": true, "condition": true, "timeout_ms": true, "scope_id": true},
+	"observe":  {"type": true, "mode": true, "max_edge": true, "format": true, "region": true, "scope_id": true},
+	"verify":   {"type": true, "condition": true, "scope_id": true},
+	"invoke":   {"type": true, "element_ref": true, "scope_id": true, "settle": true, "verify": true},
+	// list_windows is passive: it reports top-level windows so a caller can
+	// activate an exact window_id instead of guessing from process lists.
+	"list_windows": {"type": true, "scope_id": true},
 }
+
+// v2TypeList names every contract-2 action type for error messages, so the
+// message can never drift from what the validator accepts.
+func v2TypeList() string {
+	kinds := make([]string, 0, len(v2Fields))
+	for kind := range v2Fields {
+		kinds = append(kinds, kind)
+	}
+	sort.Strings(kinds)
+	return strings.Join(kinds, ", ")
+}
+
+// minDragDistance is the shortest drag, in screen pixels, that applications
+// reliably treat as a drag. Shorter drags are still sent but are flagged.
+const minDragDistance = 24
 
 var v2Mutating = map[string]bool{"activate": true, "open": true, "key": true, "type": true, "click": true, "move": true, "scroll": true, "drag": true, "invoke": true}
 
@@ -262,7 +280,11 @@ func parseCondition(raw any, wait bool) (string, any, error) {
 				return "", nil, fmt.Errorf("%s is only valid for wait_for", k)
 			}
 			if v != true {
-				return "", nil, fmt.Errorf("%s must be true", k)
+				msg := fmt.Sprintf(`%s must be the boolean true, for example {"%s": true}`, k, k)
+				if k == "region_stable" {
+					msg += "; it takes no rect and waits until the in-scope window stops changing (use region_change {rect} to wait for one area)"
+				}
+				return "", nil, errors.New(msg)
 			}
 			return k, true, nil
 		}
@@ -286,9 +308,15 @@ func parsePair(raw any, name string) (image.Point, error) {
 
 func validateV2Action(a map[string]any) error {
 	kind, _ := a["type"].(string)
+	if kind == "draw" {
+		return errors.New("draw is a contract 1 multi-point action. Contract 2 drag supports a straight segment only. No input sent")
+	}
+	if kind == "wait" {
+		return errors.New(`wait is a contract 1 action. In contract 2 use {"type": "wait_for", "condition": {"title_contains": "..."}}. No input sent`)
+	}
 	fields, ok := v2Fields[kind]
 	if !ok {
-		return errors.New("type must be activate, open, key, type, click, drag, wait_for, observe or verify")
+		return errors.New("type must be one of " + v2TypeList())
 	}
 	for f := range a {
 		if !fields[f] {
@@ -306,6 +334,14 @@ func validateV2Action(a map[string]any) error {
 	if c, ok := a["verify"]; ok {
 		if _, _, err := parseCondition(c, false); err != nil {
 			return fmt.Errorf("verify: %w", err)
+		}
+	}
+	if kind != "activate" {
+		if raw, present := a["scope_id"]; present {
+			scope, ok := raw.(string)
+			if !ok || len(scope) != 32 {
+				return errors.New("scope_id must be a 32-character observed identity")
+			}
 		}
 	}
 	switch kind {

@@ -13,9 +13,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15, macos-26-intel]
+        os: [ubuntu-latest, windows-latest, macos-26, macos-26-intel]
     runs-on: ${{ matrix.os }}
     steps:
+      - name: Verify Apple silicon runner
+        if: matrix.os == 'macos-26'
+        shell: bash
+        run: test "$(uname -m)" = arm64
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
@@ -49,9 +53,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15, macos-26-intel]
+        os: [ubuntu-latest, windows-latest, macos-26, macos-26-intel]
     runs-on: ${{ matrix.os }}
     steps:
+      - name: Verify Apple silicon runner
+        if: matrix.os == 'macos-26'
+        shell: bash
+        run: test "$(uname -m)" = arm64
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:

@@ -25,9 +25,12 @@ import (
 	"dotway.dev/agent/internal/tools"
 )
 
-// currentServiceStatus is a read-only service query; tests replace it so they
-// never touch the host service manager.
-var currentServiceStatus = platformservice.CurrentStatus
+// Read-only service queries are replaceable in tests so they never touch the
+// host service manager.
+var (
+	currentServiceStatus      = platformservice.CurrentStatus
+	currentSystemRegistration = platformservice.CurrentSystemRegistration
+)
 
 type commonOptions struct {
 	stateDir          string
@@ -113,17 +116,20 @@ func usage(w io.Writer, interactive bool) {
 		"",
 		"Usage:",
 		"  dotway-agent enroll [--server URL] [--state-dir PATH]",
-		"  dotway-agent connect [--background] [--server URL] [--state-dir PATH]",
-		"  dotway-agent disconnect [--state-dir PATH]",
+		"  dotway-agent connect [--background] [--scope user|system] [--server URL] [--state-dir PATH]",
+		"  dotway-agent disconnect [--scope user|system] [--state-dir PATH]",
 		"  dotway-agent status [--state-dir PATH]",
 		"  dotway-agent logout [--state-dir PATH]",
 		"  dotway-agent unenroll [--server URL] [--state-dir PATH]",
 		"  dotway-agent migrate [--state-dir PATH] [--legacy-state-dir PATH]",
-		"  dotway-agent service install|start|stop|restart|status|config|uninstall",
+		"  dotway-agent service install|start|stop|restart|status|config|uninstall [--scope user|system]",
+		"    Linux system install additionally requires --run-as-user USER and an explicit --state-dir.",
 		"  dotway-agent serve [--listen 127.0.0.1:9188]",
 		"  dotway-agent manifest",
 		"  dotway-agent diagnostics [--json] [--state-dir PATH]",
 		"  dotway-agent activity [--limit N] [--since DURATION] [--json|--export]",
+		"  dotway-agent config get [--json] [KEY]",
+		"  dotway-agent config set [--expected-revision REV] [--json] KEY VALUE",
 		"  dotway-agent config check|recover [--apply --plan ID] [--json]",
 		"  dotway-agent computer-use enable|disable|status",
 		"  dotway-agent version",
@@ -147,6 +153,17 @@ func addConnectionFlags(set *flag.FlagSet, options *commonOptions) {
 	set.BoolVar(&options.noLegacyMigration, "no-legacy-migration", false, "keep an explicit state directory independent of the legacy Agent")
 }
 
+func parseServiceScope(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "user":
+		return false, nil
+	case "system":
+		return true, nil
+	default:
+		return false, fmt.Errorf("unsupported Dotway service scope %q (use user or system)", raw)
+	}
+}
+
 func registry(stateDir string) (*engine.Registry, error) {
 	return registryForSession(nil, stateDir)
 }
@@ -161,6 +178,34 @@ func registryForSession(ctx context.Context, stateDir string) (*engine.Registry,
 		return nil, err
 	}
 	if err = tools.RegisterCoreForSession(ctx, result, stateDir); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func prepareRemoteDisconnect(stateDir string) error {
+	if err := remote.WriteConnectionIntent(stateDir, "stopped"); err != nil {
+		return err
+	}
+	// The connection intent is authoritative. Lifecycle telemetry is best-effort
+	// here; Runner writes the terminal state only after the receipt is sent and
+	// the transport has closed.
+	_ = remote.WriteLifecycle(stateDir, "stopping", map[string]any{
+		"reason":                    "remote_agent_disconnect",
+		"operating_system_shutdown": false,
+		"enrollment_preserved":      true,
+	})
+	return nil
+}
+
+func remoteRegistryForSession(ctx context.Context, stateDir string) (*engine.Registry, error) {
+	result, err := registryForSession(ctx, stateDir)
+	if err != nil {
+		return nil, err
+	}
+	if err = tools.RegisterAgentLifecycle(result, func(context.Context) error {
+		return prepareRemoteDisconnect(stateDir)
+	}); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -316,26 +361,72 @@ func connect(args []string) error {
 	var options commonOptions
 	addConnectionFlags(set, &options)
 	background := set.Bool("background", false, "start the registered background Agent and return")
+	scope := set.String("scope", "user", "background service scope: user or system")
 	if err := set.Parse(args); err != nil {
 		return err
 	}
+	systemScope, err := parseServiceScope(*scope)
+	if err != nil {
+		return err
+	}
 	if *background {
-		stateDir, err := resolvedState(options)
+		if systemScope {
+			if _, err = serviceStateDir(options.stateDir, true); err != nil {
+				return err
+			}
+			err = platformservice.StartSystem()
+		} else {
+			var stateDir string
+			stateDir, err = resolvedState(options)
+			if err == nil {
+				err = remote.WriteConnectionIntent(stateDir, "connected")
+			}
+			if err == nil {
+				err = platformservice.Start()
+			}
+		}
 		if err != nil {
 			return err
 		}
-		if err = remote.WriteConnectionIntent(stateDir, "connected"); err != nil {
-			return err
-		}
-		if err = platformservice.Start(); err != nil {
-			return err
-		}
-		fmt.Println("Dotway background connection started. Enrollment was preserved.")
+		fmt.Printf("Dotway %s background connection started. Enrollment was preserved.\n", strings.TrimSpace(*scope))
 		return nil
+	}
+	if systemScope {
+		return errors.New("--scope system is valid only with connect --background; foreground connect is already session-local")
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	return runRemote(ctx, options)
+}
+
+func serviceStateDir(explicit string, systemScope bool) (string, error) {
+	if !systemScope {
+		return remote.ResolveStateDir(explicit)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	registration, err := currentSystemRegistration(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !registration.Installed || registration.StateDir == "" {
+		return "", errors.New("Dotway system service is not installed; provide --state-dir during install")
+	}
+	registered, err := remote.ResolveStateDir(registration.StateDir)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(explicit) == "" {
+		return registered, nil
+	}
+	requested, err := remote.ResolveStateDir(explicit)
+	if err != nil {
+		return "", err
+	}
+	if filepath.Clean(requested) != filepath.Clean(registered) {
+		return "", errors.New("requested state directory differs from the registered Dotway system service")
+	}
+	return registered, nil
 }
 
 func runRemote(ctx context.Context, options commonOptions) (runErr error) {
@@ -366,7 +457,7 @@ func runRemote(ctx context.Context, options commonOptions) (runErr error) {
 	if err = client.WaitUntilApproved(ctx); err != nil {
 		return err
 	}
-	reg, err := registryForSession(ctx, stateDir)
+	reg, err := remoteRegistryForSession(ctx, stateDir)
 	if err != nil {
 		return err
 	}
@@ -571,23 +662,29 @@ func serviceCommand(args []string) error {
 	set := flag.NewFlagSet("service "+action, flag.ContinueOnError)
 	var options commonOptions
 	addCommonFlags(set, &options)
+	scope := set.String("scope", "user", "service scope: user or system")
+	runAsUser := set.String("run-as-user", "", "existing non-root account for a Linux system service")
 	if err := set.Parse(args[1:]); err != nil {
 		return err
 	}
+	systemScope, err := parseServiceScope(*scope)
+	if err != nil {
+		return err
+	}
+	if !systemScope && strings.TrimSpace(*runAsUser) != "" {
+		return errors.New("--run-as-user requires --scope system")
+	}
+	if action != "install" && strings.TrimSpace(*runAsUser) != "" {
+		return errors.New("--run-as-user is valid only for service install")
+	}
+
 	switch action {
 	case "adopt-msi":
-		if len(args) != 1 {
-			return errors.New("adopt-msi does not take arguments")
+		if len(args) != 1 || systemScope {
+			return errors.New("adopt-msi does not take arguments or a system scope")
 		}
 		return platformservice.AdoptMachineInstallation()
 	case "install":
-		if err := platformservice.PreflightInstall(); err != nil {
-			return err
-		}
-		stateDir, err := resolvedState(options)
-		if err != nil {
-			return err
-		}
 		binaryPath, err := os.Executable()
 		if err != nil {
 			return err
@@ -596,14 +693,48 @@ func serviceCommand(args []string) error {
 		if err != nil {
 			return err
 		}
+		if systemScope {
+			if strings.TrimSpace(options.stateDir) == "" {
+				return errors.New("Linux system service install requires an explicit --state-dir")
+			}
+			if err = platformservice.PreflightSystemInstall(); err != nil {
+				return err
+			}
+			stateDir, resolveErr := remote.ResolveStateDir(options.stateDir)
+			if resolveErr != nil {
+				return resolveErr
+			}
+			err = platformservice.InstallSystem(platformservice.SystemConfig{
+				Config:    platformservice.Config{BinaryPath: binaryPath, StateDir: stateDir, ServerURL: options.server},
+				RunAsUser: strings.TrimSpace(*runAsUser),
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Println("Dotway Linux system service installed but not started. Device identity was not changed.")
+			return nil
+		}
+		if err = platformservice.PreflightInstall(); err != nil {
+			return err
+		}
+		stateDir, err := resolvedState(options)
+		if err != nil {
+			return err
+		}
 		if err = platformservice.Install(platformservice.Config{
 			BinaryPath: binaryPath, StateDir: stateDir, ServerURL: options.server,
 		}); err != nil {
 			return err
 		}
-		fmt.Println("Dotway Agent service installed.")
+		fmt.Println("Dotway Agent user service installed.")
 		return nil
 	case "start":
+		if systemScope {
+			if _, err = serviceStateDir(options.stateDir, true); err != nil {
+				return err
+			}
+			return platformservice.StartSystem()
+		}
 		stateDir, err := remote.ResolveStateDir(options.stateDir)
 		if err != nil {
 			return err
@@ -613,6 +744,13 @@ func serviceCommand(args []string) error {
 		}
 		return platformservice.Start()
 	case "stop":
+		if systemScope {
+			if err = platformservice.StopSystem(); err != nil {
+				return err
+			}
+			fmt.Println("Dotway system service stopped and disabled. Enrollment and device identity were preserved.")
+			return nil
+		}
 		stateDir, err := remote.ResolveStateDir(options.stateDir)
 		if err != nil {
 			return err
@@ -629,11 +767,19 @@ func serviceCommand(args []string) error {
 		fmt.Println("Dotway Agent stopped. Enrollment was preserved.")
 		return nil
 	case "restart":
+		if systemScope {
+			return platformservice.RestartSystem()
+		}
 		return platformservice.Restart()
 	case "config":
 		probe, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		value, err := platformservice.CurrentRegistration(probe)
+		var value any
+		if systemScope {
+			value, err = platformservice.CurrentSystemRegistration(probe)
+		} else {
+			value, err = platformservice.CurrentRegistration(probe)
+		}
 		if err != nil {
 			return err
 		}
@@ -644,7 +790,12 @@ func serviceCommand(args []string) error {
 		fmt.Println(string(raw))
 		return nil
 	case "status":
-		value, err := platformservice.CurrentStatus()
+		var value platformservice.Status
+		if systemScope {
+			value, err = platformservice.CurrentSystemStatus()
+		} else {
+			value, err = platformservice.CurrentStatus()
+		}
 		if err != nil {
 			return err
 		}
@@ -652,10 +803,15 @@ func serviceCommand(args []string) error {
 		fmt.Println(string(raw))
 		return nil
 	case "uninstall":
-		if err := platformservice.Uninstall(); err != nil {
+		if systemScope {
+			err = platformservice.UninstallSystem()
+		} else {
+			err = platformservice.Uninstall()
+		}
+		if err != nil {
 			return err
 		}
-		fmt.Println("Dotway Agent service removed. Enrollment and device identity were preserved.")
+		fmt.Printf("Dotway %s service removed. Enrollment and device identity were preserved.\n", strings.TrimSpace(*scope))
 		return nil
 	default:
 		return fmt.Errorf("unknown service action %q", action)
@@ -663,7 +819,7 @@ func serviceCommand(args []string) error {
 }
 
 func printManifest() error {
-	reg, err := registry("")
+	reg, err := remoteRegistryForSession(nil, "")
 	if err != nil {
 		return err
 	}

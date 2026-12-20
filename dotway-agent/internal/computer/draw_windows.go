@@ -41,7 +41,7 @@ func (winDesktop) Draw(ctx context.Context, points []image.Point) (result error)
 	}
 	defer func() {
 		// Hold before release so drag targets register the final position.
-		_ = wait(context.WithoutCancel(ctx), hold)
+		_ = wait(ctx, hold)
 		if err := submitWindows([]winInput{{union: mouseInput{flags: 4}}}); result == nil {
 			result = err
 		}

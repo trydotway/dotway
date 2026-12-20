@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"os"
 	"os/exec"
@@ -127,6 +128,35 @@ func TestDesktopAuditAndContract(t *testing.T) {
 	if err != nil || im.Bounds().Size() != image.Pt(9, 7) {
 		t.Fatalf("invalid capture size or format: %v", err)
 	}
+
+	f.captureImage = image.NewRGBA(image.Rect(0, 0, 800, 400))
+	optimized := call(a, "screen.capture_region", map[string]any{
+		"x": 10, "y": 20, "width": 800, "height": 400, "format": "jpeg", "max_edge": 200,
+	})
+	optimizedEntry := optimized["content"].([]any)[0].(map[string]any)
+	optimizedRaw, err := base64.StdEncoding.DecodeString(optimizedEntry["data"].(string))
+	if err != nil || optimizedEntry["mimeType"] != "image/jpeg" {
+		t.Fatalf("invalid optimized image content: %v", err)
+	}
+	optimizedImage, err := jpeg.Decode(bytes.NewReader(optimizedRaw))
+	if err != nil || optimizedImage.Bounds().Size() != image.Pt(200, 100) {
+		t.Fatalf("optimized capture size or format: %v", err)
+	}
+	optimizedMeta := optimized["structuredContent"].(map[string]any)
+	space := optimizedMeta["coordinate_space"].(map[string]any)
+	if optimizedMeta["mime"] != "image/jpeg" || optimizedMeta["bytes"] != len(optimizedRaw) ||
+		optimizedMeta["image_width"] != 200 || optimizedMeta["image_height"] != 100 ||
+		space["scale_x"] != float64(4) || space["scale_y"] != float64(4) {
+		t.Fatalf("optimized capture metadata: %v", optimizedMeta)
+	}
+	if _, err := r.Call(a, "screen.capture_region", map[string]any{"x": 0, "y": 0, "width": 10, "height": 10, "format": "webp"}); err == nil {
+		t.Fatal("unsupported region capture format accepted")
+	}
+	if _, err := r.Call(a, "screen.capture_region", map[string]any{"x": 0, "y": 0, "width": 10, "height": 10, "max_edge": 64}); err == nil {
+		t.Fatal("out-of-range region capture max_edge accepted")
+	}
+
+	f.captureImage = nil
 	sample := func(ctx context.Context) string {
 		return call(ctx, "screen.get_latest", nil)["structuredContent"].(map[string]any)["source"].(string)
 	}

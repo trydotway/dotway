@@ -282,6 +282,7 @@ func (x11) CaptureScoped(ctx context.Context, region image.Rectangle, allow func
 			return nil, ErrScopeDenied
 		}
 	}
+	recordCapture(ctx, region, layers)
 	return compositeScoped(region, layers), ctx.Err()
 }
 

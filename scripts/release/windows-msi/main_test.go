@@ -64,6 +64,17 @@ func TestUnpackRejectsUntrustedFiles(t *testing.T) {
 		}
 	}
 }
+func TestVerifierSelectsMSIFromAllEditionManifest(t *testing.T) {
+	data, err := os.ReadFile("verify.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "$_.platform -eq 'windows' -and $_.type -eq 'msi'") {
+		t.Fatal("verifier must ignore Windows headless archives and select only the MSI")
+	}
+}
+
 func TestUntrustedManifest(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "input.json")

@@ -3,6 +3,7 @@ package computer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -38,11 +39,15 @@ type topWindow struct {
 	path string
 }
 
-type topWindowList struct{ items []topWindow }
+type topWindowList struct {
+	items     []topWindow
+	truncated bool
+}
 
 var topWindowCallback = windows.NewCallback(func(hwnd uintptr, list *topWindowList) uintptr {
 	if len(list.items) >= 256 {
-		return 1
+		list.truncated = true
+		return 0
 	}
 	if visible, _, _ := isWindowVisible.Call(hwnd); visible == 0 {
 		return 1
@@ -68,7 +73,7 @@ var topWindowCallback = windows.NewCallback(func(hwnd uintptr, list *topWindowLi
 
 // executableNames returns lowercase executable base names that identify an app.
 func executableNames(app string) []string {
-	app = strings.ToLower(strings.TrimSpace(app))
+	app = windowsActivationName(app)
 	names := []string{app}
 	if !strings.HasSuffix(app, ".exe") {
 		names = append(names, app+".exe")
@@ -92,11 +97,14 @@ func (winDesktop) ActivateScoped(ctx context.Context, target AppTarget, authoriz
 	}
 	defer end()
 	var list topWindowList
-	enumWindows.Call(topWindowCallback, uintptr(unsafe.Pointer(&list)))
+	if ok, _, _ := enumWindows.Call(topWindowCallback, uintptr(unsafe.Pointer(&list))); ok == 0 || list.truncated {
+		return Window{}, ErrAppUnverifiable
+	}
 	var names []string
 	if target.App != "" {
 		names = executableNames(target.App)
 	}
+	matches := make([]topWindow, 0, 1)
 	for _, w := range list.items {
 		matched := false
 		if target.WindowID != "" {
@@ -112,12 +120,19 @@ func (winDesktop) ActivateScoped(ctx context.Context, target AppTarget, authoriz
 				}
 			}
 		}
-		if !matched {
-			continue
+		if matched {
+			matches = append(matches, w)
 		}
+	}
+	// Never choose between similarly named windows by z-order or title.
+	// Keep the full scope and foreground rechecks for the selected HWND.
+	if authorize != nil && len(matches) > 1 {
+		return Window{}, errWindowsMultipleMatches
+	}
+	for _, w := range matches {
 		check := func() (Window, error) {
 			current, err := describeWindowsWindow(w.hwnd, true)
-			if err != nil || current.WindowID != windowHandleID(w.hwnd, w.pid, w.tid) {
+			if err != nil || current.WindowID != windowHandleID(w.hwnd, w.pid, w.tid) || (w.path != "" && current.ScopeID != windowsScopeID(w.path)) {
 				return Window{}, ErrUncontrollableWindow
 			}
 			if authorize != nil {
@@ -189,7 +204,39 @@ func (winDesktop) ActivateScoped(ctx context.Context, target AppTarget, authoriz
 		}
 		return Window{}, uncertain(ErrActivationDenied)
 	}
+	if target.App != "" {
+		// A running process is not enough: activation needs a visible
+		// top-level window. Say so, so callers do not read "not installed".
+		return Window{}, fmt.Errorf("no open top-level window of %q (it may be closed to the tray, minimized to another desktop or still starting): %w", target.App, ErrAppNotFound)
+	}
 	return Window{}, ErrAppNotFound
+}
+
+// ListWindows returns the visible, unowned, non-tool top-level windows that
+// ActivateScoped can select, topmost first. A window that closes or cannot
+// be described during enumeration is skipped. It sends no input.
+func (winDesktop) ListWindows(ctx context.Context) ([]Window, error) {
+	end, err := beginWindows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
+	var list topWindowList
+	if ok, _, _ := enumWindows.Call(topWindowCallback, uintptr(unsafe.Pointer(&list))); ok == 0 && !list.truncated {
+		return nil, ErrAppUnverifiable
+	}
+	out := make([]Window, 0, len(list.items))
+	for _, w := range list.items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		win, err := describeWindowsWindow(w.hwnd, true)
+		if err != nil || win.WindowID != windowHandleID(w.hwnd, w.pid, w.tid) {
+			continue
+		}
+		out = append(out, win)
+	}
+	return out, nil
 }
 
 // appPathsLookup resolves a registered executable through App Paths.

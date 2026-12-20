@@ -5,7 +5,7 @@ param(
 $ErrorActionPreference='Stop'
 $Directory=(Resolve-Path -LiteralPath $Directory).Path
 $meta=Get-Content -Raw -LiteralPath (Join-Path $Directory 'desktop-pc.json') | ConvertFrom-Json
-$asset=@($meta.artifacts | Where-Object { $_.platform -eq 'windows' })
+$asset=@($meta.artifacts | Where-Object { $_.platform -eq 'windows' -and $_.type -eq 'msi' })
 if ($asset.Count -ne 1 -or $asset[0].name -cne "dotway-$($meta.version)-windows-amd64.msi") {throw 'Expected a single Windows x64 MSI'}
 $asset=$asset[0]
 $msi=Join-Path $Directory $asset.name

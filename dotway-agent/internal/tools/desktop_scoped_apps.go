@@ -9,6 +9,11 @@ import (
 	"dotway.dev/agent/internal/computer"
 )
 
+// activateNotFoundHint is returned when activate by app name finds no open
+// window: a running process can have no visible top-level window (closed to
+// the tray, still starting), so the exact window_id is the reliable selector.
+const activateNotFoundHint = "no open top-level window matched this app name; run list_windows and activate the exact window_id, or use open to launch the app"
+
 func (r *v2Run) dispatchScopedApp(i int, kind string, target computer.AppTarget, a map[string]any, started time.Time) bool {
 	ctl, ok := r.v.backend.(computer.ScopedApps)
 	if !ok {
@@ -38,6 +43,7 @@ func (r *v2Run) dispatchScopedApp(i int, kind string, target computer.AppTarget,
 			r.stop(i, phaseBlocked, "blocked", "ACTIVATION_DENIED", err, started)
 		case errors.Is(err, computer.ErrAppNotFound):
 			r.stop(i, phaseBlocked, "blocked", "APP_NOT_FOUND", err, started)
+			r.receipt(i)["hint"] = activateNotFoundHint
 		case errors.Is(err, computer.ErrAppAmbiguous), errors.Is(err, computer.ErrAppUnverifiable),
 			errors.Is(err, computer.ErrScopeDenied), errors.Is(err, computer.ErrUncontrollableWindow),
 			errors.Is(err, computer.ErrUnavailable):

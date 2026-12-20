@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -144,6 +145,75 @@ func TestConfigCheckJSONIsPureAndValueFree(t *testing.T) {
 	usage(&help, false)
 	if !strings.Contains(help.String(), "dotway-agent config check|recover [--apply --plan ID] [--json]") {
 		t.Fatal("help does not document config check/recover")
+	}
+}
+
+func TestConfigGetSetUsesCompareAndSetRevision(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	var get bytes.Buffer
+	if err := runConfigCommand(&get, path, []string{"get", "--json"}, configNow); err != nil {
+		t.Fatal(err)
+	}
+	var initial map[string]any
+	if err := json.Unmarshal(get.Bytes(), &initial); err != nil {
+		t.Fatalf("config get is not JSON: %v\n%s", err, get.String())
+	}
+	revision, _ := initial["configRevision"].(string)
+	if !strings.HasPrefix(revision, "sha256:") {
+		t.Fatalf("missing config revision: %#v", initial)
+	}
+
+	var updated bytes.Buffer
+	if err := runConfigCommand(&updated, path, []string{
+		"set", "--expected-revision", revision, "--json", "telemetryEnabled", "true",
+	}, configNow); err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(updated.Bytes(), &result); err != nil {
+		t.Fatalf("config set is not JSON: %v\n%s", err, updated.String())
+	}
+	newRevision, _ := result["revision"].(string)
+	if newRevision == "" || newRevision == revision || result["updated"] != true {
+		t.Fatalf("unexpected update result: %#v", result)
+	}
+
+	if err := runConfigCommand(&bytes.Buffer{}, path, []string{
+		"set", "--expected-revision", revision, "telemetryEnabled", "false",
+	}, configNow); !errors.Is(err, policy.ErrConfigRevisionConflict) {
+		t.Fatalf("stale config write err=%v", err)
+	}
+	manager, err := policy.Open(path, filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	if !manager.Config().TelemetryEnabled || manager.Revision() != newRevision {
+		t.Fatalf("stale write changed policy: config=%+v revision=%q", manager.Config(), manager.Revision())
+	}
+}
+
+func TestConfigSetParsesTypedAndPlainValues(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	for _, args := range [][]string{
+		{"set", "fileReadLineLimit", "2048"},
+		{"set", "blockedCommands", `["forbidden","shutdown"]`},
+		{"set", "defaultShell", "/bin/zsh"},
+	} {
+		if err := runConfigCommand(&bytes.Buffer{}, path, args, configNow); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	manager, err := policy.Open(path, filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	cfg := manager.Config()
+	if cfg.FileReadLineLimit != 2048 || cfg.DefaultShell != "/bin/zsh" || len(cfg.BlockedCommands) != 2 {
+		t.Fatalf("typed config values not preserved: %+v", cfg)
 	}
 }
 

@@ -224,12 +224,16 @@ jobs:
           - runner: ubuntu-24.04
             group: pc
             targets: windows-amd64,linux-amd64
-          - runner: macos-15
+          - runner: macos-26
             group: mac
             targets: darwin-amd64,darwin-arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
+      - name: Verify Apple silicon builder
+        if: matrix.group == 'mac'
+        shell: bash
+        run: test "$(uname -m)" = arm64
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.gate.outputs.source_sha }}

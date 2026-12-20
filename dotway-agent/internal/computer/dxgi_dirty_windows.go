@@ -56,6 +56,10 @@ func (o *dxgiCOM) release() {
 	}
 }
 
+// Keep pointer arguments converted at the call site live and on the heap
+// across the variadic native COM call (including callbacks and stack growth).
+//
+//go:uintptrescapes
 func (o *dxgiCOM) call(method int, args ...uintptr) uintptr {
 	if o == nil || o.vtable == nil || method < 0 || method >= len(o.vtable) || o.vtable[method] == 0 {
 		return uintptr(0x80004005) // E_FAIL

@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -10,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/png"
 	"math"
 	"os"
 	"strings"
@@ -28,9 +26,11 @@ type desktopFrame struct {
 	capturedAt    time.Time
 	epoch         uint64
 	width, height int
+	bytes         int
 	mime          string
 	mode          string
 	space         *coordinateSpace
+	health        *pixelHealth
 }
 
 type desktopActor struct {
@@ -44,10 +44,14 @@ type desktopWatch struct {
 }
 
 type visionRuntime struct {
+	standby       standbyPool
+	blocked       func() bool
 	backend       computer.Backend
+	indicator     computer.ControlIndicator
 	scopes        desktopGrants
 	legacyDesktop bool
 	calls         chan struct{}
+	localStop     func()
 	epoch         uint64 // Local input generation; it does not track external user or application changes.
 
 	frameOwner desktopActor
@@ -81,7 +85,7 @@ func registerVision(r *engine.Registry, ctx context.Context, _ string) {
 		}
 	}
 	_ = registerVisionRuntime(r, &visionRuntime{
-		backend: computer.New(), scopes: deviceGrant{}, legacyDesktop: legacy,
+		backend: computer.New(), scopes: deviceGrant{}, legacyDesktop: legacy, blocked: computerUseBlocked,
 	})
 }
 
@@ -111,6 +115,12 @@ func registerVisionBackend(r *engine.Registry, backend computer.Backend) error {
 func registerVisionRuntime(r *engine.Registry, vision *visionRuntime) error {
 	vision.calls = make(chan struct{}, 1)
 	vision.watches = make(map[desktopActor]desktopWatch)
+	if vision.indicator == nil {
+		vision.indicator, _ = vision.backend.(computer.ControlIndicator)
+	}
+	if vision.localStop == nil {
+		vision.localStop = persistComputerUseLocalStop
+	}
 	handlers := map[string]engine.Handler{
 		"screen.capture":           vision.screenCapture,
 		"screen.capture_region":    vision.screenCaptureRegion,
@@ -130,28 +140,165 @@ func registerVisionRuntime(r *engine.Registry, vision *visionRuntime) error {
 	for name, handler := range handlers {
 		// Capabilities only reports state, so it explains a missing grant
 		// instead of failing; every other desktop tool needs the grant.
-		if err := r.Register(name, vision.guard(handler, name != "desktop.capabilities")); err != nil {
+		if err := r.Register(name, vision.guard(handler, name, name != "desktop.capabilities")); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (v *visionRuntime) guard(handler engine.Handler, needsGrant bool) engine.Handler {
+func persistComputerUseLocalStop() {
+	manager, err := policy.Global()
+	if err != nil {
+		return
+	}
+	_ = manager.Set("computerUseBlocked", true)
+	manager.Audit(policy.DesktopModeEvent, "refused", map[string]any{"reason": "local_stop"})
+}
+
+func desktopControlMode(name string, args map[string]any) (computer.ControlMode, bool) {
+	switch name {
+	case "screen.capture", "screen.capture_region", "screen.get_latest",
+		"desktop.find_elements", "desktop.read_value", "desktop.read_clipboard":
+		return computer.ControlObserving, true
+	case "desktop.click", "desktop.type", "desktop.write_clipboard":
+		return computer.ControlControlling, true
+	case "desktop.use":
+		raw, ok := args["actions"].([]any)
+		if !ok || len(raw) == 0 {
+			return "", false
+		}
+		mode := computer.ControlObserving
+		for _, item := range raw {
+			action, ok := item.(map[string]any)
+			if !ok {
+				return "", false
+			}
+			kind, _ := action["type"].(string)
+			if v2Mutating[kind] || kind == "draw" {
+				mode = computer.ControlControlling
+			}
+		}
+		return mode, true
+	default:
+		return "", false
+	}
+}
+
+func localStopResult(result any) (any, bool) {
+	m, ok := result.(map[string]any)
+	if !ok || m == nil {
+		return result, false
+	}
+	m["isError"] = true
+	state, _ := m["structuredContent"].(map[string]any)
+	if state == nil {
+		state = map[string]any{}
+		m["structuredContent"] = state
+	}
+	state["status"] = "stopped"
+	state["code"] = "LOCAL_STOP"
+	state["retryable"] = false
+	content, _ := m["content"].([]any)
+	content = append(content, map[string]any{"type": "text", "text": computer.ErrLocalStop.Error()})
+	m["content"] = content
+	return m, true
+}
+
+func (v *visionRuntime) withControlIndicator(ctx context.Context, name string, args map[string]any, handler engine.Handler) (any, error) {
+	mode, active := desktopControlMode(name, args)
+	if !active || v.indicator == nil {
+		return handler(ctx, args)
+	}
+	// Do not flash or create an inaccessible overlay for a locked, detached or
+	// otherwise unavailable desktop. The native preflight is read-only.
+	if err := v.backend.CheckCaptureSession(ctx); err != nil {
+		v.revokePresentation()
+		return nil, err
+	}
+	key := v.presentationKey(ctx)
+	lease, err := v.beginPresentation(ctx, key, mode)
+	if err != nil {
+		return nil, fmt.Errorf("%w: Dotway Agent indicator could not be shown", errors.Join(computer.ErrUnavailable, err))
+	}
+	controlled, cancel := context.WithCancelCause(ctx)
+	defer cancel(context.Canceled)
+	released := false
+	defer func() {
+		if !released {
+			_ = lease.Close()
+		}
+	}()
+	stop := func() {
+		cancel(computer.ErrLocalStop)
+		if v.localStop != nil {
+			v.localStop()
+		}
+	}
+	finished := make(chan struct{})
+	joined := make(chan struct{})
+	go func() {
+		defer close(joined)
+		select {
+		case <-lease.Stopped():
+			stop()
+		case <-finished:
+		case <-controlled.Done():
+		}
+	}()
+	var result any
+	var callErr error
+	if !signalled(lease.Stopped()) && controlled.Err() == nil {
+		result, callErr = handler(controlled, args)
+	} else {
+		callErr = controlled.Err()
+	}
+	close(finished)
+	<-joined
+	cause := context.Cause(controlled)
+	cancel(context.Canceled)
+	payload, _ := result.(map[string]any)
+	var closeErr error
+	if callErr == nil && cause == nil && payload["isError"] != true && !signalled(lease.Stopped()) && v.parkPresentation(ctx, key, lease, mode) {
+		released = true
+	} else {
+		closeErr = lease.Close()
+		released = true
+		if signalled(lease.Stopped()) && !errors.Is(cause, computer.ErrLocalStop) {
+			stop()
+			cause = computer.ErrLocalStop
+		}
+	}
+	if errors.Is(cause, computer.ErrLocalStop) {
+		if projected, ok := localStopResult(result); ok {
+			return projected, errors.Join(callErr, closeErr)
+		}
+		return nil, errors.Join(computer.ErrLocalStop, callErr, closeErr)
+	}
+	return result, errors.Join(callErr, closeErr)
+}
+
+func (v *visionRuntime) guard(handler engine.Handler, name string, needsGrant bool) engine.Handler {
 	return func(ctx context.Context, args map[string]any) (any, error) {
 		if v.backend == nil {
 			return nil, fmt.Errorf("%w: no native computer-use adapter for this platform", computer.ErrUnavailable)
 		}
-		if needsGrant && computerUseBlocked() {
+		blocked := computerUseBlocked()
+		if !computerUseGranted(ctx) || blocked {
+			v.revokePresentation()
+		}
+		if needsGrant && blocked {
 			return nil, fmt.Errorf("%w: Computer Use is turned off locally on this device (`dotway-agent computer-use enable` turns it back on)", computer.ErrUnavailable)
 		}
 		if needsGrant && !computerUseGranted(ctx) {
 			return nil, computer.ErrComputerUseDisabled
 		}
 		if _, ok := desktopScope(ctx); !ok {
+			v.revokePresentation()
 			return nil, errors.New("remote desktop calls require a verified actor")
 		}
 		if _, err := policy.Global(); err != nil {
+			v.revokePresentation()
 			return nil, errors.New("desktop policy is unavailable")
 		}
 		// Serialize desktop work. In particular, concurrent input cannot
@@ -165,10 +312,13 @@ func (v *visionRuntime) guard(handler engine.Handler, needsGrant bool) engine.Ha
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if needsGrant && (computerUseBlocked() || !computerUseGranted(ctx)) {
+			return nil, computer.ErrComputerUseDisabled
+		}
 		// FR-045: the owner's local shell-surface policy applies to every
 		// scoped capture made for this call (default masked).
 		ctx = computer.WithShellSurfaces(ctx, computerUseShowShell())
-		return handler(ctx, args)
+		return v.withControlIndicator(ctx, name, args, handler)
 	}
 }
 
@@ -177,33 +327,75 @@ func desktopScope(ctx context.Context) (desktopActor, bool) {
 	return desktopActor{device: meta.DeviceID, actor: meta.Actor}, meta.DeviceID == "" || strings.TrimSpace(meta.Actor) != ""
 }
 
+type screenCaptureOptions struct {
+	format  string
+	maxEdge int
+}
+
+func parseScreenCaptureOptions(args map[string]any) (screenCaptureOptions, error) {
+	opts := screenCaptureOptions{format: "png"}
+	if args == nil {
+		return opts, nil
+	}
+	if raw, exists := args["format"]; exists {
+		format, ok := raw.(string)
+		if !ok || (format != "png" && format != "jpeg") {
+			return opts, errors.New("format must be png or jpeg")
+		}
+		opts.format = format
+	}
+	if _, exists := args["max_edge"]; exists {
+		maxEdge, err := desktopInteger(args, "max_edge")
+		if err != nil || maxEdge < 128 || maxEdge > 4096 {
+			return opts, errors.New("max_edge must be an integer from 128 to 4096")
+		}
+		opts.maxEdge = maxEdge
+	}
+	return opts, nil
+}
+
 func (v *visionRuntime) capture(ctx context.Context, region *image.Rectangle) (*desktopFrame, error) {
+	return v.captureWithOptions(ctx, region, screenCaptureOptions{format: "png"})
+}
+
+func (v *visionRuntime) captureWithOptions(ctx context.Context, region *image.Rectangle, opts screenCaptureOptions) (*desktopFrame, error) {
 	capturedAt := time.Now()
 	scoped := v.scoped(ctx)
 	var generation uint64
 	if scoped {
 		generation = v.scopes.Generation()
 	}
-	im, err := v.capturePixels(ctx, region, false)
+	var report computer.CaptureReport
+	im, err := v.capturePixels(computer.WithCaptureReport(ctx, &report), region, false)
 	if err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var pngBytes bytes.Buffer
-	if err := png.Encode(&pngBytes, im); err != nil {
+	if opts.format == "" {
+		opts.format = "png"
+	}
+	bounds := im.Bounds()
+	dw, dh := targetSize(bounds.Dx(), bounds.Dy(), opts.maxEdge)
+	if dw != bounds.Dx() || dh != bounds.Dy() {
+		im = resizeArea(im, dw, dh)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	raw, mime, err := encodeDesktopImage(im, opts.format, 80)
+	if err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	payload := base64.StdEncoding.EncodeToString(pngBytes.Bytes())
+	payload := base64.StdEncoding.EncodeToString(raw)
 	sum := sha256.Sum256([]byte(payload))
-	bounds := im.Bounds()
 	frame := &desktopFrame{
 		data: payload, hash: hex.EncodeToString(sum[:8]), capturedAt: capturedAt, epoch: v.epoch,
-		width: bounds.Dx(), height: bounds.Dy(),
+		width: dw, height: dh, bytes: len(raw), mime: mime, health: newPixelHealth(report, im),
 	}
 	if region != nil {
 		frame.space = newCoordinateSpace(*region, frame.width, frame.height, v.epoch)
@@ -231,9 +423,21 @@ func desktopImageResult(frame *desktopFrame, source string) map[string]any {
 	if frame.space != nil {
 		result["coordinate_space"] = frame.space.toMap()
 	}
+	if frame.health != nil {
+		result["pixel_health"] = frame.health.toMap()
+	}
 	mime := frame.mime
 	if mime == "" {
 		mime = "image/png"
+	}
+	// Preserve the frozen desktop_use v1 structured response. Standalone
+	// screenshot tools expose payload metadata so callers can budget vision
+	// bytes without decoding the image.
+	if source != "desktop-use" {
+		result["mime"] = mime
+		result["bytes"] = frame.bytes
+		result["image_width"] = frame.width
+		result["image_height"] = frame.height
 	}
 	metadata, _ := json.Marshal(result)
 	return map[string]any{
@@ -319,8 +523,12 @@ func (v *visionRuntime) screenCaptureRegion(ctx context.Context, args map[string
 		int64(point.X)+int64(w) > math.MaxInt32 || int64(point.Y)+int64(h) > math.MaxInt32 {
 		return nil, errors.New("capture region is outside supported size")
 	}
+	opts, err := parseScreenCaptureOptions(args)
+	if err != nil {
+		return nil, err
+	}
 	rect := image.Rectangle{Min: point, Max: point.Add(image.Pt(w, h))}
-	frame, err := v.capture(ctx, &rect)
+	frame, err := v.captureWithOptions(ctx, &rect, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -483,11 +691,17 @@ func (v *visionRuntime) desktopType(ctx context.Context, args map[string]any) (a
 	if err != nil {
 		return nil, err
 	}
+	target, targetErr := v.backend.ActiveWindow(ctx)
 	v.invalidateFrame()
 	if err := v.backend.Type(ctx, value, time.Duration(interval)*time.Millisecond); err != nil {
 		return nil, err
 	}
-	return desktopResult("Text entered", map[string]any{"characters": count, "interval_ms": interval, "state_epoch": v.epoch}), nil
+	state := map[string]any{"characters": count, "interval_ms": interval, "state_epoch": v.epoch}
+	if targetErr == nil && windowsConsole(target.ProcessName) {
+		state["text_delivery"] = "unverified"
+		return desktopResult("Text dispatched to a console, acceptance unverified. Read the prompt before continuing and do not retype.", state), nil
+	}
+	return desktopResult("Text entered", state), nil
 }
 
 func (v *visionRuntime) readDesktopClipboard(ctx context.Context, _ map[string]any) (any, error) {

@@ -75,6 +75,20 @@ type payloadManifest struct {
 	Files       []payloadFile `json:"files"`
 }
 
+type headlessManifest struct {
+	Schema      int           `json:"schema"`
+	Product     string        `json:"product"`
+	Edition     string        `json:"edition"`
+	Version     string        `json:"version"`
+	BuildNumber uint64        `json:"build_number,omitempty"`
+	Revision    string        `json:"revision"`
+	Channel     string        `json:"channel"`
+	BuiltAt     string        `json:"built_at"`
+	Platform    string        `json:"platform"`
+	Arch        string        `json:"arch"`
+	Files       []payloadFile `json:"files"`
+}
+
 type canonicalReleaseSource struct {
 	Schema     int      `json:"schema"`
 	Product    string   `json:"product"`
@@ -109,19 +123,24 @@ func main() {
 	version := flag.String("version", "", "canonical Stable or RC release version from release/dotway-release.json")
 	out := flag.String("out", "", "existing absolute parent directory")
 	targets := flag.String("targets", "windows-amd64,darwin-amd64,darwin-arm64", "comma-separated OS-architecture pairs")
+	edition := flag.String("edition", "desktop", "artifact edition: desktop, headless, or all")
 	gateway := flag.String("gateway-origin", "", "packaged HTTPS Gateway origin (paired with --portal-origin)")
 	portal := flag.String("portal-origin", "", "packaged HTTPS Portal origin (paired with --gateway-origin)")
 	flag.Parse()
-	if err := buildWithOrigins(*revision, *version, *out, *targets, *gateway, *portal); err != nil {
+	if err := buildWithOriginsAndEdition(*revision, *version, *out, *targets, *gateway, *portal, *edition); err != nil {
 		log.Fatal(err)
 	}
 }
 
 func build(revision, version, out, requestedTargets string) error {
-	return buildWithOrigins(revision, version, out, requestedTargets, "", "")
+	return buildWithOriginsAndEdition(revision, version, out, requestedTargets, "", "", "desktop")
 }
 
 func buildWithOrigins(revision, version, out, requestedTargets, gateway, portal string) error {
+	return buildWithOriginsAndEdition(revision, version, out, requestedTargets, gateway, portal, "desktop")
+}
+
+func buildWithOriginsAndEdition(revision, version, out, requestedTargets, gateway, portal, edition string) error {
 	gateway, portal, err := releaseOrigins(gateway, portal)
 	if err != nil {
 		return err
@@ -133,6 +152,10 @@ func buildWithOrigins(revision, version, out, requestedTargets, gateway, portal 
 		return errors.New("version must be a product SemVer of at most 54 characters")
 	}
 	targets, err := parseTargets(requestedTargets)
+	if err != nil {
+		return err
+	}
+	buildDesktop, buildHeadless, err := parseEdition(edition)
 	if err != nil {
 		return err
 	}
@@ -162,8 +185,10 @@ func buildWithOrigins(revision, version, out, requestedTargets, gateway, portal 
 		return err
 	}
 	identity := releaseIdentity{Version: version, BuildNumber: buildNumber, Revision: revision, Channel: channel, BuiltAt: builtAt}
-	if object, err := exec.Command("git", "cat-file", "-t", revision+":"+whiteIcon).Output(); err != nil || strings.TrimSpace(string(object)) != "blob" {
-		return fmt.Errorf("required white desktop icon %s is missing at %s", whiteIcon, revision)
+	if buildDesktop {
+		if object, err := exec.Command("git", "cat-file", "-t", revision+":"+whiteIcon).Output(); err != nil || strings.TrimSpace(string(object)) != "blob" {
+			return fmt.Errorf("required white desktop icon %s is missing at %s", whiteIcon, revision)
+		}
 	}
 	if object, err := exec.Command("git", "cat-file", "-t", revision+":"+thirdPartyNotices).Output(); err != nil || strings.TrimSpace(string(object)) != "blob" {
 		return fmt.Errorf("required third-party notice %s is missing at %s", thirdPartyNotices, revision)
@@ -179,8 +204,12 @@ func buildWithOrigins(revision, version, out, requestedTargets, gateway, portal 
 	}
 	defer os.RemoveAll(work)
 	sourceZip := filepath.Join(work, "source.zip")
-	git := exec.Command("git", "archive", "--format=zip", "-o", sourceZip, revision,
-		"dotway-agent", "dotway-desktop", "release", whiteIcon, thirdPartyNotices, coreNotices, sbomTool)
+	archivePaths := []string{"dotway-agent", "release", thirdPartyNotices, coreNotices, sbomTool}
+	if buildDesktop {
+		archivePaths = append(archivePaths, "dotway-desktop", whiteIcon)
+	}
+	gitArgs := append([]string{"archive", "--format=zip", "-o", sourceZip, revision}, archivePaths...)
+	git := exec.Command("git", gitArgs...)
 	git.Stderr = os.Stderr
 	if err := git.Run(); err != nil {
 		return fmt.Errorf("archive source: %w", err)
@@ -189,12 +218,19 @@ func buildWithOrigins(revision, version, out, requestedTargets, gateway, portal 
 	if err := unzip(sourceZip, source); err != nil {
 		return err
 	}
-	if err := stageReleaseOrigins(source, gateway, portal); err != nil {
-		return err
+	if buildDesktop {
+		if err := stageReleaseOrigins(source, gateway, portal); err != nil {
+			return err
+		}
+	} else if gateway != "" || portal != "" {
+		return errors.New("packaged gateway/portal origins currently require the desktop or all edition; headless enrollment uses the explicit CLI server")
 	}
-	icon, err := stageDesktopIcon(source)
-	if err != nil {
-		return err
+	var icon []byte
+	if buildDesktop {
+		icon, err = stageDesktopIcon(source)
+		if err != nil {
+			return err
+		}
 	}
 	stage := filepath.Join(work, "release")
 	if err := os.MkdirAll(stage, 0o700); err != nil {
@@ -221,10 +257,10 @@ func buildWithOrigins(revision, version, out, requestedTargets, gateway, portal 
 		return err
 	}
 	goEnv := exec.Command("go", "env", "GOVERSION", "GOMODCACHE")
-	goEnv.Dir = filepath.Join(source, "dotway-desktop")
+	goEnv.Dir = filepath.Join(source, "dotway-agent")
 	envRaw, err := goEnv.Output()
 	if err != nil {
-		return fmt.Errorf("read Desktop Go environment: %w", err)
+		return fmt.Errorf("read Dotway Go environment: %w", err)
 	}
 	toolchain, cache, ok := strings.Cut(strings.TrimSpace(string(envRaw)), "\n")
 	if !ok || !filepath.IsAbs(cache) {
@@ -238,35 +274,45 @@ func buildWithOrigins(revision, version, out, requestedTargets, gateway, portal 
 	}
 	for _, target := range targets {
 		platform, arch, _ := strings.Cut(target, "-")
-		var item artifact
 		var binaries []string
-		switch platform {
-		case "windows":
-			var payload payloadFile
-			payload, err = buildWindows(source, work, stage, identity, noticePath, corePath)
-			if err == nil {
-				release.Payloads = append(release.Payloads, payload)
+		if buildHeadless {
+			item, binary, buildErr := buildHeadlessArtifact(source, work, stage, identity, platform, arch, noticePath, corePath)
+			if buildErr != nil {
+				return buildErr
 			}
-			bin := filepath.Join(work, "windows-payload")
-			binaries = []string{filepath.Join(bin, "dotway-agent.exe"), filepath.Join(bin, "dotway.exe")}
-		case "darwin":
-			item, err = buildMac(source, work, stage, identity, arch, icon, noticePath, corePath)
-			bin := filepath.Join(work, "mac-"+arch, "dotway.app", "Contents", "MacOS")
-			binaries = []string{filepath.Join(bin, "dotway-agent"), filepath.Join(bin, "dotway")}
-		case "linux":
-			item, err = buildLinux(source, work, stage, identity, arch)
-			bin := filepath.Join(work, "linux-"+arch, "usr", "lib", "dotway")
-			binaries = []string{filepath.Join(bin, "dotway-agent"), filepath.Join(bin, "dotway")}
-		}
-		if err != nil {
-			return err
-		}
-		inventory, err := writeSBOM(source, stage, target, revision, builtAt, cache, binaries)
-		if err != nil {
-			return err
-		}
-		if platform != "windows" { // The Windows worker binds the verified payload into the final MSI.
 			release.Artifacts = append(release.Artifacts, item)
+			binaries = append(binaries, binary)
+		}
+		if buildDesktop {
+			var item artifact
+			switch platform {
+			case "windows":
+				payload, buildErr := buildWindows(source, work, stage, identity, noticePath, corePath)
+				if buildErr != nil {
+					return buildErr
+				}
+				release.Payloads = append(release.Payloads, payload)
+				bin := filepath.Join(work, "windows-payload")
+				binaries = append(binaries, filepath.Join(bin, "dotway-agent.exe"), filepath.Join(bin, "dotway.exe"))
+			case "darwin":
+				item, err = buildMac(source, work, stage, identity, arch, icon, noticePath, corePath)
+				bin := filepath.Join(work, "mac-"+arch, "dotway.app", "Contents", "MacOS")
+				binaries = append(binaries, filepath.Join(bin, "dotway-agent"), filepath.Join(bin, "dotway"))
+			case "linux":
+				item, err = buildLinux(source, work, stage, identity, arch)
+				bin := filepath.Join(work, "linux-"+arch, "usr", "lib", "dotway")
+				binaries = append(binaries, filepath.Join(bin, "dotway-agent"), filepath.Join(bin, "dotway"))
+			}
+			if err != nil {
+				return err
+			}
+			if platform != "windows" { // The Windows worker binds the verified payload into the final MSI.
+				release.Artifacts = append(release.Artifacts, item)
+			}
+		}
+		inventory, err := writeSBOM(source, stage, target, revision, builtAt, cache, binaries, buildDesktop, buildHeadless)
+		if err != nil {
+			return err
 		}
 		release.SBOMs = append(release.SBOMs, inventory)
 	}
@@ -355,6 +401,108 @@ func revisionBuildNumber(revision string) (uint64, error) {
 		return 0, errors.New("invalid revision build number")
 	}
 	return number, nil
+}
+
+func headlessReadme(identity releaseIdentity, platform string) string {
+	lines := []string{
+		"Dotway Headless " + identity.Version,
+		"",
+		"This native Go package contains the Dotway Core/CLI only. It has no Wails, WebView, Electron or Node.js runtime dependency.",
+		"Run `./dotway --help` (or `dotway.exe --help` on Windows) for status, enrollment, service, diagnostics and configuration commands.",
+		"Headless enrollment uses an explicit approved Gateway/server argument or the existing same-device profile; this archive never embeds credentials.",
+		"Service registration follows the current platform CLI contract and must be accepted on the target OS before release promotion.",
+	}
+	if platform == "linux" {
+		lines = append(lines,
+			"Linux unattended servers use the system scope. Create an absolute mode-0700 state directory owned by the existing non-root service account, then run the reviewed install command as root:",
+			"  ./dotway service install --scope system --run-as-user USER --state-dir /absolute/state/path --server GATEWAY_URL",
+			"Start it with `./dotway service start --scope system`; stop disables it until an explicit system-scope start. The default user scope remains available for logged-in desktop sessions.",
+		)
+	}
+	lines = append(lines, "Source revision: "+identity.Revision, "")
+	return strings.Join(lines, "\n")
+}
+
+func buildHeadlessArtifact(source, work, stage string, identity releaseIdentity, platform, arch, noticePath, corePath string) (artifact, string, error) {
+	root := filepath.Join(work, "headless-"+platform+"-"+arch)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return artifact{}, "", err
+	}
+	binaryName := "dotway"
+	if platform == "windows" {
+		binaryName += ".exe"
+	}
+	binary := filepath.Join(root, binaryName)
+	if err := goBuild(filepath.Join(source, "dotway-agent"), "./cmd/dotway-agent", binary, platform, arch, agentReleaseLDFlags(identity)); err != nil {
+		return artifact{}, "", err
+	}
+	for _, sourcePath := range []string{noticePath, corePath} {
+		if err := copyFile(sourcePath, filepath.Join(root, filepath.Base(sourcePath)), 0o444); err != nil {
+			return artifact{}, "", err
+		}
+	}
+	readme := headlessReadme(identity, platform)
+	readmePath := filepath.Join(root, "README.txt")
+	if err := os.WriteFile(readmePath, []byte(readme), 0o444); err != nil {
+		return artifact{}, "", err
+	}
+
+	files := make([]payloadFile, 0, 4)
+	for _, file := range []string{binary, filepath.Join(root, filepath.Base(noticePath)), filepath.Join(root, filepath.Base(corePath)), readmePath} {
+		item, err := fileDigest(file)
+		if err != nil {
+			return artifact{}, "", err
+		}
+		files = append(files, item)
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+	headless := headlessManifest{
+		Schema: 1, Product: "dotway", Edition: "headless", Version: identity.Version, BuildNumber: identity.BuildNumber,
+		Revision: identity.Revision, Channel: identity.Channel, BuiltAt: identity.BuiltAt, Platform: platform, Arch: arch, Files: files,
+	}
+	raw, err := json.MarshalIndent(headless, "", "  ")
+	if err != nil {
+		return artifact{}, "", err
+	}
+	manifestPath := filepath.Join(root, "headless.json")
+	if err := os.WriteFile(manifestPath, append(raw, '\n'), 0o444); err != nil {
+		return artifact{}, "", err
+	}
+
+	name := fmt.Sprintf("dotway-%s-%s-%s-headless.zip", identity.Version, platform, arch)
+	target := filepath.Join(stage, name)
+	if err := writeHeadlessArchive(target, root, binaryName); err != nil {
+		return artifact{}, "", err
+	}
+	item, err := describe(target, platform, arch, "headless-zip", artifactSigning(identity), "manual-native-acceptance-pending")
+	return item, binary, err
+}
+
+func writeHeadlessArchive(target, root, binaryName string) error {
+	names := []string{binaryName, "CORE_THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.txt", "README.txt", "headless.json"}
+	sort.Strings(names)
+	dst, err := os.Create(target)
+	if err != nil {
+		return err
+	}
+	zw := zip.NewWriter(dst)
+	for _, name := range names {
+		if !filepath.IsLocal(name) || filepath.Base(name) != name {
+			_ = zw.Close()
+			_ = dst.Close()
+			return fmt.Errorf("unsafe headless archive entry %q", name)
+		}
+		mode := fs.FileMode(0o444)
+		if name == binaryName {
+			mode = 0o755
+		}
+		if err := zipFile(zw, filepath.Join(root, name), filepath.ToSlash(filepath.Join("dotway-headless", name)), mode); err != nil {
+			_ = zw.Close()
+			_ = dst.Close()
+			return err
+		}
+	}
+	return errors.Join(zw.Close(), dst.Close())
 }
 
 func buildWindows(source, work, stage string, identity releaseIdentity, noticePath, corePath string) (payloadFile, error) {
@@ -806,6 +954,19 @@ func validVersion(version string) bool {
 	return true
 }
 
+func parseEdition(raw string) (desktop, headless bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "desktop":
+		return true, false, nil
+	case "headless":
+		return false, true, nil
+	case "all":
+		return true, true, nil
+	default:
+		return false, false, fmt.Errorf("unsupported artifact edition %q (use desktop, headless, or all)", raw)
+	}
+}
+
 func parseTargets(raw string) ([]string, error) {
 	targets := strings.Split(raw, ",")
 	seen := map[string]bool{}
@@ -824,16 +985,43 @@ func parseTargets(raw string) ([]string, error) {
 	return targets, nil
 }
 
-func writeSBOM(source, stage, target, revision, builtAt, cache string, binaries []string) (payloadFile, error) {
+func sbomBuildProfile(source, target string, buildDesktop, buildHeadless bool) (name, workDir string, err error) {
+	switch {
+	case buildDesktop && buildHeadless:
+		name = "Dotway desktop and headless " + target
+		workDir = filepath.Join(source, "dotway-agent")
+	case buildDesktop:
+		name = "Dotway desktop " + target
+		workDir = filepath.Join(source, "dotway-desktop")
+	case buildHeadless:
+		name = "Dotway headless " + target
+		workDir = filepath.Join(source, "dotway-agent")
+	default:
+		return "", "", errors.New("SBOM requires at least one artifact edition")
+	}
+	if info, statErr := os.Stat(workDir); statErr != nil || !info.IsDir() {
+		if statErr == nil {
+			statErr = errors.New("path is not a directory")
+		}
+		return "", "", fmt.Errorf("SBOM build directory %s: %w", workDir, statErr)
+	}
+	return name, workDir, nil
+}
+
+func writeSBOM(source, stage, target, revision, builtAt, cache string, binaries []string, buildDesktop, buildHeadless bool) (payloadFile, error) {
+	name, workDir, err := sbomBuildProfile(source, target, buildDesktop, buildHeadless)
+	if err != nil {
+		return payloadFile{}, err
+	}
 	path := filepath.Join(stage, target+".spdx.json")
 	out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o400)
 	if err != nil {
 		return payloadFile{}, err
 	}
-	args := append([]string{"run", filepath.Join(source, sbomTool), "-name", "Dotway desktop " + target,
+	args := append([]string{"run", filepath.Join(source, sbomTool), "-name", name,
 		"-source-rev", revision, "-created", builtAt, "-module-cache", cache}, binaries...)
 	cmd := exec.Command("go", args...)
-	cmd.Dir = filepath.Join(source, "dotway-desktop")
+	cmd.Dir = workDir
 	cmd.Stdout, cmd.Stderr = out, os.Stderr
 	if err := errors.Join(cmd.Run(), out.Close()); err != nil {
 		return payloadFile{}, fmt.Errorf("write %s SBOM: %w", target, err)

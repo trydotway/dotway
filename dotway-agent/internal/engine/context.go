@@ -12,6 +12,8 @@ type ExecutionMeta struct {
 	// frame, that the device owner turned on Computer Use for this device.
 	// Tool arguments can never set it.
 	ComputerUse bool
+	// Lifetime signal only. Never grants Computer Use or extends a request.
+	SessionDone <-chan struct{} `json:"-"`
 }
 
 type executionMetaKey struct{}

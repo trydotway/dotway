@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"math"
 	"runtime"
 	"strings"
 	"time"
@@ -51,6 +52,10 @@ type v2Run struct {
 	// typing (T1324: a stale capture must not read as "nothing happened").
 	typed           bool
 	unchangedFrames int
+	// shortDrags counts drags below minDragDistance; unchangedDrags counts
+	// drags whose settled frame still equals the frame before the drag.
+	shortDrags     int
+	unchangedDrags int
 
 	stopStatus string
 	stopCode   string
@@ -68,6 +73,11 @@ func (v *visionRuntime) desktopUseV2(ctx context.Context, args map[string]any) (
 	ctx, cancel := context.WithTimeout(context.WithValue(ctx, desktopV2ScopeKey{}, true), opts.timeout)
 	defer cancel()
 	r := &v2Run{v: v, ctx: ctx, opts: opts, actions: actions}
+	if opts.expectedScope != "" || opts.expectedWindow != nil {
+		// Pin observed pixels to the same application/window family as input,
+		// even when the owner granted Computer Use to the whole device.
+		r.ctx = context.WithValue(ctx, desktopCaptureFilterKey{}, r.inScope)
+	}
 	if v.scoped(ctx) {
 		r.generation = v.scopes.Generation()
 	}
@@ -87,6 +97,11 @@ func (r *v2Run) inScope(w computer.Window) bool {
 		return false
 	}
 	if r.scope != "" {
+		// An owned save dialog shares its root. Another independent
+		// top-level window of the same executable does not.
+		if r.v.scoped(r.ctx) && r.scopeWin.RootOwnerID != "" && w.RootOwnerID != "" && w.RootOwnerID != r.scopeWin.RootOwnerID {
+			return false
+		}
 		return w.ScopeID == r.scope
 	}
 	if r.scopeWin.WindowID != "" {
@@ -156,6 +171,9 @@ func (r *v2Run) precheck() (computer.Window, error) {
 		return w, err
 	}
 	if !r.inScope(w) {
+		if w.ScopeID != "" && w.ScopeID == r.scope {
+			return w, errDesktopFocusChanged
+		}
 		if recovered, ok := r.recoverFocus(w); ok {
 			r.scopeWin = recovered
 			return recovered, nil
@@ -259,11 +277,22 @@ func (r *v2Run) begin() bool {
 			!errors.Is(err, computer.ErrUnavailable) {
 			return true
 		}
-		if first == "activate" && r.opts.expectedScope == "" && r.opts.expectedWindow == nil &&
-			!errors.Is(err, computer.ErrUncontrollableWindow) && !errors.Is(err, computer.ErrUnavailable) {
+		// list_windows sends no input; it is how a caller finds the window
+		// to activate when the foreground belongs to another application.
+		// Verified OS taskbar/desktop chrome can be left via the separately
+		// authorized target; the shell itself never becomes an input scope.
+		if (first == "activate" || first == "list_windows") && r.opts.expectedScope == "" && r.opts.expectedWindow == nil &&
+			(!errors.Is(err, computer.ErrUncontrollableWindow) || w.ShellSurface) && !errors.Is(err, computer.ErrUnavailable) {
 			return true
 		}
 		r.stop(0, phaseBlocked, "blocked", desktopScopeCode(err, "FOCUS_CHANGED"), err, started)
+		return false
+	}
+	// Two independent documents or consoles can have identical titles and
+	// application scopes. A pinned sibling must never receive the batch.
+	if expected := r.opts.expectedWindow; expected != nil && expected.WindowID != "" &&
+		r.opts.expectedScope != "" && w.ScopeID == r.opts.expectedScope && w.WindowID != expected.WindowID && w.RootOwnerID != expected.WindowID {
+		r.stop(0, phaseBlocked, "blocked", "FOCUS_CHANGED", errDesktopFocusChanged, started)
 		return false
 	}
 	if (r.opts.expectedScope != "" && w.ScopeID != r.opts.expectedScope) ||
@@ -322,6 +351,10 @@ func (r *v2Run) execute() {
 			return
 		}
 		kind := a["type"].(string)
+		if requestedScope, _ := a["scope_id"].(string); kind != "activate" && requestedScope != "" && requestedScope != r.scope {
+			r.stop(i, phaseBlocked, "blocked", "SCOPE_CHANGED", errors.New("action scope_id does not match the observed application scope"), started)
+			return
+		}
 		r.verifyRegion = nil
 		if v2Mutating[kind] {
 			if !r.prepareRegionVerification(i, a, started) {
@@ -392,21 +425,26 @@ func (r *v2Run) blockedFromPrecheck(i int, err error, started time.Time, partial
 	return false
 }
 
+// errStaleImageFrame tells the caller both ways forward: a fresh observe, or
+// screen coordinates, which never depend on a frame.
+var errStaleImageFrame = errors.New("image coordinates need a current observation of this window; add an observe action before this one or use space screen")
+
 func (r *v2Run) resolvePoint(a map[string]any, p image.Point, started time.Time, i int) (image.Point, bool) {
 	if space, _ := a["space"].(string); space == "image" {
 		rec := r.v.space
 		scoped := r.v.scoped(r.ctx)
 		if rec == nil || rec.scope != r.scope || (rec.window != computer.Bounds{} && rec.window != r.scopeWin.Bounds) ||
 			(scoped && (rec.generation != r.v.scopes.Generation() || rec.owner != r.actor() || rec.windowID != r.scopeWin.WindowID)) {
-			r.stop(i, phaseBlocked, "blocked", "STALE_FRAME", errors.New("image coordinates need a current observation of this window; observe again"), started)
+			r.stop(i, phaseBlocked, "blocked", "STALE_FRAME", errStaleImageFrame, started)
 			return image.Point{}, false
 		}
 		if scoped && rec.space.StateEpoch != r.v.epoch {
-			// FR-083: the frame was current when this batch began and only
-			// this batch's own input advanced the epoch; the same window
-			// with the same geometry maps the coordinates identically.
-			if rec.space.StateEpoch != r.startEpoch || !r.inputDispatched || (rec.window == computer.Bounds{}) {
-				r.stop(i, phaseBlocked, "blocked", "STALE_FRAME", errors.New("image coordinates need a current observation of this window; observe again"), started)
+			// FR-083: the frame was taken when this batch began or by an
+			// observe inside this batch, and only this batch's own effects
+			// advanced the epoch since; the same window with the same
+			// geometry maps the coordinates identically.
+			if rec.space.StateEpoch < r.startEpoch || !(r.inputDispatched || r.effectDispatched) || (rec.window == computer.Bounds{}) {
+				r.stop(i, phaseBlocked, "blocked", "STALE_FRAME", errStaleImageFrame, started)
 				return image.Point{}, false
 			}
 			r.receipt(i)["frame_carried"] = true
@@ -529,6 +567,15 @@ func (r *v2Run) dispatch(i int, kind string, a map[string]any, started time.Time
 			r.stop(i, phaseBlocked, "blocked", "TARGET_OUTSIDE_WINDOW", errors.New("drag endpoints must be inside the in-scope window"), started)
 			return false
 		}
+		distance := int(math.Round(math.Hypot(float64(to.X-from.X), float64(to.Y-from.Y))))
+		r.receipt(i)["drag_distance_px"] = distance
+		if distance < minDragDistance {
+			// Many applications ignore pointer moves below their drag
+			// threshold. The drag is still sent; the caller is told why it
+			// may have had no effect.
+			r.receipt(i)["short_drag"] = true
+			r.shortDrags++
+		}
 		steps, _ := v2Int(a, "steps", 12, 2, 64)
 		points := interpolateDrag(from, to, steps)
 		for _, p := range points {
@@ -631,7 +678,21 @@ func (r *v2Run) dispatchType(i int, a map[string]any, started time.Time) bool {
 		r.markDispatched(i)
 	}
 	r.receipt(i)["segments"] = sent
+	if sent > 0 && windowsConsole(r.scopeWin.ProcessName) {
+		r.receipt(i)["text_delivery"] = "unverified"
+	}
 	return true
+}
+
+// windowsConsole names hosts where Windows can dispatch Unicode input without
+// the console accepting it. A settled frame, even a blinking caret, is not a
+// readback, so no typing tool may report such text as entered.
+func windowsConsole(process string) bool {
+	switch strings.ToLower(process) {
+	case "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "windowsterminal.exe":
+		return true
+	}
+	return false
 }
 
 func (r *v2Run) dispatchApp(i int, kind string, a map[string]any, started time.Time) bool {
@@ -667,6 +728,7 @@ func (r *v2Run) dispatchApp(i int, kind string, a map[string]any, started time.T
 			// No window yet: launch below.
 		case errors.Is(err, computer.ErrAppNotFound):
 			r.stop(i, phaseBlocked, "blocked", "APP_NOT_FOUND", err, started)
+			r.receipt(i)["hint"] = activateNotFoundHint
 			return false
 		default:
 			r.stop(i, phaseUnknown, "outcome_unknown", ctxCode(err), err, started)
@@ -778,10 +840,12 @@ func (r *v2Run) afterInputMode(i int, a map[string]any, started time.Time, defer
 			return false
 		}
 		rec["phase"] = phaseSettled
-		if r.typed && !res.Changed && r.baseline.comparable(res.sample) {
-			// Typed text always changes a visible window. An identical frame
-			// means the capture is stale or the input landed off screen: the
-			// input was still dispatched and must not be retyped.
+		if kind, _ := a["type"].(string); kind == "drag" && !res.Changed && r.baseline.comparable(res.sample) {
+			// A drag that changed nothing on screen is not proof of success.
+			rec["frame_unchanged_after_input"] = true
+			r.unchangedDrags++
+		} else if r.typed && !res.Changed && r.baseline.comparable(res.sample) {
+			// Frame stability alone cannot establish whether text was accepted.
 			rec["frame_unchanged_after_input"] = true
 			r.unchangedFrames++
 		}
@@ -867,6 +931,11 @@ func (r *v2Run) verify(i int, raw any, started time.Time) bool {
 		r.stop(i, phaseVerifyFail, "verify_failed", "VERIFY_FAILED", errors.New("verify condition "+kind+" was not met"), started)
 		return false
 	}
+	if kind == "value_equals" || kind == "value_matches" {
+		if rec := r.receipt(i); rec["text_delivery"] == "unverified" {
+			rec["text_delivery"] = "value_condition_met"
+		}
+	}
 	r.receipt(i)["phase"] = phaseVerified
 	return true
 }
@@ -877,8 +946,17 @@ func (r *v2Run) passive(i int, kind string, a map[string]any, started time.Time)
 	switch kind {
 	case "verify":
 		return r.verify(i, a["condition"], started)
+	case "list_windows":
+		return r.listWindows(i, started)
 	case "observe":
 		spec, _ := parseObserve(a)
+		// An unqualified checkpoint inherits the caller's explicit ROI.
+		// Otherwise a bare observe silently widens the frame and changes
+		// image-coordinate mapping. Explicit action settings and a final
+		// mode none retain their existing contract.
+		if len(a) == 1 && r.opts.observe.Mode == "region" {
+			spec = r.opts.observe
+		}
 		frame, w, err := r.observe(spec)
 		if err != nil {
 			code := desktopScopeCode(err, "OBSERVATION_FAILED")
@@ -955,6 +1033,47 @@ func (r *v2Run) passive(i int, kind string, a map[string]any, started time.Time)
 	return true
 }
 
+// maxListedWindows bounds the list_windows receipt.
+const maxListedWindows = 64
+
+// listWindows reports the top-level windows a caller may activate by
+// window_id. Under an enforced scope only in-scope windows are described;
+// others are counted, never named. It sends no input.
+func (r *v2Run) listWindows(i int, started time.Time) bool {
+	rec := r.receipt(i)
+	lister, ok := r.v.backend.(computer.WindowLister)
+	if !ok {
+		r.stop(i, phaseBlocked, "blocked", "UNAVAILABLE", errors.New("this desktop cannot list windows; observe the foreground window instead"), started)
+		return false
+	}
+	windows, err := lister.ListWindows(r.ctx)
+	if err != nil {
+		r.stop(i, phaseBlocked, "blocked", desktopScopeCode(err, ctxCode(err)), err, started)
+		return false
+	}
+	active, activeErr := r.v.backend.ActiveWindow(r.ctx)
+	listed, hidden := make([]map[string]any, 0, len(windows)), 0
+	for _, w := range windows {
+		if r.v.checkScope(r.ctx, w) != nil {
+			hidden++
+			continue
+		}
+		if len(listed) == maxListedWindows {
+			rec["truncated"] = true
+			break
+		}
+		entry := scopeSafeWindow(w, true)
+		entry["foreground"] = activeErr == nil && w.WindowID != "" && w.WindowID == active.WindowID
+		listed = append(listed, entry)
+	}
+	rec["windows"] = listed
+	if hidden > 0 {
+		rec["hidden_windows"] = hidden
+	}
+	rec["phase"] = phaseCompleted
+	return true
+}
+
 func (r *v2Run) focusMovedPassive(i int, w computer.Window, started time.Time) {
 	r.receipt(i)["focus_after"] = scopeSafeWindow(w, false)
 	r.stop(i, phaseVerifyFail, "verify_failed", "FOCUS_CHANGED", errors.New("focus moved outside the application scope"), started)
@@ -1013,10 +1132,12 @@ func (r *v2Run) observeFrame(spec observeSpec, remember bool) (*desktopFrame, co
 		return nil, w, errors.New("nothing to capture")
 	}
 	capturedAt := time.Now()
-	img, err := r.v.capturePixels(r.ctx, &rect, true)
+	var report computer.CaptureReport
+	img, err := r.v.capturePixels(computer.WithCaptureReport(r.ctx, &report), &rect, true)
 	if err != nil {
 		return nil, w, err
 	}
+	health := newPixelHealth(report, img)
 	regionHash := ""
 	if remember && mode == "region" && rect.In(r.v.desktopCaptureRect(r.ctx, w)) {
 		regionHash = fingerprintRegion(img)
@@ -1038,7 +1159,7 @@ func (r *v2Run) observeFrame(spec observeSpec, remember bool) (*desktopFrame, co
 	payload := base64.StdEncoding.EncodeToString(raw)
 	sum := sha256.Sum256(raw)
 	frame := &desktopFrame{data: payload, mode: mode, hash: hex.EncodeToString(sum[:8]), capturedAt: capturedAt, epoch: r.v.epoch,
-		width: dw, height: dh, mime: mime, space: newCoordinateSpace(rect, dw, dh, r.v.epoch)}
+		width: dw, height: dh, bytes: len(raw), mime: mime, space: newCoordinateSpace(rect, dw, dh, r.v.epoch), health: health}
 	if remember {
 		rec := &spaceRecord{space: frame.space, scope: r.scope, owner: r.actor(), windowID: w.WindowID,
 			generation: r.generation, hash: frame.hash, regionHash: regionHash, observe: spec}
@@ -1117,8 +1238,23 @@ func (r *v2Run) response() map[string]any {
 				r.frame, r.frameAfterInput = frame, false
 			} else if err != nil {
 				state["observation_error"] = desktopScopeCode(err, "OBSERVATION_FAILED")
+				// A failed closing capture cannot turn a dispatched action
+				// into an invitation to replay it. Keep the original receipts.
+				if errors.Is(err, computer.ErrCaptureInvalid) {
+					status = "blocked"
+					if r.effectDispatched {
+						status = "outcome_unknown"
+					}
+					r.stopCode, r.stopCause = "CAPTURE_INVALID", err
+					state["status"], state["code"], state["summary"] = status, r.stopCode, r.summary(status, completed)
+					state["retryable"] = !r.effectDispatched
+					isError = true
+				}
 			}
 		}
+	}
+	if r.stopCode == "CAPTURE_INVALID" {
+		state["recovery"] = "Check that the intended window is visible and in scope, then issue an observe-only request with its expected window. Verify any prior effects before sending further input."
 	}
 	content := []any{}
 	if r.v.scoped(r.ctx) {
@@ -1135,10 +1271,16 @@ func (r *v2Run) response() map[string]any {
 		}
 		content = append(content, map[string]any{"type": "image", "data": r.frame.data, "mimeType": mime})
 		obs := map[string]any{"hash": r.frame.hash, "captured_at": r.frame.capturedAt.UTC().Format(time.RFC3339Nano),
-			"mode": r.frame.mode, "mime": mime, "bytes": base64.StdEncoding.DecodedLen(len(r.frame.data))}
+			"mode": r.frame.mode, "mime": mime, "bytes": r.frame.bytes}
 		if r.frame.space != nil {
 			obs["coordinate_space"] = r.frame.space.toMap()
 			state["coordinate_space"] = r.frame.space.toMap()
+		}
+		if r.frame.health != nil {
+			obs["pixel_health"] = r.frame.health.toMap()
+			if code, _ := r.frame.health.reason(); code != "" {
+				state["summary"] = state["summary"].(string) + "; frame: " + code
+			}
 		}
 		state["observation"] = obs
 		state["image_width"], state["image_height"] = r.frame.width, r.frame.height
@@ -1221,8 +1363,20 @@ func (r *v2Run) summary(status string, completed int) string {
 	if deferred > 0 {
 		fmt.Fprintf(&b, ", %d settles deferred", deferred)
 	}
+	for _, rec := range r.receipts {
+		if rec["text_delivery"] == "unverified" {
+			b.WriteString(", console text dispatched but acceptance unverified (read the value or observe the prompt before continuing, do not retype)")
+			break
+		}
+	}
 	if r.unchangedFrames > 0 {
 		b.WriteString(", frame unchanged after typing (input was sent; capture may be stale: read the value or observe a region, do not retype)")
+	}
+	if r.shortDrags > 0 {
+		fmt.Fprintf(&b, ", short drag under %d px (some applications ignore it: observe, then drag at least %d screen pixels or zoom in)", minDragDistance, minDragDistance)
+	}
+	if r.unchangedDrags > 0 {
+		b.WriteString(", frame unchanged after drag (input was sent; observe before repeating it)")
 	}
 	if r.stopCode != "" && r.failed > 0 && r.failed <= len(r.actions) {
 		kind, _ := r.actions[r.failed-1]["type"].(string)

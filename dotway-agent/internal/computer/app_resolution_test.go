@@ -126,3 +126,41 @@ func TestValidWindowsAppID(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowsActivationNames(t *testing.T) {
+	for input, want := range map[string]string{" Windows PowerShell ": "powershell", "PowerShell": "powershell", "paint": "mspaint", "mspaint.exe": "mspaint.exe", "Paint Tool": "paint tool", "Windows PowerShell ISE": "windows powershell ise"} {
+		if got := windowsActivationName(input); got != want {
+			t.Errorf("%q resolved to %q", input, got)
+		}
+	}
+	if !errors.Is(errWindowsMultipleMatches, ErrAppAmbiguous) {
+		t.Fatal("ambiguous activation must never launch")
+	}
+}
+
+func TestDesktopBrowserFriendlyNamesUseInstalledRegistryOnly(t *testing.T) {
+	for _, tc := range []struct{ name, alias string }{
+		{"Microsoft Edge", "msedge"}, {"Edge", "msedge"}, {"Brave Browser", "brave"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var names []string
+			got, err := resolveWindowsApp(t.Context(), tc.name, func(name string) (string, error) {
+				names = append(names, name)
+				if name == tc.alias {
+					return "verified-installed-browser.exe", nil
+				}
+				return "", ErrAppNotFound
+			}, nil, nil)
+			if err != nil || got.path != "verified-installed-browser.exe" ||
+				!reflect.DeepEqual(names, []string{tc.name, tc.alias}) {
+				t.Fatalf("friendly-name lookup=%v result=%+v err=%v", names, got, err)
+			}
+			got, err = resolveWindowsApp(t.Context(), tc.name, func(string) (string, error) {
+				return "", ErrAppNotFound
+			}, nil, nil)
+			if !errors.Is(err, ErrAppNotFound) || got.path != "" {
+				t.Fatalf("missing registration must not invent a path: %+v %v", got, err)
+			}
+		})
+	}
+}

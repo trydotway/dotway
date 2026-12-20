@@ -138,14 +138,24 @@ func (w *semanticTreeWalk) children(ctx context.Context, parent semanticTreeNode
 			return false, err
 		}
 		node, err := of.firstChild(ctx)
+		if errors.Is(err, ErrSemanticStale) {
+			return false, nil
+		}
 		for node != nil && err == nil {
 			stop, descend, nodeErr := w.node(ctx, node, at)
 			if nodeErr != nil || stop {
 				node.release()
+				if errors.Is(nodeErr, ErrSemanticStale) {
+					return false, nil
+				}
 				return stop, nodeErr
 			}
 			var next semanticTreeNode
 			next, err = node.nextSibling(ctx)
+			if errors.Is(err, ErrSemanticStale) {
+				err = nil
+				next = nil
+			}
 			if descend {
 				pending = append(pending, queuedSemanticNode{node, at})
 			} else {

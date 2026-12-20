@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"dotway.dev/agent/internal/engine"
@@ -117,9 +118,11 @@ func frameHasGrant(frame Frame, grant string) bool {
 }
 
 type Runner struct {
-	config   Config
-	identity Identity
-	registry *engine.Registry
+	config      Config
+	identity    Identity
+	registry    *engine.Registry
+	receiptInit sync.Once
+	receipts    *mutationReceiptCache
 }
 
 func NewRunner(config Config, identity Identity, registry *engine.Registry) (*Runner, error) {

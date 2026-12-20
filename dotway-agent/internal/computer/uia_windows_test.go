@@ -5,12 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+func TestUIAElementUnavailableIsSemanticStale(t *testing.T) {
+	err := uiaHRESULT("method at slot 35", uintptr(0x80040201))
+	if !errors.Is(err, ErrSemanticStale) || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("UIA_E_ELEMENTNOTAVAILABLE classification = %v", err)
+	}
+	if err := uiaHRESULT("method at slot 35", 0); err != nil {
+		t.Fatalf("success HRESULT failed: %v", err)
+	}
+}
 
 func TestDesktopNativeUIAReaderIsReadOnly(t *testing.T) {
 	backend := New()
@@ -127,5 +139,76 @@ func TestNativeUIAFixture(t *testing.T) {
 	}
 	if _, ok := desktop.(SemanticInvoker); ok {
 		t.Fatal("native fixture backend exposes unqualified invoke")
+	}
+}
+
+func TestNativeAuthorizedUIAResilienceDiagnostic(t *testing.T) {
+	if os.Getenv("DOTWAY_NATIVE_UIA_RESILIENCE_QA") != "1" {
+		t.Skip("requires explicit read-only UIA QA target")
+	}
+	pid, err := strconv.Atoi(os.Getenv("DOTWAY_NATIVE_UIA_QA_PID"))
+	if err != nil || pid <= 0 {
+		t.Fatal("invalid explicit UIA QA PID")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	end, err := beginWindows(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreground, _, _ := foregroundWindow.Call()
+	targetWindow, err := describeWindowsWindow(foreground, false)
+	if err != nil || targetWindow.PID != pid || !targetWindow.Controllable || targetWindow.Elevated ||
+		targetWindow.Width < 800 || targetWindow.Height < 500 ||
+		!(strings.EqualFold(targetWindow.ProcessName, "brave.exe") ||
+			strings.EqualFold(targetWindow.ProcessName, "msedge.exe") ||
+			strings.EqualFold(targetWindow.ProcessName, "chrome.exe")) {
+		end()
+		t.Skip("explicit Chromium target is not the exact authorized foreground window")
+	}
+	target := windowsScopeLayer{hwnd: foreground, window: targetWindow}
+	owner, targetOK := windowsProcess(uint32(target.window.PID))
+	self, selfOK := windowsProcess(uint32(os.Getpid()))
+	end()
+	if !targetOK || !selfOK || owner.sid != self.sid || owner.session != self.session {
+		t.Skip("target is outside the current authorized Windows user/session")
+	}
+
+	authorize := func() error {
+		end, err := beginWindows(ctx)
+		if err != nil {
+			return err
+		}
+		defer end()
+		if current, _, _ := foregroundWindow.Call(); current != target.hwnd {
+			return ErrScopeDenied
+		}
+		actual, err := describeWindowsWindow(target.hwnd, false)
+		if err != nil || !SameSemanticWindow(target.window, actual) {
+			return ErrScopeDenied
+		}
+		return ctx.Err()
+	}
+	reader := windowsUIAReader{}
+	query := SemanticQuery{Role: "button", Limit: 8, MaxDepth: 10}
+	total := 0
+	for i := 0; i < 10; i++ {
+		start := time.Now()
+		elements, err := reader.FindElements(ctx, target.window, query, authorize)
+		if err != nil {
+			t.Fatalf("iteration %d UIA read failed: %v", i+1, err)
+		}
+		for _, element := range elements {
+			if !SameSemanticWindow(element.Owner, target.window) || element.NativeID == "" ||
+				element.Role != "button" || element.Bounds.Empty() {
+				t.Fatalf("iteration %d returned unverified semantic element", i+1)
+			}
+		}
+		total += len(elements)
+		t.Logf("iteration=%d buttons=%d elapsed=%v", i+1, len(elements), time.Since(start).Round(time.Millisecond))
+	}
+	if total == 0 {
+		t.Fatal("UIA returned no verified buttons across repeated live reads")
 	}
 }

@@ -1,12 +1,12 @@
-# Dotway Agent public repository rules
+# Dotway Core public repository rules
 
-- This repository contains only the public device-side trust surface. Do not add hosted Gateway, Portal, Auth, Billing, private deployment, internal Specs/evidence, credentials, device/account records or private operational material.
-- Public release source must remain independently buildable and reviewable.
-- Preserve authorization, revocation, audit, safe OS privilege boundaries and backward-compatible/versioned wire contracts.
-- Every behavior change requires tests. Native-platform claims require real platform evidence.
-- Official artifacts must be built from the public tag/commit and accompanied by checksums, SBOM and provenance/attestation. Stable platform packages also require the applicable signing/notarization gate.
-- Never commit secrets. Security vulnerabilities should be reported through the private channel in SECURITY.md, not a public issue.
-- Forks/custom builds are welcome under BSD-3-Clause, but must not imply official Dotway endorsement.
-- Publish every RC and stable version to GitHub Releases with its platform downloads, checksums, SBOM and provenance. RCs are prereleases. Confirm the Latest label for the newest approved stable. A tag alone is incomplete.
-- Verify anonymous downloads for each OS and architecture, including macOS Intel and Apple Silicon. Keep the README and Portal download links aligned with that release.
-- Desktop releases use the checked-in Wails sources and the Windows, Linux and macOS recipes in this tree. Build the Agent and Desktop packages from the same release source. Publish all supported installers, Agent archives and their SBOMs on GitHub. Desktop packages must have the same production origins as the release manifest.
+- This public BSD-3-Clause repository contains device-side Core Agent, native CLI, Desktop client and reviewed build/bootstrap inputs. Gateway, Portal, Auth, Billing, private deployment, internal Specs/evidence and runtime/account data are outside this repository.
+- Keep public source independently buildable. Preserve authorization, revocation, audit, safe OS privilege boundaries and versioned wire contracts.
+- Official CLI and Apps are immutable GitHub Releases in trydotway/dotway. The first-party Dotway catalog and optional npm bootstrap identify the exact same version, OS/architecture and byte hashes.
+- NPX is a one-shot native installer, not a JavaScript runtime or an OS trust bypass. Publish through the established npm Trusted Publisher/OIDC workflow; RC uses next and never silently changes latest.
+- The owner permits unsigned RC10 prereleases. Record actual signing/notarization state, source, SHA-256, SBOM/provenance and native QA limits. No incomplete/unsigned package is Stable or Latest.
+- Native-platform claims require real platform evidence. Do not disable SmartScreen, Gatekeeper, SIP or consent controls to pass a test.
+- Keep the existing native builders and platform recipes. Any byte change invalidates previous hashes and byte-specific acceptance.
+- Never commit secrets or internal operational material. Follow SECURITY.md for private reporting.
+- Preserve historical commits/tags/releases; never force-push, retag or overwrite immutable release assets.
+- Forks/custom builds are welcome under BSD-3-Clause and must not imply official Dotway endorsement.

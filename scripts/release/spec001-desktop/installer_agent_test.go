@@ -20,6 +20,8 @@ func TestAgentUpgradeRegistration(t *testing.T) {
 		return desktopAutostartCommand(exe, "service-run", "--state-dir", state, "--server", origin)
 	}
 	other := "C:\\other\\dotway-agent.exe"
+	qa := "C:\\Users\\Test User\\AppData\\Local\\Dotway-QA\\Spec009-build786\\dotway-agent-build786.exe"
+	helper := "C:\\other\\helper.exe"
 	canonical := run(current)
 	legacy := run(old)
 	runWrite := desktopAutostartRegistryKey + "|" + agentRunName + "|" + canonical
@@ -32,12 +34,15 @@ func TestAgentUpgradeRegistration(t *testing.T) {
 		{"stale-binary-path", canonical, reg(old), []string{configWrite}},
 		{"legacy-run-only", legacy, reg(current), []string{runWrite}},
 		{"both-legacy", legacy, reg(old), []string{runWrite, configWrite}},
+		{"same-profile-qa-binary", run(qa), reg(qa), []string{runWrite, configWrite}},
 		{"case-fold", canonical, reg(strings.ToUpper(old)), []string{configWrite}},
 		{"idempotent", canonical, reg(current), nil},
 		{"disabled", "", reg(old), nil},
 		{"absent-registration", canonical, installerAgentRegistration{}, nil},
 		{"custom-run", run(other), reg(old), nil},
 		{"custom-agent", canonical, reg(other), nil},
+		{"same-custom-outside-profile", run(other), reg(other), nil},
+		{"non-agent-custom", run(helper), reg(helper), nil},
 		{"different-profile", strings.Replace(legacy, "ProdAgent", "QA", 1), reg(old), nil},
 		{"different-origin", strings.Replace(legacy, "mcp.", "mcp-uat.", 1), reg(old), nil},
 		{"extra-option", legacy + " --extra", reg(old), nil},

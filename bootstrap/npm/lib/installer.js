@@ -64,7 +64,7 @@ function safeArchiveEntry(raw) {
 function validateNativeRelease(manifest, platform) {
   if (!manifest || manifest.schema !== 1) throw new Error('Unsupported Dotway native release manifest');
   if (!manifest.enabled) {
-    throw new Error('Native release is not yet approved for public bootstrap. Use the signed Download App flow until this gate is enabled.');
+    throw new Error('Native release is not yet approved for public bootstrap. Check the official Download page for published packages and their actual signing status.');
   }
   if (!/^\d+\.\d+\.\d+(?:-(?:rc\.\d+|dev))?$/.test(String(manifest.version || ''))) {
     throw new Error('Native release manifest has an invalid version');

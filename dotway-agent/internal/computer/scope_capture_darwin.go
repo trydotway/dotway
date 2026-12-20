@@ -139,6 +139,7 @@ func (quartzDesktop) CaptureScoped(ctx context.Context, region image.Rectangle, 
 			return nil, ErrScopeDenied
 		}
 	}
+	recordCapture(ctx, region, layers)
 	return compositeScoped(region, layers), ctx.Err()
 }
 

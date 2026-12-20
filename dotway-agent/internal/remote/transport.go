@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dotway.dev/agent/internal/computer"
@@ -27,13 +28,16 @@ import (
 const maxConcurrentRemoteRequests = 16
 
 type session struct {
-	runner        *Runner
-	conn          *websocket.Conn
-	write         sync.Mutex
-	active        sync.Mutex
-	jobs          map[string]context.CancelFunc
-	requestSlots  chan struct{}
-	fileTransfers tools.FileTransfers
+	done                <-chan struct{}
+	runner              *Runner
+	conn                *websocket.Conn
+	write               sync.Mutex
+	active              sync.Mutex
+	jobs                map[string]context.CancelFunc
+	requestSlots        chan struct{}
+	fileTransfers       tools.FileTransfers
+	stopSession         context.CancelFunc
+	disconnectRequested atomic.Bool
 }
 
 type lifecycleAuditFunc func(event, outcome string, details map[string]any)
@@ -80,6 +84,13 @@ func (r *Runner) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return r.finishStopped(ctx.Err())
 		}
+		if errors.Is(err, errRemoteDisconnectRequested) {
+			_ = r.writeLifecycle("stopped", map[string]any{
+				"device_id": r.identity.DeviceID, "reason": "remote_agent_disconnect",
+				"operating_system_shutdown": false, "enrollment_preserved": true,
+			})
+			return nil
+		}
 		if AuthenticationFailure(err) {
 			state := "auth_required"
 			if errors.Is(err, ErrRevoked) {
@@ -118,7 +129,10 @@ func (r *Runner) ConnectOnce(ctx context.Context) error {
 	return err
 }
 
-var errCapabilityProtocolFallback = errors.New("retry Agent connection with legacy capability protocol")
+var (
+	errCapabilityProtocolFallback = errors.New("retry Agent connection with legacy capability protocol")
+	errRemoteDisconnectRequested  = errors.New("remote Agent disconnect requested after response")
+)
 
 func (r *Runner) connectOnceState(ctx context.Context) (bool, error) {
 	manifest, err := contracts.ComputeManifest(r.registry.Tools())
@@ -186,9 +200,10 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "Dotway Agent session ended")
 	conn.SetReadLimit(16 << 20)
+	sessionCtx, stop := context.WithCancel(ctx)
 	s := &session{
-		runner: r, conn: conn, jobs: map[string]context.CancelFunc{},
-		requestSlots: make(chan struct{}, maxConcurrentRemoteRequests),
+		done: sessionCtx.Done(), runner: r, conn: conn, jobs: map[string]context.CancelFunc{},
+		requestSlots: make(chan struct{}, maxConcurrentRemoteRequests), stopSession: stop,
 	}
 	_ = r.writeLifecycle("ready", map[string]any{
 		"device_id": r.identity.DeviceID, "gateway": r.config.ServerURL,
@@ -197,7 +212,6 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 	})
 	r.config.Logger.Printf("state=ready device=%s tools=%d", r.identity.DeviceID, manifest.Count)
 
-	sessionCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	defer s.fileTransfers.Close()
 	heartbeatErr := make(chan error, 1)
@@ -207,6 +221,9 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 	readErr := s.readLoop(sessionCtx)
 	stop()
 	s.cancelAll()
+	if s.disconnectRequested.Load() {
+		return true, errRemoteDisconnectRequested
+	}
 	select {
 	case err = <-heartbeatErr:
 	default:
@@ -327,6 +344,30 @@ func validRequestID(value string) bool {
 	return true
 }
 
+// transferFailureResponse exposes only a bounded fixed-vocabulary reason. The
+// underlying os.PathError can contain a private local pathname and therefore
+// must never be forwarded to the Gateway or persisted in a job record.
+func transferFailureResponse(payload map[string]any, err error) map[string]any {
+	op, _ := payload["op"].(string)
+	targetOperation := op == "open_target" || op == "write" || op == "commit"
+	switch {
+	case errors.Is(err, os.ErrExist):
+		return toolError("TARGET_EXISTS", "transfer destination already exists")
+	case errors.Is(err, os.ErrPermission) && targetOperation:
+		return toolError("TARGET_DIRECTORY_UNWRITABLE", "transfer destination directory is not writable by the Dotway Agent user")
+	case errors.Is(err, os.ErrPermission):
+		return toolError("SOURCE_UNREADABLE", "transfer source is not readable by the Dotway Agent user")
+	case errors.Is(err, os.ErrNotExist) && targetOperation:
+		return toolError("TARGET_DIRECTORY_NOT_FOUND", "transfer destination directory does not exist")
+	case errors.Is(err, os.ErrNotExist):
+		return toolError("SOURCE_NOT_FOUND", "transfer source does not exist")
+	case err.Error() == "target must be a regular file":
+		return toolError("TARGET_NOT_REGULAR", "transfer destination must be a regular file")
+	default:
+		return toolError("TRANSFER_AGENT_FAILED", "transfer failed a local path, file, digest or IO check")
+	}
+}
+
 func (s *session) handleRequest(parent context.Context, frame Frame) {
 	if frame.BoundDevice != "" && frame.BoundDevice != s.runner.identity.DeviceID {
 		s.sendResult(parent, frame.ID, toolError("DEVICE_ROUTE_MISMATCH", "request was bound to another Dotway device"))
@@ -348,23 +389,22 @@ func (s *session) handleRequest(parent context.Context, frame Frame) {
 	case frame.Method == http.MethodGet && frame.Endpoint == "tools":
 		response = map[string]any{"tools": s.runner.registry.Tools()}
 	case frame.Method == http.MethodPost && frame.Endpoint == "call":
-		response = s.invoke(ctx, frame)
+		response = s.invokeWithReceipt(ctx, frame)
+	case frame.Method == http.MethodPost && frame.Endpoint == "receipt":
+		response = s.lookupMutationReceipt(ctx, frame)
 	case frame.Method == http.MethodPost && frame.Endpoint == "file-transfer" &&
 		frame.BoundDevice == s.runner.identity.DeviceID && frameHasGrant(frame, "file_transfer"):
 		var err error
 		response, err = s.fileTransfers.Handle(ctx, frame.Actor, frame.JobID, frame.Payload)
 		if err != nil {
-			// Transport errors do not expose private pathnames.
-			if errors.Is(err, os.ErrExist) {
-				response = toolError("TARGET_EXISTS", "transfer destination already exists")
-			} else {
-				response = toolError("TRANSFER_AGENT_FAILED", "transfer failed a local path, file, digest or IO check")
-			}
+			response = transferFailureResponse(frame.Payload, err)
 		}
 	default:
 		response = toolError("OPERATION_NOT_PERMITTED", "unsupported Dotway Agent operation")
 	}
-	s.sendResult(parent, frame.ID, response)
+	action := engine.TakePostResponseAction(response)
+	sendErr := s.sendResult(parent, frame.ID, response)
+	s.completePostResponse(action, sendErr)
 }
 
 func (s *session) invoke(ctx context.Context, frame Frame) map[string]any {
@@ -380,6 +420,7 @@ func (s *session) invoke(ctx context.Context, frame Frame) map[string]any {
 		DeviceID:       s.runner.identity.DeviceID,
 		IdempotencyKey: cleanMeta(frame.IdempotencyKey, 256),
 		ComputerUse:    frameHasGrant(frame, GrantComputerUse),
+		SessionDone:    s.done,
 	})
 	result, err := s.runner.registry.Call(ctx, name, args)
 	if err != nil {
@@ -424,12 +465,24 @@ func toolError(code, message string) map[string]any {
 	}
 }
 
-func (s *session) sendResult(ctx context.Context, id string, response map[string]any) {
+func (s *session) sendResult(ctx context.Context, id string, response map[string]any) error {
 	writeTimeout := 10 * time.Second
 	if raw, err := json.Marshal(response); err == nil && len(raw) > 256<<10 {
 		writeTimeout = 30 * time.Second
 	}
-	_ = s.sendWithWriteTimeout(ctx, writeTimeout, Frame{Type: "result", ID: id, Response: response})
+	return s.sendWithWriteTimeout(ctx, writeTimeout, Frame{Type: "result", ID: id, Response: response})
+}
+
+func (s *session) completePostResponse(action engine.PostResponseAction, sendErr error) {
+	if action != engine.PostResponseDisconnectSession || !s.disconnectRequested.CompareAndSwap(false, true) {
+		return
+	}
+	if sendErr != nil && s.runner != nil && s.runner.config.Logger != nil {
+		s.runner.config.Logger.Printf("state=remote_disconnect response_delivery=failed error=%v", sendErr)
+	}
+	if s.stopSession != nil {
+		s.stopSession()
+	}
 }
 
 // sendWithWriteTimeout starts the per-frame write budget only after the

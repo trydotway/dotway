@@ -21,6 +21,10 @@ func (v *visionRuntime) scoped(ctx context.Context) bool {
 
 type desktopV2ScopeKey struct{}
 
+// A request-local predicate only narrows an existing device grant. Bound
+// contract-2 captures, settle samples and region verification all inherit it.
+type desktopCaptureFilterKey struct{}
+
 func (v *visionRuntime) checkScope(ctx context.Context, w computer.Window) error {
 	if !v.scoped(ctx) {
 		return nil
@@ -110,11 +114,11 @@ func (v *visionRuntime) inputContext(ctx context.Context, expected computer.Wind
 		if err != nil {
 			return err
 		}
-		if current.ScopeID != expected.ScopeID {
+		if current.ScopeID != expected.ScopeID || current.WindowID != expected.WindowID {
 			return errDesktopFocusChanged
 		}
 		if p != nil {
-			if current.WindowID != expected.WindowID || current.Bounds != expected.Bounds {
+			if current.Bounds != expected.Bounds {
 				return errDesktopFocusChanged
 			}
 			return v.checkScopedPointer(ctx, current, *p)
@@ -157,8 +161,9 @@ func (v *visionRuntime) capturePixels(ctx context.Context, region *image.Rectang
 			region = &rect
 		}
 		generation := v.scopes.Generation()
+		within, _ := ctx.Value(desktopCaptureFilterKey{}).(func(computer.Window) bool)
 		im, err := scoped.CaptureScoped(ctx, *region, func(w computer.Window) bool {
-			return v.checkScope(ctx, w) == nil
+			return v.checkScope(ctx, w) == nil && (within == nil || within(w))
 		})
 		if err != nil {
 			return nil, err
@@ -188,6 +193,8 @@ func desktopScopeCode(err error, fallback string) string {
 		return "STALE_ELEMENT"
 	case errors.Is(err, errOutsideScopedWindow), errors.Is(err, errOutsideDisplay):
 		return "TARGET_OUTSIDE_WINDOW"
+	case errors.Is(err, computer.ErrCaptureInvalid):
+		return "CAPTURE_INVALID"
 	case errors.Is(err, computer.ErrUnavailable):
 		return "UNAVAILABLE"
 	case errors.Is(err, computer.ErrAppAmbiguous):

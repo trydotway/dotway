@@ -1,9 +1,9 @@
 {
   "schema": 1,
-  "enabled": true,
-  "version": "2.0.0-rc.8",
+  "enabled": false,
+  "version": "2.0.0-rc.11",
   "channel": "rc",
-  "sourceCommit": "c600bf476c91098c71f932a0702998d17af973f9",
+  "sourceCommit": "c03f68e872c8357f66987e00d11f464a192e7b75",
   "allowedHosts": [
     "github.com",
     "release-assets.githubusercontent.com",
@@ -11,69 +11,34 @@
   ],
   "artifacts": {
     "windows-amd64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-windows-amd64.exe.zip",
-      "sha256": "d799da808c7854051c0c366a30b2c8e9a1da5b3e823c8d6c74ec08ac11e4d7bc",
-      "size": 11884135,
+      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.11/dotway-agent-2.0.0-rc.11-windows-amd64.exe.zip",
+      "sha256": "86ebd4e79f1000b397e775b45cd3e51cb2ff88288da7e30bd515ae963adcd853",
+      "size": 19923738,
       "format": "zip",
-      "entry": "dotway-agent-2.0.0-rc.8-windows-amd64.exe"
-    },
-    "windows-arm64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-windows-arm64.exe.zip",
-      "sha256": "f7a9f6c0fb1ef653badfd80abc6f860a945dac6655393030e54f79f9e444c0d0",
-      "size": 10983137,
-      "format": "zip",
-      "entry": "dotway-agent-2.0.0-rc.8-windows-arm64.exe"
+      "entry": "dotway-agent-2.0.0-rc.11-windows-amd64.exe"
     },
     "linux-amd64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-linux-amd64.tar.gz",
-      "sha256": "510bf50ee162e0a3a515e47b6a54729418e02b5cb54da7705514170f02e07cf7",
-      "size": 11950015,
+      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.11/dotway-agent-2.0.0-rc.11-linux-amd64.tar.gz",
+      "sha256": "38b1577d2044184dc32d689bfeb4900ce923000cd27d77ee6bbb985b7c7f8bdb",
+      "size": 20138636,
       "format": "tar.gz",
-      "entry": "dotway-agent-2.0.0-rc.8-linux-amd64"
-    },
-    "linux-arm64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-linux-arm64.tar.gz",
-      "sha256": "b09f0ab3c072b9ae434ce1f54bbbbc505c45251e3ba20aaff435969867e25401",
-      "size": 11123804,
-      "format": "tar.gz",
-      "entry": "dotway-agent-2.0.0-rc.8-linux-arm64"
+      "entry": "dotway-agent-2.0.0-rc.11-linux-amd64"
     },
     "darwin-amd64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-darwin-amd64.tar.gz",
-      "sha256": "609240b33fe96d42ff1b203eb68774819ab6c70552fdf0fc66164f1d689ed41c",
-      "size": 11889265,
+      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.11/dotway-agent-2.0.0-rc.11-darwin-amd64.tar.gz",
+      "sha256": "ae13033ab4d3bd4aa2751f8cc4de669e15bb1ed576e886e9e90ab797bd370840",
+      "size": 20215044,
       "format": "tar.gz",
-      "entry": "dotway-agent-2.0.0-rc.8-darwin-amd64"
+      "entry": "dotway-agent-2.0.0-rc.11-darwin-amd64"
     },
     "darwin-arm64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-darwin-arm64.tar.gz",
-      "sha256": "4559e8b13979307786a9f4db44c1428af13eba3faef768a63e1ddb028189b158",
-      "size": 11309358,
+      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.11/dotway-agent-2.0.0-rc.11-darwin-arm64.tar.gz",
+      "sha256": "3421912862d000782eb3f04dbcee50f52300c5a2b9b78c92e3d5940f4a3e07cd",
+      "size": 19239748,
       "format": "tar.gz",
-      "entry": "dotway-agent-2.0.0-rc.8-darwin-arm64"
+      "entry": "dotway-agent-2.0.0-rc.11-darwin-arm64"
     }
   },
-  "note": "Pinned to immutable GitHub prerelease v2.0.0-rc.8 after exact asset/hash/Sigstore/SBOM verification; approved for RC bootstrap only, not stable.",
-  "desktop": {
-    "darwin-arm64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-2.0.0-rc.8-darwin-arm64-app.zip",
-      "sha256": "82f1b5f5525dc224b2274ead0d100150d3907eacb95639ed44872602cb415848",
-      "size": 23293657
-    },
-    "darwin-amd64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-2.0.0-rc.8-darwin-amd64-app.zip",
-      "sha256": "e88cb3e56b22f56516e9ee458b9c4fac2c6a3025729e64c13788707a5858df96",
-      "size": 24468436
-    },
-    "windows-amd64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-2.0.0-rc.8-windows-amd64.msi",
-      "sha256": "8ac259f8147a5b6564b4308da67b7ef82b8ffd7e93b3d5e38c72d367c6eafe0a",
-      "size": 34738176
-    },
-    "linux-amd64": {
-      "url": "https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-2.0.0-rc.8-linux-amd64.deb",
-      "sha256": "a56328d06b1d31ec631f7881ad9b92f5dcf12f50b512f4b9cf7fc397dd823a65",
-      "size": 20599372
-    }
-  }
+  "note": "LOCAL ENGINEERING STAGE ONLY. Fail-closed until exact public RC11 assets, independent QA, signing/native gates and owner publication approval exist. windows-arm64 and linux-arm64 are intentionally absent from this stage.",
+  "desktop": {}
 }

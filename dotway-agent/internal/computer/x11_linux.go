@@ -27,10 +27,31 @@ type x11 struct{}
 func New() Backend { return x11{} }
 
 func (d x11) CheckCaptureSession(ctx context.Context) error {
+	return d.checkCaptureSession(ctx, linuxSessionProtection)
+}
+
+func (d x11) checkCaptureSession(ctx context.Context, protection func(context.Context) (bool, string, bool)) error {
+	if protection != nil {
+		if protected, reason, known := protection(ctx); known && protected {
+			if reason == "" {
+				reason = "Linux graphical session is locked or inactive"
+			}
+			return fmt.Errorf("%w: %w: %s", ErrUnavailable, ErrProtectedSurface, reason)
+		}
+	}
 	if waylandSession() {
 		status := d.ConsentStatus(ctx)
 		if status.Reason == "" {
 			status.Reason = "Wayland Computer Use requires a consent-aware portal session"
+		}
+		// A pipewire-tagged build can satisfy capture consent inside Capture()
+		// through the official ScreenCast portal. This admission applies only
+		// to observation; input/scoped paths retain their own stricter gates.
+		if waylandPipeWireAvailable() && status.ScreenCapturePortal {
+			return nil
+		}
+		if status.State == "consent_required" {
+			return fmt.Errorf("%w: %w: %s", ErrUnavailable, ErrConsentRequired, status.Reason)
 		}
 		return fmt.Errorf("%w: %s", ErrUnavailable, status.Reason)
 	}
@@ -115,6 +136,9 @@ func openX(ctx context.Context) (*xClient, error) {
 		status := (x11{}).ConsentStatus(ctx)
 		if status.Reason == "" {
 			status.Reason = "Wayland requires a consent-aware adapter"
+		}
+		if status.State == "consent_required" {
+			return nil, fmt.Errorf("%w: %w: %s", ErrUnavailable, ErrConsentRequired, status.Reason)
 		}
 		return nil, fmt.Errorf("%w: %s", ErrUnavailable, status.Reason)
 	}

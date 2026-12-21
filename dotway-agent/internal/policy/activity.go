@@ -239,16 +239,16 @@ var (
 	exportEvents           = codeSet("tool.call", "path.access", "command.execute", "process.start", "ssh.start", "config.update", "config.last_good", "config.recover", "agent.lifecycle", DesktopActionEvent, DesktopModeEvent)
 	exportOutcomes         = codeSet("success", "error", "allowed", "denied", "skipped", "stale", "restored", "refused", "conflict", "failed")
 	exportShells           = codeSet("bash", "sh", "dash", "ksh", "zsh", "fish", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "cmd", "cmd.exe")
-	exportLifecycleStates  = codeSet("not_enrolled", "logged_out", "stopped", "enrolled_offline", "offline", "connecting", "reconnecting", "initializing_tools", "ready", "healthy", "degraded", "updating", "expected_reboot", "expected_shutdown", "auth_required", "revoked", "failed")
+	exportLifecycleStates  = codeSet("not_enrolled", "logged_out", "stopped", "enrolled_offline", "offline", "connecting", "stopping", "reconnecting", "initializing_tools", "ready", "healthy", "degraded", "updating", "expected_reboot", "expected_shutdown", "auth_required", "revoked", "failed")
 	// exportReasons is the closed set of reason codes this Agent writes
 	// (T069-03); TestExportReasonsCoverWrittenCodes guards it against drift.
 	exportReasons = codeSet(
 		// policy decisions and configuration upkeep
 		"invalid_path", "outside_allowed_directories", "allowed_directory_changed", "open_failed", "unsupported_shell",
-		"config_changed", "directory_sync_failed", "lock_unavailable", "snapshot_write_failed", "stale_record_failed", "recovery_state_unavailable",
+		"config_changed", "directory_sync_failed", "lock_unavailable", "snapshot_write_failed", "stale_record_failed", "recovery_state_unavailable", "revision_conflict", "local_stop",
 		// Agent lifecycle
 		"agent_stopped", "awaiting_approval", "explicit_stop", "explicit_logout", "explicit_unenroll",
-		"connection_intent_stopped", "enrollment_required", "gateway_revoked", "transport_disconnected",
+		"connection_intent_stopped", "enrollment_required", "gateway_revoked", "transport_disconnected", "remote_agent_disconnect",
 		"gateway_unavailable", "agent_starting", "identity_pairing_mismatch", "agent_start_failed",
 		// configuration recovery outcomes and plan reasons
 		"plan_required", "lock_failed", "writer_busy", "interrupted", "plan_mismatch", "quarantine_failed", "stage_failed", "commit_failed", "commit_unverified",

@@ -23,19 +23,24 @@ func (windowsUIAReader) FindElements(ctx context.Context, owner Window, query Se
 		return nil, err
 	}
 	return runSemanticRead(ctx, uiaReaderSlot, func(ctx context.Context) ([]SemanticElement, error) {
-		tree, root, cleanup, err := openUIATree(ctx, owner, authorize)
-		if err != nil {
-			return nil, err
+		for attempt := 0; attempt < 2; attempt++ {
+			tree, root, cleanup, err := openUIATree(ctx, owner, authorize)
+			if err == nil {
+				var elements []SemanticElement
+				elements, err = findSemanticTree(ctx, root, query)
+				if err == nil {
+					_, err = tree.window(ctx)
+				}
+				cleanup()
+				if err == nil {
+					return elements, nil
+				}
+			}
+			if !errors.Is(err, ErrSemanticStale) || attempt != 0 {
+				return nil, err
+			}
 		}
-		defer cleanup()
-		elements, err := findSemanticTree(ctx, root, query)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := tree.window(ctx); err != nil {
-			return nil, err
-		}
-		return elements, nil
+		return nil, ErrUnavailable
 	})
 }
 
@@ -44,19 +49,24 @@ func (windowsUIAReader) ReadElement(ctx context.Context, owner Window, query Sem
 		return SemanticValue{}, err
 	}
 	return runSemanticRead(ctx, uiaReaderSlot, func(ctx context.Context) (SemanticValue, error) {
-		tree, root, cleanup, err := openUIATree(ctx, owner, authorize)
-		if err != nil {
-			return SemanticValue{}, err
+		for attempt := 0; attempt < 2; attempt++ {
+			tree, root, cleanup, err := openUIATree(ctx, owner, authorize)
+			if err == nil {
+				var value SemanticValue
+				value, err = readSemanticTree(ctx, root, query, expected)
+				if err == nil {
+					_, err = tree.window(ctx)
+				}
+				cleanup()
+				if err == nil {
+					return value, nil
+				}
+			}
+			if !errors.Is(err, ErrSemanticStale) || attempt != 0 {
+				return SemanticValue{}, err
+			}
 		}
-		defer cleanup()
-		value, err := readSemanticTree(ctx, root, query, expected)
-		if err != nil {
-			return SemanticValue{}, err
-		}
-		if _, err := tree.window(ctx); err != nil {
-			return SemanticValue{}, err
-		}
-		return value, nil
+		return SemanticValue{}, ErrUnavailable
 	})
 }
 
@@ -258,8 +268,14 @@ func (t *uiaTree) window(ctx context.Context) (Window, error) {
 
 func (n uiaNode) firstChild(ctx context.Context) (semanticTreeNode, error) {
 	var password int32
-	if err := n.object.out(ctx, uiaCurrentPassword, unsafe.Pointer(&password)); err != nil || password != 0 {
+	if err := n.object.out(ctx, uiaCurrentPassword, unsafe.Pointer(&password)); err != nil {
+		if errors.Is(err, ErrSemanticStale) {
+			return nil, nil
+		}
 		return nil, err
+	}
+	if password != 0 {
+		return nil, nil
 	}
 	return n.navigate(ctx, uiaFirstChild)
 }
@@ -284,6 +300,10 @@ func (n uiaNode) navigate(ctx context.Context, method int) (semanticTreeNode, er
 		object.release()
 	}
 	object, err := n.tree.walker.interfaceAt(ctx, method, uintptr(unsafe.Pointer(n.object)))
+	if errors.Is(err, ErrSemanticStale) {
+		object.release()
+		return nil, nil
+	}
 	if err != nil || object == nil {
 		return nil, err
 	}

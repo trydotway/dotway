@@ -471,20 +471,11 @@ func (c *Controller) ComputerUseStatus(ctx context.Context) (bool, error) {
 }
 
 func (c *Controller) SetComputerUse(ctx context.Context, enabled bool) error {
-	action := "disable"
+	action := "app-disable"
 	if enabled {
-		action = "enable"
+		action = "app-enable"
 	}
-	if _, err := c.command(ctx, "computer-use", action); err != nil {
-		return err
-	}
-	status, err := c.Status(ctx)
-	if err != nil {
-		return err
-	}
-	if status.AgentRunning || status.Service.Running {
-		_, err = c.command(ctx, c.serviceArgs("restart")...)
-	}
+	_, err := c.command(ctx, "computer-use", action)
 	return err
 }
 

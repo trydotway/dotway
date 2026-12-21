@@ -158,15 +158,17 @@ func TestDesktopScopeRawPathsAndLegacyOptIn(t *testing.T) {
 	}
 	v.legacyDesktop = false
 	g.granted[f.window.ScopeID] = true
-	if _, err := v.screenGetLatest(t.Context(), nil); err != nil || f.masked != 1 || f.captures != 0 {
-		t.Fatalf("raw capture did not use masking: masked=%d raw=%d err=%v", f.masked, f.captures, err)
+	if _, err := v.screenGetLatest(t.Context(), nil); err != nil || f.masked != 0 || f.captures != 1 {
+		t.Fatalf("full localization did not use raw authorized display capture: masked=%d raw=%d err=%v", f.masked, f.captures, err)
 	}
 	f.beforeFrame = func() {
 		delete(g.granted, f.window.ScopeID)
 		g.generation++
 	}
-	if _, err := v.screenGetLatest(t.Context(), nil); !errors.Is(err, computer.ErrScopeDenied) {
-		t.Fatalf("revoked frame escaped capture guard: %v", err)
+	if _, err := v.screenCaptureRegion(t.Context(), map[string]any{
+		"x": 0, "y": 0, "width": 20, "height": 20, "format": "png",
+	}); !errors.Is(err, computer.ErrScopeDenied) {
+		t.Fatalf("revoked scoped region escaped capture guard: %v", err)
 	}
 }
 
@@ -219,5 +221,40 @@ func TestDesktopVerifyFileUsesExplicitPolicyRoots(t *testing.T) {
 		if actual := verifyApprovedFile(manager, fileCondition{tc.path, tc.minBytes}); actual != tc.want {
 			t.Errorf("path %s, min %d = %v, want %v", tc.path, tc.minBytes, actual, tc.want)
 		}
+	}
+}
+
+// Focus or permission that changes while the frame is being rendered must not
+// deliver that frame, whichever window the pixels came from.
+func TestDesktopFocusChangeDuringCaptureReturnsNoImage(t *testing.T) {
+	for name, change := range map[string]func(*scopedFixture, *fakeGrants){
+		"other app": func(f *scopedFixture, _ *fakeGrants) {
+			f.window.ScopeID, f.window.WindowID = strings.Repeat("c", 32), strings.Repeat("d", 32)
+		},
+		"other granted app": func(f *scopedFixture, g *fakeGrants) {
+			f.window.ScopeID, f.window.WindowID = strings.Repeat("c", 32), strings.Repeat("d", 32)
+			g.granted[f.window.ScopeID] = true
+		},
+		"other window of the app": func(f *scopedFixture, _ *fakeGrants) { f.window.WindowID = strings.Repeat("d", 32) },
+		"protected window":        func(f *scopedFixture, _ *fakeGrants) { f.window.Controllable = false },
+		"grant withdrawn": func(f *scopedFixture, g *fakeGrants) {
+			delete(g.granted, f.window.ScopeID)
+			g.generation++
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v, f, g := newScopedFixture()
+			g.granted[f.window.ScopeID] = true
+			f.beforeFrame = func() { change(f, g); f.beforeFrame = nil }
+			response, state, _ := runV2(t, v, v2Args(map[string]any{"type": "observe", "mode": "window"}))
+			if state["status"] == "ready" || response["isError"] != true || state["observation"] != nil {
+				t.Fatalf("frame delivered after the change: %+v", state)
+			}
+			for _, item := range response["content"].([]any) {
+				if item.(map[string]any)["type"] == "image" {
+					t.Fatal("image returned after the change")
+				}
+			}
+		})
 	}
 }

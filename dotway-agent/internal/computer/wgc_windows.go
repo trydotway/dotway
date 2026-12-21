@@ -8,6 +8,7 @@ import (
 	"image/draw"
 	"os"
 	"runtime"
+	"sync"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -160,26 +161,88 @@ func wgcClose(object *dxgiCOM) {
 	}
 }
 
-func captureWGCWindow(ctx context.Context, hwnd uintptr, rect image.Rectangle) (image.Image, error) {
+type wgcCaptureRequest struct {
+	ctx     context.Context
+	hwnd    uintptr
+	rect    image.Rectangle
+	clipped image.Rectangle
+	reply   chan wgcCaptureReply
+}
+
+type wgcCaptureReply struct {
+	image image.Image
+	err   error
+}
+
+var (
+	wgcWorkerOnce sync.Once
+	wgcWorkerCh   chan wgcCaptureRequest
+)
+
+// WGC owns WinRT objects that may outlive one frame internally. Repeated
+// RoInitialize/RoUninitialize on short-lived Go calls proved unsafe on the
+// Windows host (the second RoInitialize faulted after a clean first capture).
+// Keep one MTA apartment pinned to one OS thread and serialize WGC requests.
+// Scope/identity is still checked immediately before and after this worker by
+// captureScopedWindowWGCWithGrant; the worker receives only a bounded HWND and
+// verified geometry and retains no pixels after replying.
+func captureWGCWindow(ctx context.Context, hwnd uintptr, rect, clipped image.Rectangle) (image.Image, error) {
 	if !wgcEnabled() || !wgcRuntimeAvailable() {
 		return nil, ErrUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if hwnd == 0 || rect.Empty() || int64(rect.Dx())*int64(rect.Dy()) > MaxCapturePixels {
 		return nil, ErrScopeDenied
 	}
-	ctx, cancel := context.WithTimeout(ctx, wgcFrameTimeout)
-	defer cancel()
+	wgcWorkerOnce.Do(func() {
+		wgcWorkerCh = make(chan wgcCaptureRequest)
+		go runWGCWorker(wgcWorkerCh)
+	})
+	reply := make(chan wgcCaptureReply, 1)
+	req := wgcCaptureRequest{ctx: ctx, hwnd: hwnd, rect: rect, clipped: clipped, reply: reply}
+	select {
+	case wgcWorkerCh <- req:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case result := <-reply:
+		return result.image, result.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
+func runWGCWorker(requests <-chan wgcCaptureRequest) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	status, _, _ := wgcRoInitialize.Call(wgcROInitMultithreaded)
-	roInitialized := !dxgiFailed(status)
-	if dxgiFailed(status) && uint32(status) != wgcRPCChangedMode {
-		return nil, wgcHRESULT("RoInitialize", status)
+	var initErr error
+	if dxgiFailed(status) {
+		initErr = wgcHRESULT("RoInitialize dedicated WGC worker", status)
 	}
-	if roInitialized {
+	if initErr == nil {
 		defer wgcRoUninitialize.Call()
 	}
+	for req := range requests {
+		if initErr != nil {
+			req.reply <- wgcCaptureReply{err: initErr}
+			continue
+		}
+		if err := req.ctx.Err(); err != nil {
+			req.reply <- wgcCaptureReply{err: err}
+			continue
+		}
+		img, err := captureWGCWindowOnWorker(req.ctx, req.hwnd, req.rect, req.clipped)
+		req.reply <- wgcCaptureReply{image: img, err: err}
+	}
+}
+
+func captureWGCWindowOnWorker(ctx context.Context, hwnd uintptr, rect, clipped image.Rectangle) (image.Image, error) {
+	ctx, cancel := context.WithTimeout(ctx, wgcFrameTimeout)
+	defer cancel()
 
 	itemFactory, err := wgcActivationFactory("Windows.Graphics.Capture.GraphicsCaptureItem", &wgcCaptureItemInteropIID)
 	if err != nil {
@@ -187,7 +250,7 @@ func captureWGCWindow(ctx context.Context, hwnd uintptr, rect image.Rectangle) (
 	}
 	defer itemFactory.release()
 	var item *dxgiCOM
-	status = itemFactory.call(
+	status := itemFactory.call(
 		wgcInteropCreateWindow,
 		hwnd,
 		uintptr(unsafe.Pointer(&wgcCaptureItemIID)),
@@ -205,8 +268,8 @@ func captureWGCWindow(ctx context.Context, hwnd uintptr, rect image.Rectangle) (
 	}
 	// Never silently rescale a window capture. The native HWND identity and the
 	// frame-pool dimensions must describe the same physical surface.
-	if int(size.Width) != rect.Dx() || int(size.Height) != rect.Dy() {
-		return nil, fmt.Errorf("%w: WGC item size %dx%d does not match HWND bounds %dx%d", ErrWindowChanging, size.Width, size.Height, rect.Dx(), rect.Dy())
+	if _, err := wgcContentBounds(rect, clipped, size); err != nil {
+		return nil, err
 	}
 
 	nativeDevice, immediate, winrtDevice, err := newWGCDevice()
@@ -269,8 +332,14 @@ func captureWGCWindow(ctx context.Context, hwnd uintptr, rect image.Rectangle) (
 
 	var frameSize wgcSize
 	status = frame.call(wgcFrameGetContentSize, uintptr(unsafe.Pointer(&frameSize)))
-	if dxgiFailed(status) || frameSize != size {
-		return nil, fmt.Errorf("%w: WGC frame size changed during capture", ErrWindowChanging)
+	if dxgiFailed(status) {
+		return nil, wgcHRESULT("Direct3D11CaptureFrame::ContentSize", status)
+	}
+	if frameSize.Width > size.Width || frameSize.Height > size.Height {
+		return nil, fmt.Errorf("%w: WGC content exceeds the frame pool", ErrWindowChanging)
+	}
+	if _, err := wgcContentBounds(rect, clipped, frameSize); err != nil {
+		return nil, err
 	}
 	var surface *dxgiCOM
 	status = frame.call(wgcFrameGetSurface, uintptr(unsafe.Pointer(&surface)))
@@ -295,7 +364,7 @@ func captureWGCWindow(ctx context.Context, hwnd uintptr, rect image.Rectangle) (
 	}
 	defer texture.release()
 
-	return readWGCTexture(ctx, nativeDevice, immediate, texture, size)
+	return readWGCTexture(ctx, nativeDevice, immediate, texture, size, frameSize)
 }
 
 func newWGCDevice() (native, immediate, winrt *dxgiCOM, err error) {
@@ -372,9 +441,12 @@ func wgcNextFrame(ctx context.Context, pool *dxgiCOM) (*dxgiCOM, error) {
 	}
 }
 
-func readWGCTexture(ctx context.Context, device, immediate, texture *dxgiCOM, size wgcSize) (image.Image, error) {
+func readWGCTexture(ctx context.Context, device, immediate, texture *dxgiCOM, size, content wgcSize) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if content.Width <= 0 || content.Height <= 0 || content.Width > size.Width || content.Height > size.Height {
+		return nil, fmt.Errorf("%w: invalid WGC content rectangle", ErrWindowChanging)
 	}
 	var desc d3d11Texture2DDesc
 	_ = texture.call(d3d11Texture2DGetDesc, uintptr(unsafe.Pointer(&desc)))
@@ -419,14 +491,16 @@ func readWGCTexture(ctx context.Context, device, immediate, texture *dxgiCOM, si
 		return nil, fmt.Errorf("%w: mapped WGC frame exceeds the bounded readback limit", ErrUnavailable)
 	}
 	src := unsafe.Slice((*byte)(mapped.Data), int(total))
-	out := image.NewRGBA(image.Rect(0, 0, int(desc.Width), int(desc.Height)))
-	for y := 0; y < int(desc.Height); y++ {
+	// The GPU texture is frame-pool sized; bytes beyond ContentSize are
+	// undefined. Copy only valid content, never scale or expose padding.
+	out := image.NewRGBA(image.Rect(0, 0, int(content.Width), int(content.Height)))
+	for y := 0; y < int(content.Height); y++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		row := src[y*int(mapped.RowPitch):]
 		dst := out.Pix[y*out.Stride:]
-		for x := 0; x < int(desc.Width); x++ {
+		for x := 0; x < int(content.Width); x++ {
 			i := x * 4
 			dst[i], dst[i+1], dst[i+2], dst[i+3] = row[i+2], row[i+1], row[i], 255
 		}
@@ -435,10 +509,18 @@ func readWGCTexture(ctx context.Context, device, immediate, texture *dxgiCOM, si
 }
 
 func captureScopedWindowWGC(ctx context.Context, item windowsScopeLayer, rect image.Rectangle) (image.Image, error) {
-	children := foreignChildList{pid: item.window.PID}
-	enumChildWindows.Call(item.hwnd, foreignChildCallback, uintptr(unsafe.Pointer(&children)))
-	if children.unknown {
-		return nil, ErrUncontrollableWindow
+	return captureScopedWindowWGCWithGrant(ctx, item, rect, nil)
+}
+
+func captureScopedWindowWGCWithGrant(ctx context.Context, item windowsScopeLayer, rect image.Rectangle, allow func(Window) bool) (image.Image, error) {
+	img, _, err := renderScopedWindowWGC(ctx, item, rect, allow)
+	return img, err
+}
+
+func renderScopedWindowWGC(ctx context.Context, item windowsScopeLayer, rect image.Rectangle, allow func(Window) bool) (image.Image, []image.Rectangle, error) {
+	children, err := scopedWindowsChildSnapshot(item, allow)
+	if err != nil {
+		return nil, nil, err
 	}
 	// WGC captures the DWM extended frame bounds, which exclude the invisible
 	// resize borders that GetWindowRect includes (the Windows test host, 125 %: item
@@ -446,36 +528,96 @@ func captureScopedWindowWGC(ctx context.Context, item windowsScopeLayer, rect im
 	// place them in the layer; the invisible borders stay opaque black.
 	frame, err := windowsExtendedFrameBounds(item.hwnd)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if frame.Empty() || !frame.In(rect) {
-		return nil, fmt.Errorf("%w: DWM frame bounds %v are outside HWND bounds %v", ErrWindowChanging, frame, rect)
+		return nil, nil, fmt.Errorf("%w: DWM frame bounds %v are outside HWND bounds %v", ErrWindowChanging, frame, rect)
 	}
-	captured, err := captureWGCWindow(ctx, item.hwnd, frame)
+	clipped := wgcMaximizedContentBounds(item.hwnd, frame)
+	captured, err := captureWGCWindow(ctx, item.hwnd, frame, clipped)
+	if dpiErr := reassertWindowsCaptureDPI(); dpiErr != nil {
+		return nil, nil, dpiErr
+	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	framePixels, ok := captured.(*image.RGBA)
-	if !ok || framePixels.Bounds().Dx() != frame.Dx() || framePixels.Bounds().Dy() != frame.Dy() {
-		return nil, fmt.Errorf("%w: WGC returned an unsupported image layout", ErrUnavailable)
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: WGC returned an unsupported image layout", ErrUnavailable)
+	}
+	content, err := wgcContentBounds(frame, clipped, wgcSize{Width: int32(framePixels.Bounds().Dx()), Height: int32(framePixels.Bounds().Dy())})
+	if err != nil {
+		return nil, nil, err
 	}
 	out := image.NewRGBA(image.Rect(0, 0, rect.Dx(), rect.Dy()))
 	draw.Draw(out, out.Bounds(), image.NewUniform(color.Black), image.Point{}, draw.Src)
-	draw.Draw(out, frame.Sub(rect.Min), framePixels, framePixels.Bounds().Min, draw.Src)
-	if after, err := windowsExtendedFrameBounds(item.hwnd); err != nil || after != frame {
-		return nil, fmt.Errorf("%w: DWM frame bounds changed during WGC capture", ErrWindowChanging)
+	draw.Draw(out, content.Sub(rect.Min), framePixels, framePixels.Bounds().Min, draw.Src)
+	if after, err := windowsExtendedFrameBounds(item.hwnd); err != nil || after != frame ||
+		wgcMaximizedContentBounds(item.hwnd, after) != clipped {
+		return nil, nil, fmt.Errorf("%w: DWM frame bounds changed during WGC capture", ErrWindowChanging)
 	}
 	current, err := describeWindowsWindow(item.hwnd, false)
 	if err != nil || current != item.window {
-		return nil, fmt.Errorf("%w: window identity changed during WGC capture", ErrWindowChanging)
+		return nil, nil, fmt.Errorf("%w: window identity changed during WGC capture", ErrWindowChanging)
 	}
-	after := foreignChildList{pid: item.window.PID}
-	enumChildWindows.Call(item.hwnd, foreignChildCallback, uintptr(unsafe.Pointer(&after)))
-	if after.unknown {
-		return nil, ErrUncontrollableWindow
+	after, err := scopedWindowsChildSnapshot(item, allow)
+	if err != nil {
+		return nil, nil, err
 	}
-	maskForeignWindows(out, rect, children.bounds, after.bounds)
-	return out, nil
+	if err := confirmWindowsChildSnapshot(children, after); err != nil {
+		return nil, nil, err
+	}
+	masks := append(append([]image.Rectangle(nil), children.masked...), after.masked...)
+	maskForeignWindows(out, rect, masks)
+	return out, masks, nil
+}
+
+// Match exact physical geometry only. A maximized Chromium window can have
+// DWM bounds extending past the monitor work area. WinRT ContentSize may
+// describe exactly the clipped work area rather than the padded pool.
+func wgcContentBounds(frame, clipped image.Rectangle, size wgcSize) (image.Rectangle, error) {
+	if size.Width <= 0 || size.Height <= 0 {
+		return image.Rectangle{}, fmt.Errorf("%w: invalid WGC content size", ErrWindowChanging)
+	}
+	if !frame.Empty() && int(size.Width) == frame.Dx() && int(size.Height) == frame.Dy() {
+		return frame, nil
+	}
+	if !clipped.Empty() && clipped.In(frame) && int(size.Width) == clipped.Dx() && int(size.Height) == clipped.Dy() {
+		return clipped, nil
+	}
+	return image.Rectangle{}, fmt.Errorf("%w: WGC content size %dx%d does not match verified frame geometry (DWM=%v, work=%v)", ErrWindowChanging, size.Width, size.Height, frame, clipped)
+}
+
+type wgcMonitorInfo struct {
+	size    uint32
+	monitor winRect
+	work    winRect
+	flags   uint32
+}
+
+func wgcMaximizedContentBounds(hwnd uintptr, frame image.Rectangle) image.Rectangle {
+	if err := reassertWindowsCaptureDPI(); err != nil {
+		return image.Rectangle{}
+	}
+	if maximized, _, _ := user32.NewProc("IsZoomed").Call(hwnd); maximized == 0 {
+		return image.Rectangle{}
+	}
+	monitor, _, _ := user32.NewProc("MonitorFromWindow").Call(hwnd, 0) // MONITOR_DEFAULTTONULL
+	if monitor == 0 {
+		return image.Rectangle{}
+	}
+	if err := reassertWindowsCaptureDPI(); err != nil {
+		return image.Rectangle{}
+	}
+	info := wgcMonitorInfo{size: uint32(unsafe.Sizeof(wgcMonitorInfo{}))}
+	if ok, _, _ := getMonitorInfo.Call(monitor, uintptr(unsafe.Pointer(&info))); ok == 0 {
+		return image.Rectangle{}
+	}
+	work := info.work.image()
+	if work.Empty() || !work.In(info.monitor.image()) || !work.In(frame) {
+		return image.Rectangle{}
+	}
+	return work
 }
 
 var dwmGetWindowAttribute = windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmGetWindowAttribute")
@@ -493,16 +635,4 @@ func windowsExtendedFrameBounds(hwnd uintptr) (image.Rectangle, error) {
 		return image.Rectangle{}, wgcHRESULT("DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)", status)
 	}
 	return bounds.image(), nil
-}
-
-func maskForeignWindows(out *image.RGBA, rect image.Rectangle, groups ...[]image.Rectangle) {
-	if out == nil {
-		return
-	}
-	mask := image.NewUniform(color.Black)
-	for _, bounds := range groups {
-		for _, child := range bounds {
-			draw.Draw(out, child.Intersect(rect).Sub(rect.Min), mask, image.Point{}, draw.Src)
-		}
-	}
 }

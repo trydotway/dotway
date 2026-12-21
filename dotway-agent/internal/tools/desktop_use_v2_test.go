@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,6 +102,31 @@ func TestDesktopUseV2TypeTranslatesTabAndEnter(t *testing.T) {
 	}
 	if receipts[0]["phase"] != phaseDispatched || receipts[0]["input_dispatched"] != true || receipts[0]["segments"] != 6 {
 		t.Fatalf("receipt=%#v", receipts[0])
+	}
+}
+
+func TestDesktopUseV2StopsBeforeNextActionWhenComputerUseRevisionChanges(t *testing.T) {
+	f := newV2Fixture()
+	var revision atomic.Int64
+	revision.Store(1)
+	f.onKey = func() {
+		revision.Store(2)
+	}
+	v := &visionRuntime{
+		backend:       f,
+		blocked:       func() bool { return false },
+		stateRevision: revision.Load,
+	}
+	response, state, receipts := runV2(t, v, v2Args(
+		map[string]any{"type": "key", "keys": "enter"},
+		map[string]any{"type": "key", "keys": "tab"},
+	))
+	if response["isError"] == true || state["status"] != "stopped" || state["code"] != "COMPUTER_USE_STATE_CHANGED" {
+		t.Fatalf("state revision change did not stop batch: %#v", state)
+	}
+	if f.keys != 1 || receipts[0]["phase"] != phaseDispatched || receipts[1]["phase"] != phaseBlocked ||
+		receipts[1]["input_dispatched"] == true {
+		t.Fatalf("action after state change reached input: keys=%d receipts=%#v", f.keys, receipts)
 	}
 }
 
@@ -246,7 +272,7 @@ func TestDesktopUseV2ImageSpaceClickAndStaleFrame(t *testing.T) {
 	}
 }
 
-func TestDesktopUseV2ObserveReturnsJPEGWithGeometry(t *testing.T) {
+func TestDesktopUseV2ObserveReturnsWebPWithGeometry(t *testing.T) {
 	f := newV2Fixture()
 	v := &visionRuntime{backend: f}
 	args := map[string]any{"contract": 2, "actions": []any{map[string]any{"type": "verify", "condition": map[string]any{"window_in_scope": true}}},
@@ -255,7 +281,7 @@ func TestDesktopUseV2ObserveReturnsJPEGWithGeometry(t *testing.T) {
 	content := response["content"].([]any)
 	img := content[0].(map[string]any)
 	cs, _ := state["coordinate_space"].(map[string]any)
-	if img["mimeType"] != "image/jpeg" || state["image_width"] != 300 || state["image_height"] != 200 || cs == nil || cs["scale_x"] != 2.0 ||
+	if img["mimeType"] != "image/webp" || state["image_width"] != 300 || state["image_height"] != 200 || cs == nil || cs["scale_x"] != 2.0 ||
 		receipts[0]["phase"] != phaseVerified {
 		t.Fatalf("observation=%#v", state)
 	}

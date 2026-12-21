@@ -5,6 +5,7 @@ package computer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"math/bits"
 
@@ -13,6 +14,12 @@ import (
 )
 
 func (x11) Capture(ctx context.Context, region *image.Rectangle) (image.Image, error) {
+	if waylandSession() {
+		if region != nil {
+			return nil, fmt.Errorf("%w: Wayland portal region capture is not qualified; use authorized full-display ScreenCast only", ErrUnavailable)
+		}
+		return captureWaylandScreenCast(ctx)
+	}
 	x, err := openX(ctx)
 	if err != nil {
 		return nil, err

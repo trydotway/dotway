@@ -75,6 +75,14 @@ func TestWaylandPortalConsentStatusIsReadOnlyAndExplicit(t *testing.T) {
 			!strings.Contains(got.Reason, "RemoteDesktop") {
 			t.Fatalf("partial portal status=%+v", got)
 		}
+		err := (x11{}).CheckCaptureSession(t.Context())
+		if waylandPipeWireAvailable() {
+			if err != nil {
+				t.Fatalf("pipewire-tagged ScreenCast observation should proceed to portal consent: %v", err)
+			}
+		} else if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("default build unexpectedly admitted Wayland capture: %v", err)
+		}
 	})
 
 	t.Run("screen and input require local consent", func(t *testing.T) {
@@ -86,8 +94,12 @@ func TestWaylandPortalConsentStatusIsReadOnlyAndExplicit(t *testing.T) {
 			t.Fatalf("ready portal status=%+v", got)
 		}
 		err := (x11{}).CheckCaptureSession(t.Context())
-		if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "local user") {
-			t.Fatalf("Wayland action did not remain fail-closed before consent: %v", err)
+		if waylandPipeWireAvailable() {
+			if err != nil {
+				t.Fatalf("pipewire-tagged ScreenCast observation should proceed to portal consent: %v", err)
+			}
+		} else if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "local user") {
+			t.Fatalf("default build did not remain fail-closed before consent: %v", err)
 		}
 	})
 }

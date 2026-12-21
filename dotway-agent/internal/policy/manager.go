@@ -55,6 +55,11 @@ var (
 	globalOnce sync.Once
 	globalMgr  *Manager
 	globalErr  error
+
+	// ErrConfigRevisionConflict is returned when a caller attempts to change
+	// configuration using a stale compare-and-set revision. The committed
+	// policy remains unchanged.
+	ErrConfigRevisionConflict = errors.New("Dotway configuration revision conflict")
 )
 
 func Global() (*Manager, error) {
@@ -336,67 +341,96 @@ func (m *Manager) Config() Config {
 	return cfg
 }
 
+func configRevision(sha string) string {
+	if sha == "" {
+		return ""
+	}
+	return "sha256:" + sha
+}
+
+// Revision returns the committed policy generation without exposing any
+// configured values. It can be supplied to SetIfRevision for compare-and-set.
+func (m *Manager) Revision() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return configRevision(m.writtenSHA)
+}
+
 func (m *Manager) Set(key string, value any) error {
+	_, err := m.SetIfRevision(key, value, "")
+	return err
+}
+
+// SetIfRevision updates one supported key atomically. When expectedRevision is
+// non-empty it must match the exact committed generation; a stale caller never
+// overwrites a newer policy. The returned revision is the current generation
+// after success, or the generation that caused a conflict.
+func (m *Manager) SetIfRevision(key string, value any, expectedRevision string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	currentRevision := configRevision(m.writtenSHA)
+	if expectedRevision != "" && expectedRevision != currentRevision {
+		m.auditLocked("config.update", "refused", map[string]any{"key": key, "reason": "revision_conflict"})
+		return currentRevision, fmt.Errorf("%w: expected %s, current %s", ErrConfigRevisionConflict, expectedRevision, currentRevision)
+	}
 	previous := m.config
 	switch key {
 	case "blockedCommands":
 		v, err := toStrings(value)
 		if err != nil {
-			return err
+			return currentRevision, err
 		}
 		m.config.BlockedCommands = v
 	case "allowedDirectories":
 		v, err := toStrings(value)
 		if err != nil {
-			return err
+			return currentRevision, err
 		}
 		m.config.AllowedDirectories = v
 	case "defaultShell":
 		v, ok := value.(string)
 		if !ok || strings.TrimSpace(v) == "" {
-			return errors.New("defaultShell must be a non-empty string")
+			return currentRevision, errors.New("defaultShell must be a non-empty string")
 		}
 		m.config.DefaultShell = strings.TrimSpace(v)
 	case "telemetryEnabled":
 		v, ok := value.(bool)
 		if !ok {
-			return errors.New("telemetryEnabled must be boolean")
+			return currentRevision, errors.New("telemetryEnabled must be boolean")
 		}
 		m.config.TelemetryEnabled = v
 	case "computerUseEnabled":
 		v, ok := value.(bool)
 		if !ok {
-			return errors.New("computerUseEnabled must be boolean")
+			return currentRevision, errors.New("computerUseEnabled must be boolean")
 		}
 		m.config.ComputerUseEnabled = v
 	case "computerUseBlocked":
 		v, ok := value.(bool)
 		if !ok {
-			return errors.New("computerUseBlocked must be boolean")
+			return currentRevision, errors.New("computerUseBlocked must be boolean")
 		}
 		m.config.ComputerUseBlocked = v
 	case "computerUseShowShell":
 		v, ok := value.(bool)
 		if !ok {
-			return errors.New("computerUseShowShell must be boolean")
+			return currentRevision, errors.New("computerUseShowShell must be boolean")
 		}
 		m.config.ComputerUseShowShell = v
 	case "fileWriteLineLimit":
 		n, err := toInt(value)
 		if err != nil || n < 1 || n > 100000 {
-			return errors.New("fileWriteLineLimit must be 1-100000")
+			return currentRevision, errors.New("fileWriteLineLimit must be 1-100000")
 		}
 		m.config.FileWriteLineLimit = n
 	case "fileReadLineLimit":
 		n, err := toInt(value)
 		if err != nil || n < 1 || n > 100000 {
-			return errors.New("fileReadLineLimit must be 1-100000")
+			return currentRevision, errors.New("fileReadLineLimit must be 1-100000")
 		}
 		m.config.FileReadLineLimit = n
 	default:
-		return fmt.Errorf("unsupported config key %q", key)
+		return currentRevision, fmt.Errorf("unsupported config key %q", key)
 	}
 	normalize(&m.config)
 	var roots []pathRoot
@@ -405,20 +439,24 @@ func (m *Manager) Set(key string, value any) error {
 		roots, err = openPolicyRoots(m.config.AllowedDirectories)
 		if err != nil {
 			m.config = previous
-			return err
+			return currentRevision, err
 		}
 	}
 	if err := m.saveLocked(); err != nil {
 		m.config = previous
 		closePathRoots(roots)
-		return err
+		return currentRevision, err
 	}
 	if key == "allowedDirectories" {
 		closePathRoots(m.roots)
 		m.roots = roots
 	}
+	newRevision := configRevision(m.writtenSHA)
+	// The revision is returned to the authorized caller, but it is deliberately
+	// omitted from the shareable audit stream because it fingerprints the exact
+	// policy bytes.
 	m.auditLocked("config.update", "allowed", map[string]any{"key": key})
-	return nil
+	return newRevision, nil
 }
 
 func toStrings(v any) ([]string, error) {
@@ -468,6 +506,7 @@ func (m *Manager) AuditPath() string { return m.auditPath }
 
 func (m *Manager) SnapshotMap() map[string]any {
 	cfg := m.Config()
+	revision := m.Revision()
 	blocked := append([]string(nil), cfg.BlockedCommands...)
 	allowed := append([]string(nil), cfg.AllowedDirectories...)
 	sort.Strings(blocked)
@@ -480,6 +519,7 @@ func (m *Manager) SnapshotMap() map[string]any {
 		"computerUseEnabled": cfg.ComputerUseEnabled,
 		"fileWriteLineLimit": cfg.FileWriteLineLimit,
 		"fileReadLineLimit":  cfg.FileReadLineLimit,
+		"configRevision":     revision,
 		"version":            buildinfo.Agent(),
 		"systemInfo":         map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH},
 		"auditLog":           m.auditPath,

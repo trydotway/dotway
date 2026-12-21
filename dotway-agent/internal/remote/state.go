@@ -15,7 +15,7 @@ import (
 
 var lifecycleStates = map[string]bool{
 	"not_enrolled": true, "logged_out": true, "stopped": true,
-	"enrolled_offline": true, "offline": true, "connecting": true,
+	"enrolled_offline": true, "offline": true, "connecting": true, "stopping": true,
 	"reconnecting": true, "initializing_tools": true, "ready": true,
 	"healthy": true, "degraded": true, "updating": true,
 	"expected_reboot": true, "expected_shutdown": true,

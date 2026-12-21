@@ -54,7 +54,7 @@ func (quartzDesktop) Draw(ctx context.Context, points []image.Point) (result err
 	last := points[0]
 	hold := requestedDragHold(ctx, 0)
 	defer func() {
-		_ = wait(context.WithoutCancel(ctx), hold)
+		_ = wait(ctx, hold)
 		if err := post(2, last); result == nil {
 			result = err
 		}

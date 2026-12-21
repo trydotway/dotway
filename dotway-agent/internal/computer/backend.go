@@ -14,6 +14,20 @@ import (
 
 var (
 	ErrUnavailable = errors.New("computer use is unavailable in this desktop session")
+	// ErrSemanticStale means a native accessibility object disappeared while
+	// a bounded read-only walk was in progress. Callers may reacquire the
+	// exact authorized window, but must never treat missing security
+	// properties as safe defaults.
+	ErrSemanticStale = errors.New("semantic element is no longer available")
+	// ErrCaptureInvalid distinguishes a failed native render from intentionally
+	// black content and from an authorized policy mask.
+	ErrCaptureInvalid = errors.New("CAPTURE_INVALID: native capture did not produce verified pixels")
+	// ErrConsentRequired means the official OS capture/input API is available
+	// only after the local user grants the OS-managed consent.
+	ErrConsentRequired = errors.New("CONSENT_REQUIRED: operating-system consent is required")
+	// ErrProtectedSurface means the OS is presenting a lock, login, UAC,
+	// credential or other protected surface that Dotway must never bypass.
+	ErrProtectedSurface = errors.New("PROTECTED_SURFACE: operating system blocked protected desktop capture")
 	// ErrWindowChanging reports that the foreground window was destroyed,
 	// replaced or briefly absent while it was being read, as happens when a
 	// dialog closes. Callers that poll for a settled state retry it.
@@ -68,6 +82,8 @@ type Window struct {
 	RootOwnerID  string `json:"-"`
 	Controllable bool   `json:"-"`
 	Elevated     bool   `json:"-"`
+	// ShellSurface identifies verified OS desktop chrome; it is never controllable.
+	ShellSurface bool `json:"-"`
 }
 
 // ScopeIdentity derives an Agent-process scoped application identity from

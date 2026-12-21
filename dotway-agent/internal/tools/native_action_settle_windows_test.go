@@ -284,7 +284,7 @@ func TestNativeWindowsActionSettle(t *testing.T) {
 	}
 	v := &visionRuntime{backend: backend, scopes: deviceGrant{}}
 	v.calls = make(chan struct{}, 1)
-	v.watches = make(map[desktopActor]desktopWatch)
+	v.watches = make(map[desktopActor]*desktopWatch)
 	ctx := t.Context()
 
 	// Bind the fixture as the foreground window before any input. Windows'

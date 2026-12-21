@@ -183,7 +183,7 @@ func TestDesktopFrameInvalidatedAfterAttemptedInput(t *testing.T) {
 		}
 		return result.(map[string]any)["structuredContent"].(map[string]any)
 	}
-	if capture()["source"] != "fresh" || capture()["source"] != "cache" {
+	if capture()["source"] != "fresh-full" || capture()["source"] != "cache" {
 		t.Fatal("cache fixture")
 	}
 	if v.frame.capturedAt.After(f.captureFinished) {
@@ -193,14 +193,14 @@ func TestDesktopFrameInvalidatedAfterAttemptedInput(t *testing.T) {
 	if _, err := v.desktopClick(t.Context(), map[string]any{"x": 1, "y": 2}); err == nil {
 		t.Fatal("expected click error")
 	}
-	if capture()["source"] != "fresh" || v.epoch != 1 {
+	if capture()["source"] != "fresh-full" || v.epoch != 1 {
 		t.Fatal("failed click retained stale image")
 	}
 	f.typeErr = errors.New("dispatch may be partial")
 	if _, err := v.desktopType(t.Context(), map[string]any{"text": "fixture"}); err == nil {
 		t.Fatal("expected type error")
 	}
-	if capture()["source"] != "fresh" || v.epoch != 2 || f.captures != 3 {
+	if capture()["source"] != "fresh-full" || v.epoch != 2 || f.captures != 3 {
 		t.Fatal("failed type retained stale image")
 	}
 }

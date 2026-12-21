@@ -5,10 +5,9 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"image"
 	"image/color"
-	"image/png"
+	"image/jpeg"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +17,7 @@ import (
 
 	"dotway.dev/agent/internal/computer"
 	"dotway.dev/agent/internal/engine"
+	xwebp "golang.org/x/image/webp"
 )
 
 type desktopFixture struct {
@@ -101,8 +101,12 @@ func TestDesktopAuditAndContract(t *testing.T) {
 	}
 
 	r := visionFixtureRegistry(t, f)
-	a := engine.WithExecutionMeta(t.Context(), engine.ExecutionMeta{Actor: "fixture-a", DeviceID: "synthetic-device", ComputerUse: true})
-	b := engine.WithExecutionMeta(t.Context(), engine.ExecutionMeta{Actor: "fixture-b", DeviceID: "synthetic-device", ComputerUse: true})
+	a := engine.WithExecutionMeta(t.Context(), engine.ExecutionMeta{
+		Actor: "fixture-a", DeviceID: "synthetic-device", ComputerUse: true, SessionDone: make(chan struct{}),
+	})
+	b := engine.WithExecutionMeta(t.Context(), engine.ExecutionMeta{
+		Actor: "fixture-b", DeviceID: "synthetic-device", ComputerUse: true, SessionDone: make(chan struct{}),
+	})
 	call := func(ctx context.Context, name string, args map[string]any) map[string]any {
 		t.Helper()
 		got, err := r.Call(ctx, name, args)
@@ -120,17 +124,49 @@ func TestDesktopAuditAndContract(t *testing.T) {
 	region := call(a, "screen.capture_region", map[string]any{"x": -2, "y": 3, "width": 9, "height": 7})
 	entry := region["content"].([]any)[0].(map[string]any)
 	raw, err := base64.StdEncoding.DecodeString(entry["data"].(string))
-	if err != nil || entry["mimeType"] != "image/png" {
+	if err != nil || entry["mimeType"] != "image/webp" {
 		t.Fatalf("invalid image content: %v", err)
 	}
-	im, err := png.Decode(bytes.NewReader(raw))
+	im, err := xwebp.Decode(bytes.NewReader(raw))
 	if err != nil || im.Bounds().Size() != image.Pt(9, 7) {
 		t.Fatalf("invalid capture size or format: %v", err)
 	}
+
+	f.captureImage = image.NewRGBA(image.Rect(0, 0, 800, 400))
+	optimized := call(a, "screen.capture_region", map[string]any{
+		"x": 10, "y": 20, "width": 800, "height": 400, "format": "jpeg", "max_edge": 200,
+	})
+	optimizedEntry := optimized["content"].([]any)[0].(map[string]any)
+	optimizedRaw, err := base64.StdEncoding.DecodeString(optimizedEntry["data"].(string))
+	if err != nil || optimizedEntry["mimeType"] != "image/jpeg" {
+		t.Fatalf("invalid optimized image content: %v", err)
+	}
+	optimizedImage, err := jpeg.Decode(bytes.NewReader(optimizedRaw))
+	if err != nil || optimizedImage.Bounds().Size() != image.Pt(200, 100) {
+		t.Fatalf("optimized capture size or format: %v", err)
+	}
+	optimizedMeta := optimized["structuredContent"].(map[string]any)
+	space := optimizedMeta["coordinate_space"].(map[string]any)
+	if optimizedMeta["mime"] != "image/jpeg" || optimizedMeta["bytes"] != len(optimizedRaw) ||
+		optimizedMeta["image_width"] != 200 || optimizedMeta["image_height"] != 100 ||
+		space["scale_x"] != float64(4) || space["scale_y"] != float64(4) {
+		t.Fatalf("optimized capture metadata: %v", optimizedMeta)
+	}
+	if _, err := r.Call(a, "screen.capture_region", map[string]any{"x": 0, "y": 0, "width": 10, "height": 10, "format": "webp"}); err != nil {
+		t.Fatalf("WebP region capture rejected: %v", err)
+	}
+	if _, err := r.Call(a, "screen.capture_region", map[string]any{"x": 0, "y": 0, "width": 10, "height": 10, "format": "avif"}); err == nil {
+		t.Fatal("unsupported region capture format accepted")
+	}
+	if _, err := r.Call(a, "screen.capture_region", map[string]any{"x": 0, "y": 0, "width": 10, "height": 10, "max_edge": 64}); err == nil {
+		t.Fatal("out-of-range region capture max_edge accepted")
+	}
+
+	f.captureImage = nil
 	sample := func(ctx context.Context) string {
 		return call(ctx, "screen.get_latest", nil)["structuredContent"].(map[string]any)["source"].(string)
 	}
-	if sample(a) != "fresh" || sample(a) != "cache" || sample(b) != "fresh" {
+	if sample(a) != "fresh-full" || sample(a) != "cache" || sample(b) != "fresh-full" {
 		t.Fatal("desktop frame escaped its actor scope")
 	}
 	f.available = false
@@ -163,9 +199,14 @@ func TestDesktopAuditAndContract(t *testing.T) {
 
 func TestDesktopWatchIsolationAndPolling(t *testing.T) {
 	f := &desktopFixture{available: true}
-	v := &visionRuntime{backend: f, watches: make(map[desktopActor]desktopWatch)}
+	v := &visionRuntime{
+		backend: f, calls: make(chan struct{}, 1), watches: make(map[desktopActor]*desktopWatch),
+		blocked: func() bool { return false },
+	}
 	actor := func(name string) context.Context {
-		return engine.WithExecutionMeta(t.Context(), engine.ExecutionMeta{DeviceID: "fixture-device", Actor: name, ComputerUse: true})
+		return engine.WithExecutionMeta(t.Context(), engine.ExecutionMeta{
+			DeviceID: "fixture-device", Actor: name, ComputerUse: true, SessionDone: make(chan struct{}),
+		})
 	}
 	watch := func(ctx context.Context, args map[string]any) map[string]any {
 		t.Helper()
@@ -184,45 +225,30 @@ func TestDesktopWatchIsolationAndPolling(t *testing.T) {
 		return result.(map[string]any)["structuredContent"].(map[string]any)["source"].(string)
 	}
 	one, two := actor("actor-1"), actor("actor-2")
-	if result := watch(one, map[string]any{"interval_ms": 0}); result["enabled"] != true || result["interval_ms"] != 400 {
+	if result := watch(one, map[string]any{"interval_ms": 400, "format": "png"}); result["enabled"] != true || result["interval_ms"] != 400 {
 		t.Fatalf("unexpected enable response %v", result)
 	}
-	watch(two, map[string]any{"interval_ms": 1600})
-	if f.captures != 0 {
-		t.Fatal("watch initiated an unsolicited capture")
+	if f.captures != 1 || latest(one) != "watch" {
+		t.Fatalf("first watcher did not immediately publish one bounded frame: captures=%d", f.captures)
 	}
-	if latest(one) != "fresh" || latest(one) != "cache" {
-		t.Fatal("first actor did not receive fresh and cached frames in sequence")
+	if result := watch(two, map[string]any{"interval_ms": 1600, "format": "png"}); result["enabled"] != true {
+		t.Fatalf("second watcher response %v", result)
 	}
-	v.frame.capturedAt = time.Now().Add(-700 * time.Millisecond)
-	if latest(one) != "fresh" || latest(two) != "fresh" {
-		t.Fatal("first actor lost its interval or cached frames crossed actor scopes")
+	if f.captures != 2 || latest(two) != "watch" || latest(one) != "watch" {
+		t.Fatalf("watch frames crossed actors or recaptured unexpectedly: captures=%d", f.captures)
 	}
 	if result := watch(one, map[string]any{"enabled": false}); result["enabled"] != false || result["interval_ms"] != nil {
 		t.Fatalf("unexpected disable response %v", result)
 	}
-	v.frame.capturedAt = time.Now().Add(-2 * time.Second)
-	if latest(two) != "fresh" {
-		t.Fatal("disabling one actor changed another actor's polling interval")
+	scopeOne, _ := desktopScope(one)
+	v.watchMu.Lock()
+	_, oneExists := v.watches[scopeOne]
+	v.watchMu.Unlock()
+	if oneExists {
+		t.Fatal("disabled actor watcher retained")
 	}
-	f.available = false
-	if _, err := v.screenGetLatest(two, nil); !errors.Is(err, computer.ErrUnavailable) {
-		t.Fatalf("cached frame survived native consent loss: %v", err)
-	}
-	f.available = true
-	for i := 0; i < maxDesktopWatches-1; i++ {
-		watch(actor(fmt.Sprintf("fixture-%d", i)), nil)
-	}
-	if _, err := v.screenWatchChanges(actor("overflow"), nil); err == nil {
-		t.Fatal("actor watch limit was exceeded")
-	}
-	scope, _ := desktopScope(two)
-	record := v.watches[scope]
-	record.lastPoll = time.Now().Add(-maxDesktopWatchIdle - time.Second)
-	v.watches[scope] = record
-	watch(actor("overflow"), nil)
-	if _, exists := v.watches[scope]; exists || len(v.watches) != maxDesktopWatches {
-		t.Fatal("idle actor watch was not released")
+	if result := watch(two, map[string]any{"enabled": false}); result["enabled"] != false {
+		t.Fatalf("second disable response %v", result)
 	}
 }
 

@@ -201,6 +201,9 @@ func (v *visionRuntime) desktopUse(ctx context.Context, args map[string]any) (an
 			if err := v.backend.Type(v.inputContext(ctx, *expected), action["text"].(string), 0); err != nil {
 				return stop(i, desktopUseErrorCode(err, "NATIVE_ACTION_FAILED"), err, true)
 			}
+			if windowsConsole(expected.ProcessName) {
+				receipt["text_delivery"] = "unverified"
+			}
 			finalFrame = nil
 		case "draw":
 			points := make([]image.Point, 0, len(action["points"].([]any)))

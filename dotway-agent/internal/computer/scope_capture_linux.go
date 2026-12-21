@@ -174,6 +174,9 @@ func (x *xClient) x11Compositing() (bool, xproto.Window, error) {
 // below. Without a compositor the visible screen is exact and is cropped to
 // approved layers. Every other visible window is replaced by an opaque mask.
 func (x11) CaptureScoped(ctx context.Context, region image.Rectangle, allow func(Window) bool) (image.Image, error) {
+	if waylandSession() {
+		return nil, fmt.Errorf("%w: Wayland scoped capture is not qualified; use portal-authorized full display only", ErrUnavailable)
+	}
 	ctx, cancel := context.WithTimeout(ctx, x11ScopedCaptureTTL)
 	defer cancel()
 	x, err := openX(ctx)
@@ -282,6 +285,7 @@ func (x11) CaptureScoped(ctx context.Context, region image.Rectangle, allow func
 			return nil, ErrScopeDenied
 		}
 	}
+	recordCapture(ctx, region, layers)
 	return compositeScoped(region, layers), ctx.Err()
 }
 

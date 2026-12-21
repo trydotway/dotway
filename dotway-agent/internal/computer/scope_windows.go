@@ -5,9 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/color"
-	"image/draw"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -30,6 +29,20 @@ var (
 
 func windowsScopeID(path string) string {
 	return ScopeIdentity("windows", strings.ToLower(filepath.Clean(path)))
+}
+
+// windowsProtectedSurfaceProcess identifies Windows-owned authentication and
+// secure-consent surfaces. They are never valid application scopes, even when
+// Windows happens to expose them on the interactive Default desktop (LockApp
+// does this on current Windows 11 builds). Treating one as an ordinary window
+// made RC8 return an all-black protected frame as a successful observation.
+func windowsProtectedSurfaceProcess(name string) bool {
+	switch strings.ToLower(filepath.Base(strings.TrimSpace(name))) {
+	case "lockapp.exe", "logonui.exe", "winlogon.exe", "credentialuibroker.exe", "consent.exe":
+		return true
+	default:
+		return false
+	}
 }
 
 func windowsClassName(hwnd uintptr) string {
@@ -97,14 +110,20 @@ func describeWindowsWindow(hwnd uintptr, withTitle bool) (Window, error) {
 		w.Elevated = err == nil && elevated != 0
 		w.Controllable = err == nil && size == 4 && !w.Elevated
 	}
-	// Never allow the control plane or Windows shell to become a scope.
-	switch strings.ToLower(w.ProcessName) {
-	case "dotway.exe", "dotway-agent.exe", "dotway-desktop.exe", "explorer.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe":
+	// Never allow the control plane, Windows shell or authentication/consent
+	// surfaces to become an application scope.
+	if windowsProtectedSurfaceProcess(w.ProcessName) {
 		w.Controllable = false
+	} else {
+		switch strings.ToLower(w.ProcessName) {
+		case "dotway.exe", "dotway-agent.exe", "dotway-desktop.exe", "explorer.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe":
+			w.Controllable = false
+		}
 	}
 	if pid == uint32(windows.GetCurrentProcessId()) {
 		w.Controllable = false
 	}
+	w.ShellSurface = windowsShellSurface(windowsClassName(hwnd), w, windowsExplorerScopeID())
 	return w, nil
 }
 
@@ -145,11 +164,6 @@ func (winDesktop) WindowAt(ctx context.Context, p image.Point) (Window, error) {
 	return top, nil
 }
 
-type windowsScopeLayer struct {
-	hwnd   uintptr
-	window Window
-}
-
 type windowsScopeLayers struct {
 	items []windowsScopeLayer
 	err   error
@@ -170,7 +184,26 @@ var scopeLayerCallback = windows.NewCallback(func(hwnd uintptr, list *windowsSco
 		list.err = err
 		return 0
 	}
-	list.items = append(list.items, windowsScopeLayer{hwnd, w})
+	item := windowsScopeLayer{hwnd: hwnd, window: w}
+	// Never trust a class name, style or process alone. The private
+	// registration lives from before ShowWindow until before DestroyWindow.
+	if w.PID == int(windows.GetCurrentProcessId()) {
+		raw, registered := goldenStates.Load(hwnd)
+		class := windowsClassName(hwnd)
+		if registered || class == goldenClass {
+			if !registered {
+				list.err = fmt.Errorf("%w: indicator registration changed during capture", ErrWindowChanging)
+				return 0
+			}
+			state := raw.(*goldenWindowState)
+			if !state.registration.matches(hwnd, w, class) {
+				list.err = fmt.Errorf("%w: inconsistent local indicator identity", ErrCaptureInvalid)
+				return 0
+			}
+			item.indicator = &state.registration
+		}
+	}
+	list.items = append(list.items, item)
 	return 1
 })
 
@@ -182,21 +215,10 @@ func windowsStack() ([]windowsScopeLayer, error) {
 	return list.items, list.err
 }
 
-func sameWindowsStack(a, b []windowsScopeLayer) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i, layer := range a {
-		if layer != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 type windowsScopeFrame struct {
-	image image.Image
-	err   error
+	image  image.Image
+	report CaptureReport
+	err    error
 }
 
 func (winDesktop) CaptureScoped(ctx context.Context, region image.Rectangle, allow func(Window) bool) (image.Image, error) {
@@ -205,6 +227,11 @@ func (winDesktop) CaptureScoped(ctx context.Context, region image.Rectangle, all
 	parent := ctx
 	ctx, cancel := context.WithTimeout(parent, scopedCaptureBound)
 	defer cancel()
+	// A late render may outlive this call. It fills its own copy.
+	var report CaptureReport
+	if requestedCaptureReport(parent) != nil {
+		ctx = WithCaptureReport(ctx, &report)
+	}
 	select {
 	case captureScopeSlot <- struct{}{}:
 	case <-ctx.Done():
@@ -214,7 +241,7 @@ func (winDesktop) CaptureScoped(ctx context.Context, region image.Rectangle, all
 	go func() {
 		defer func() { <-captureScopeSlot }()
 		img, err := captureScopedWindows(ctx, region, allow)
-		result <- windowsScopeFrame{img, err}
+		result <- windowsScopeFrame{img, report, err}
 	}()
 	select {
 	case frame := <-result:
@@ -223,6 +250,7 @@ func (winDesktop) CaptureScoped(ctx context.Context, region image.Rectangle, all
 				return nil, err
 			}
 		}
+		ReportCapture(parent, frame.report)
 		return frame.image, frame.err
 	case <-ctx.Done():
 		return nil, scopedCaptureTimeout(parent, ctx)
@@ -244,27 +272,23 @@ func captureScopedWindows(ctx context.Context, region image.Rectangle, allow fun
 	}
 	layers := make([]scopeLayer, 0, len(before))
 	var rendered []Window
-	var covers []image.Rectangle
+
 	totalPixels := int64(region.Dx()) * int64(region.Dy())
 	explorer := ""
 	if shellSurfacesVisible(ctx) {
 		explorer = windowsExplorerScopeID()
 	}
-	for _, item := range before {
+	for _, item := range visibleWindowsLayers(before, region) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		w := item.window
 		rect := image.Rect(w.X, w.Y, w.X+w.Width, w.Y+w.Height)
-		if !rect.Overlaps(region) || scopeLayerHidden(rect, region, covers) {
-			continue
-		}
-		covers = append(covers, rect.Intersect(region))
 		layer := scopeLayer{rect: rect}
 		pixels := int64(rect.Dx()) * int64(rect.Dy())
 		if w.Controllable && allow(w) && pixels <= int64(MaxCapturePixels)-totalPixels {
 			totalPixels += pixels
-			layer.pixels, err = captureScopedWindowsLayer(ctx, item, rect)
+			layer.pixels, layer.masked, err = captureScopedWindowsLayer(ctx, item, rect, allow)
 			rendered = append(rendered, w)
 			if err != nil {
 				return nil, err
@@ -284,6 +308,9 @@ func captureScopedWindows(ctx context.Context, region image.Rectangle, allow fun
 		}
 		layers = append(layers, layer)
 	}
+	if err := reassertWindowsCaptureDPI(); err != nil {
+		return nil, err
+	}
 	after, err := windowsStack()
 	if err != nil {
 		return nil, err
@@ -297,18 +324,20 @@ func captureScopedWindows(ctx context.Context, region image.Rectangle, allow fun
 			return nil, ErrScopeDenied
 		}
 	}
+	recordCapture(ctx, region, layers)
 	return compositeScoped(region, layers), ctx.Err()
 }
 
-func captureScopedWindowsLayer(ctx context.Context, item windowsScopeLayer, rect image.Rectangle) (image.Image, error) {
+// captureScopedWindowsLayer also returns the child surfaces it masked.
+func captureScopedWindowsLayer(ctx context.Context, item windowsScopeLayer, rect image.Rectangle, allow func(Window) bool) (image.Image, []image.Rectangle, error) {
 	if wgcEnabled() {
-		if img, err := captureScopedWindowWGC(ctx, item, rect); err == nil {
-			return img, nil
+		if img, masks, err := renderScopedWindowWGC(ctx, item, rect, allow); err == nil {
+			return img, masks, nil
 		} else if !errors.Is(err, ErrUnavailable) {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return printScopedWindow(item, rect)
+	return renderScopedPrintWindow(item, rect, printWindowRenderFullContent, allow)
 }
 
 func printScopedWindow(item windowsScopeLayer, rect image.Rectangle) (image.Image, error) {
@@ -316,9 +345,32 @@ func printScopedWindow(item windowsScopeLayer, rect image.Rectangle) (image.Imag
 }
 
 func printScopedWindowFlags(item windowsScopeLayer, rect image.Rectangle, flags uintptr) (image.Image, error) {
+	return printScopedWindowWithGrant(item, rect, flags, nil)
+}
+
+// Native rendering calls may leave the calling thread in a different DPI
+// context (observed after PrintWindow at 125%). Reassert physical geometry
+// only on the OS thread locked by beginWindows; its cleanup restores the
+// original context. Never compare a virtualized rect with physical pixels.
+func reassertWindowsCaptureDPI() error {
+	if previous, _, err := setThreadDPI.Call(^uintptr(3)); previous == 0 {
+		return fmt.Errorf("%w: cannot restore per-monitor physical DPI: %v", ErrUnavailable, err)
+	}
+	return nil
+}
+
+func printScopedWindowWithGrant(item windowsScopeLayer, rect image.Rectangle, flags uintptr, allow func(Window) bool) (image.Image, error) {
+	img, _, err := renderScopedPrintWindow(item, rect, flags, allow)
+	return img, err
+}
+
+func renderScopedPrintWindow(item windowsScopeLayer, rect image.Rectangle, flags uintptr, allow func(Window) bool) (image.Image, []image.Rectangle, error) {
+	if err := reassertWindowsCaptureDPI(); err != nil {
+		return nil, nil, err
+	}
 	dc, _, err := createMemDC.Call(0)
 	if dc == 0 {
-		return nil, winError("CreateCompatibleDC", err)
+		return nil, nil, winError("CreateCompatibleDC", err)
 	}
 	defer deleteDC.Call(dc)
 	info := bitmapHeader{width: int32(rect.Dx()), height: -int32(rect.Dy()), planes: 1, bits: 32}
@@ -326,45 +378,53 @@ func printScopedWindowFlags(item windowsScopeLayer, rect image.Rectangle, flags 
 	var pixels *byte
 	bitmap, _, err := createDIB.Call(dc, uintptr(unsafe.Pointer(&info)), 0, uintptr(unsafe.Pointer(&pixels)), 0, 0)
 	if bitmap == 0 || pixels == nil {
-		return nil, winError("CreateDIBSection", err)
+		return nil, nil, winError("CreateDIBSection", err)
 	}
 	defer deleteGDIObject.Call(bitmap)
 	previous, _, err := selectObject.Call(dc, bitmap)
 	if previous == 0 || previous == ^uintptr(0) {
-		return nil, winError("SelectObject", err)
+		return nil, nil, winError("SelectObject", err)
 	}
 	defer selectObject.Call(dc, previous)
 	src := unsafe.Slice(pixels, rect.Dx()*rect.Dy()*4)
-	clear(src)
-	children := foreignChildList{pid: item.window.PID}
-	enumChildWindows.Call(item.hwnd, foreignChildCallback, uintptr(unsafe.Pointer(&children)))
-	if children.unknown {
-		return nil, ErrUncontrollableWindow
+	initializePrintWindowDIB(src)
+	children, err := scopedWindowsChildSnapshot(item, allow)
+	if err != nil {
+		return nil, nil, err
 	}
 	// Render only this HWND into a private DIB. Never read desktop pixels.
 	ok, _, err := printWindow.Call(item.hwnd, dc, flags)
 	if ok == 0 {
-		return nil, winError("PrintWindow", err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrCaptureInvalid, winError("PrintWindow", err))
 	}
-	flushGDI.Call()
+	if ok, _, err := flushGDI.Call(); ok == 0 {
+		return nil, nil, fmt.Errorf("%w: %w", ErrCaptureInvalid, winError("GdiFlush", err))
+	}
+	if err := reassertWindowsCaptureDPI(); err != nil {
+		return nil, nil, err
+	}
 	current, err := describeWindowsWindow(item.hwnd, false)
 	if err != nil || current != item.window {
-		return nil, fmt.Errorf("%w: window identity changed during scoped capture", ErrWindowChanging)
+		return nil, nil, fmt.Errorf("%w: window identity changed during scoped capture", ErrWindowChanging)
 	}
-	out := image.NewRGBA(image.Rect(0, 0, rect.Dx(), rect.Dy()))
-	for i := 0; i < len(src); i += 4 {
-		out.Pix[i], out.Pix[i+1], out.Pix[i+2], out.Pix[i+3] = src[i+2], src[i+1], src[i], 255
+	after, err := scopedWindowsChildSnapshot(item, allow)
+	if err != nil {
+		return nil, nil, err
 	}
-	after := foreignChildList{pid: item.window.PID}
-	enumChildWindows.Call(item.hwnd, foreignChildCallback, uintptr(unsafe.Pointer(&after)))
-	if after.unknown {
-		return nil, ErrUncontrollableWindow
+	if err := confirmWindowsChildSnapshot(children, after); err != nil {
+		return nil, nil, err
 	}
-	mask := image.NewUniform(color.Black)
-	for _, child := range append(children.bounds, after.bounds...) {
-		draw.Draw(out, child.Intersect(rect).Sub(rect.Min), mask, image.Point{}, draw.Src)
+	masks := append(append([]image.Rectangle(nil), children.masked...), after.masked...)
+	required := make([]image.Rectangle, 0, len(children.approved))
+	for _, renderer := range children.approved {
+		required = append(required, renderer.entry.rect)
 	}
-	return out, nil
+	out, err := decodePrintWindowDIB(src, rect, required, masks)
+	if err != nil {
+		return nil, nil, err
+	}
+	maskForeignWindows(out, rect, masks)
+	return out, masks, nil
 }
 
 var (
@@ -373,9 +433,19 @@ var (
 	enumChildWindows  = user32.NewProc("EnumChildWindows")
 )
 
+// Collect only bounded geometry and identities inside the Win32 callback.
+// A fixed array avoids retaining an allocating slice across a native callback.
+type foreignChildEntry struct {
+	hwnd uintptr
+	pid  uint32
+	tid  uintptr
+	rect image.Rectangle
+}
+
 type foreignChildList struct {
 	pid     int
-	bounds  []image.Rectangle
+	count   int
+	entries [128]foreignChildEntry
 	unknown bool
 }
 
@@ -384,7 +454,8 @@ var foreignChildCallback = windows.NewCallback(func(hwnd uintptr, list *foreignC
 		return 1
 	}
 	var pid uint32
-	if tid, _, _ := windowThreadProcess.Call(hwnd, uintptr(unsafe.Pointer(&pid))); tid == 0 {
+	tid, _, _ := windowThreadProcess.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if tid == 0 || pid == 0 {
 		list.unknown = true
 		return 0
 	}
@@ -392,13 +463,139 @@ var foreignChildCallback = windows.NewCallback(func(hwnd uintptr, list *foreignC
 		return 1
 	}
 	var bounds winRect
-	if ok, _, _ := windowRect.Call(hwnd, uintptr(unsafe.Pointer(&bounds))); ok == 0 || len(list.bounds) >= 128 {
+	if ok, _, _ := windowRect.Call(hwnd, uintptr(unsafe.Pointer(&bounds))); ok == 0 || list.count >= len(list.entries) {
 		list.unknown = true
 		return 0
 	}
-	list.bounds = append(list.bounds, bounds.image())
+	list.entries[list.count] = foreignChildEntry{hwnd: hwnd, pid: pid, tid: tid, rect: bounds.image()}
+	list.count++
 	return 1
 })
+
+type approvedRendererChild struct {
+	entry   foreignChildEntry
+	window  Window
+	started int64
+}
+
+type windowsChildSnapshot struct {
+	masked   []image.Rectangle
+	approved []approvedRendererChild
+}
+
+type windowsProcessFacts struct {
+	sid     string
+	session uint32
+	spawner int
+	started int64
+}
+
+// windowsProcess reads every fact through one handle, so they all describe the
+// same process even if the PID is reused right after.
+func windowsProcess(pid uint32) (windowsProcessFacts, bool) {
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return windowsProcessFacts{}, false
+	}
+	defer windows.CloseHandle(process)
+	var token windows.Token
+	if err := windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token); err != nil {
+		return windowsProcessFacts{}, false
+	}
+	defer token.Close()
+	u, err := token.GetTokenUser()
+	if err != nil || u == nil || u.User.Sid == nil {
+		return windowsProcessFacts{}, false
+	}
+	facts := windowsProcessFacts{sid: u.User.Sid.String()}
+	if ok, _, _ := kernel.NewProc("ProcessIdToSessionId").Call(uintptr(pid), uintptr(unsafe.Pointer(&facts.session))); ok == 0 || facts.session == 0 {
+		return windowsProcessFacts{}, false
+	}
+	var basic windows.PROCESS_BASIC_INFORMATION
+	if err := windows.NtQueryInformationProcess(process, windows.ProcessBasicInformation, unsafe.Pointer(&basic), uint32(unsafe.Sizeof(basic)), nil); err != nil ||
+		basic.UniqueProcessId != uintptr(pid) {
+		return windowsProcessFacts{}, false
+	}
+	facts.spawner = int(basic.InheritedFromUniqueProcessId)
+	var created, exited, kernelTime, userTime windows.Filetime
+	if err := windows.GetProcessTimes(process, &created, &exited, &kernelTime, &userTime); err != nil {
+		return windowsProcessFacts{}, false
+	}
+	facts.started = int64(created.HighDateTime)<<32 | int64(created.LowDateTime)
+	return facts, true
+}
+
+// windowsCapturable is false when the application asked Windows to keep the
+// window out of captures, and also when that setting cannot be read.
+func windowsCapturable(hwnd uintptr) bool {
+	var affinity uint32
+	ok, _, _ := goldenGetDisplayAffinity.Call(hwnd, uintptr(unsafe.Pointer(&affinity)))
+	return ok != 0 && affinity == 0
+}
+
+// windowsRendererOrigin collects the evidence for one candidate child of the
+// captured top-level window. Any failed query leaves a denying zero value.
+func windowsRendererOrigin(item windowsScopeLayer, entry foreignChildEntry) rendererOrigin {
+	owner, ownerOK := windowsProcess(uint32(item.window.PID))
+	renderer, rendererOK := windowsProcess(entry.pid)
+	if !ownerOK || !rendererOK {
+		return rendererOrigin{}
+	}
+	parent, _, _ := getAncestor.Call(entry.hwnd, 1) // GA_PARENT
+	root, _, _ := getAncestor.Call(entry.hwnd, 2)   // GA_ROOT
+	return rendererOrigin{
+		ownerStarted: owner.started, started: renderer.started, spawnerPID: renderer.spawner,
+		sameUser:   owner.sid == renderer.sid && owner.session == renderer.session,
+		attached:   parent == item.hwnd && root == item.hwnd,
+		capturable: windowsCapturable(item.hwnd),
+	}
+}
+
+func scopedWindowsChildSnapshot(item windowsScopeLayer, allow func(Window) bool) (windowsChildSnapshot, error) {
+	if err := reassertWindowsCaptureDPI(); err != nil {
+		return windowsChildSnapshot{}, err
+	}
+	list := new(foreignChildList)
+	list.pid = item.window.PID
+	enumChildWindows.Call(item.hwnd, foreignChildCallback, uintptr(unsafe.Pointer(list)))
+	if err := reassertWindowsCaptureDPI(); err != nil {
+		return windowsChildSnapshot{}, err
+	}
+	if list.unknown {
+		return windowsChildSnapshot{}, ErrUncontrollableWindow
+	}
+	result := windowsChildSnapshot{}
+	for _, entry := range list.entries[:list.count] {
+		approved := false
+		// Do not inspect other applications' pixels or treat ownership alone
+		// as approval. The narrow renderer case is independently authorized.
+		if allow != nil && windowsClassName(entry.hwnd) == chromiumRendererClass {
+			child, err := describeWindowsWindow(entry.hwnd, false)
+			if err == nil && child.PID == int(entry.pid) && child.WindowID == windowHandleID(entry.hwnd, entry.pid, entry.tid) &&
+				child.Bounds == BoundsOf(entry.rect) && child.ScopeID == item.window.ScopeID {
+				origin := windowsRendererOrigin(item, entry)
+				if independentlyApprovedRenderer(item.window, child, chromiumRendererClass, origin, allow) {
+					result.approved = append(result.approved, approvedRendererChild{entry: entry, window: child, started: origin.started})
+					approved = true
+				}
+			}
+		}
+		if !approved {
+			result.masked = append(result.masked, entry.rect)
+		}
+	}
+	if err := reassertWindowsCaptureDPI(); err != nil {
+		return windowsChildSnapshot{}, err
+	}
+	return result, nil
+}
+
+func confirmWindowsChildSnapshot(before, after windowsChildSnapshot) error {
+	if !slices.Equal(before.approved, after.approved) {
+		return fmt.Errorf("%w: independently approved renderer changed during capture", ErrWindowChanging)
+	}
+	return nil
+}
 
 type guiThreadInfo struct {
 	size, flags                                        uint32

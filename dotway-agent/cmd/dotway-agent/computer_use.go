@@ -25,7 +25,7 @@ func computerUseCommand(args []string) error {
 		return computerUseShellCommand(args[1])
 	}
 	if len(args) != 1 {
-		return errors.New("computer-use action is required: enable, disable, status, shell or scope-list")
+		return errors.New("computer-use action is required: disable, status, status-json, shell or scope-list")
 	}
 	manager, err := policy.Open(policy.DefaultConfigPath(), policy.DefaultAuditPath())
 	if err != nil {
@@ -33,34 +33,46 @@ func computerUseCommand(args []string) error {
 	}
 	defer manager.Close()
 
-	// Permission comes from the device owner's Computer Use switch in the
-	// Dotway Portal. The local setting can only block it on this device.
+	// Computer Use has one versioned per-device state. Direct CLI may stop it
+	// immediately, but re-enable is an explicit owner action in Portal or App.
 	switch args[0] {
 	case "enable":
-		if err = manager.Set("computerUseBlocked", false); err == nil {
-			err = manager.Set("computerUseEnabled", true)
-		}
-		if err != nil {
-			return err
-		}
-		fmt.Println("Dotway Computer Use is no longer blocked on this device. The device owner turns it on or off in the Dotway Portal. Restart the background Agent to apply it.")
-		return nil
+		return errors.New("Computer Use can only be re-enabled by the device owner in the Dotway Portal or Desktop App")
 	case "disable":
-		if err = manager.Set("computerUseBlocked", true); err == nil {
-			err = manager.Set("computerUseEnabled", false)
-		}
-		if err != nil {
+		if _, err = policy.SetLocalComputerUseState(false, "local_stop"); err != nil {
 			return err
 		}
-		fmt.Println("Dotway Computer Use is blocked on this device, even when it is turned on in the Dotway Portal. Restart the background Agent to apply it.")
+		fmt.Println("Dotway Computer Use is disabled immediately on this device. The disabled revision will synchronize to the Portal.")
+		return nil
+	case "app-enable", "app-disable":
+		enabled := args[0] == "app-enable"
+		if _, err = policy.SetLocalComputerUseState(enabled, "app"); err != nil {
+			return err
+		}
+		if enabled {
+			fmt.Println("enabled")
+		} else {
+			fmt.Println("disabled")
+		}
 		return nil
 	case "status":
-		if manager.Config().ComputerUseBlocked {
-			fmt.Println("disabled")
-		} else {
+		if policy.ComputerUseEnabled() {
 			fmt.Println("enabled")
+		} else {
+			fmt.Println("disabled")
 		}
 		return nil
+	case "status-json":
+		state, ok, stateErr := policy.ReadComputerUseState()
+		if stateErr != nil {
+			return stateErr
+		}
+		if !ok {
+			return json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"enabled": policy.ComputerUseEnabled(), "source": "legacy", "sync_status": "migration_required",
+			})
+		}
+		return json.NewEncoder(os.Stdout).Encode(state)
 	case "shell":
 		if manager.Config().ComputerUseShowShell {
 			fmt.Println("visible")
@@ -69,7 +81,7 @@ func computerUseCommand(args []string) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("unknown computer-use action %q (use enable, disable, status or shell)", args[0])
+		return fmt.Errorf("unknown computer-use action %q (use disable, status, status-json or shell)", args[0])
 	}
 }
 

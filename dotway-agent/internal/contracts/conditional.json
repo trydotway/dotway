@@ -396,6 +396,16 @@
         "required": [],
         "additionalProperties": false
       }
+    },
+    {
+      "name": "shutdown",
+      "description": "Disconnect the selected Dotway remote Agent after returning a receipt. This does not shut down or reboot the operating system. Enrollment and device identity are preserved; remote access remains stopped until an explicit local reconnect.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
     }
   ]
 }

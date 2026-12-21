@@ -7,12 +7,14 @@ import (
 	"image"
 	"image/draw"
 	"runtime"
+	"strconv"
 	"sync"
 	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
+	xd "golang.org/x/image/draw"
 )
 
 const sckRequestTimeout = 3 * time.Second
@@ -43,6 +45,10 @@ var (
 		}
 		if !objc.Send[bool](filter, objc.RegisterName("instancesRespondToSelector:"),
 			objc.RegisterName("initWithDesktopIndependentWindow:")) {
+			return false, nil
+		}
+		if !objc.Send[bool](filter, objc.RegisterName("instancesRespondToSelector:"),
+			objc.RegisterName("initWithDisplay:excludingWindows:")) {
 			return false, nil
 		}
 		return true, nil
@@ -141,6 +147,10 @@ type sckContentResult struct {
 }
 
 func sckShareableContent(ctx context.Context) (objc.ID, error) {
+	return sckShareableContentWithDesktop(ctx, true)
+}
+
+func sckShareableContentWithDesktop(ctx context.Context, excludeDesktop bool) (objc.ID, error) {
 	class := objc.ID(objc.GetClass("SCShareableContent"))
 	if class == 0 {
 		return 0, ErrUnavailable
@@ -155,7 +165,7 @@ func sckShareableContent(ctx context.Context) (objc.ID, error) {
 	objc.Send[uintptr](
 		class,
 		objc.RegisterName("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"),
-		true,
+		excludeDesktop,
 		true,
 		block,
 	)
@@ -178,6 +188,138 @@ func sckShareableContent(ctx context.Context) (objc.ID, error) {
 		}()
 		return 0, ctx.Err()
 	}
+}
+
+func sckDisplayByID(content objc.ID, displayID uint32) (objc.ID, error) {
+	displays := objc.Send[objc.ID](content, objc.RegisterName("displays"))
+	if displays == 0 {
+		return 0, ErrUnavailable
+	}
+	count := int(objc.Send[uintptr](displays, objc.RegisterName("count")))
+	if count < 0 || count > 64 {
+		return 0, ErrUnavailable
+	}
+	for i := 0; i < count; i++ {
+		display := objc.Send[objc.ID](displays, objc.RegisterName("objectAtIndex:"), uintptr(i))
+		if display == 0 {
+			continue
+		}
+		if objc.Send[uint32](display, objc.RegisterName("displayID")) == displayID {
+			return objc.Send[objc.ID](display, objc.RegisterName("retain")), nil
+		}
+	}
+	return 0, fmt.Errorf("%w: ScreenCaptureKit did not expose display %d", ErrUnavailable, displayID)
+}
+
+func sckFilterForDisplay(ctx context.Context, displayID uint32) (objc.ID, error) {
+	content, err := sckShareableContentWithDesktop(ctx, false)
+	if err != nil {
+		return 0, err
+	}
+	defer objc.Send[uintptr](content, objc.RegisterName("release"))
+	display, err := sckDisplayByID(content, displayID)
+	if err != nil {
+		return 0, err
+	}
+	defer objc.Send[uintptr](display, objc.RegisterName("release"))
+	filterClass := objc.ID(objc.GetClass("SCContentFilter"))
+	filter := objc.Send[objc.ID](filterClass, objc.RegisterName("alloc"))
+	if filter == 0 {
+		return 0, fmt.Errorf("%w: ScreenCaptureKit display-filter allocation failed", ErrUnavailable)
+	}
+	arrayClass := objc.ID(objc.GetClass("NSArray"))
+	empty := objc.Send[objc.ID](arrayClass, objc.RegisterName("array"))
+	initialized := objc.Send[objc.ID](
+		filter, objc.RegisterName("initWithDisplay:excludingWindows:"), display, empty,
+	)
+	if initialized == 0 {
+		objc.Send[uintptr](filter, objc.RegisterName("release"))
+		return 0, fmt.Errorf("%w: ScreenCaptureKit rejected display filter", ErrUnavailable)
+	}
+	return initialized, nil
+}
+
+func (q *quartzAPI) captureSCKDisplay(ctx context.Context, displayID uint32, width, height int) (image.Image, error) {
+	if !screenCaptureKitAvailable() || width <= 0 || height <= 0 {
+		return nil, ErrUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, sckRequestTimeout)
+	defer cancel()
+	select {
+	case sckRequestSlot <- struct{}{}:
+		defer func() { <-sckRequestSlot }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	runtime.LockOSThread()
+	pool := objc.Send[objc.ID](objc.ID(objc.GetClass("NSAutoreleasePool")), objc.RegisterName("new"))
+	defer func() {
+		if pool != 0 {
+			objc.Send[uintptr](pool, objc.RegisterName("drain"))
+		}
+		runtime.UnlockOSThread()
+	}()
+
+	filter, err := sckFilterForDisplay(ctx, displayID)
+	if err != nil {
+		return nil, err
+	}
+	defer objc.Send[uintptr](filter, objc.RegisterName("release"))
+	configClass := objc.ID(objc.GetClass("SCStreamConfiguration"))
+	config := objc.Send[objc.ID](configClass, objc.RegisterName("new"))
+	if config == 0 {
+		return nil, fmt.Errorf("%w: ScreenCaptureKit configuration allocation failed", ErrUnavailable)
+	}
+	defer objc.Send[uintptr](config, objc.RegisterName("release"))
+	if !sckConfigureScreenshot(config, width, height) {
+		return nil, fmt.Errorf("%w: ScreenCaptureKit display configuration selectors are unavailable", ErrUnavailable)
+	}
+	screenshot, err := q.sckScreenshot(ctx, filter, config)
+	if err != nil {
+		return nil, err
+	}
+	defer q.release(screenshot)
+	return q.cgImageRGBA(ctx, screenshot, width, height)
+}
+
+func (q *quartzAPI) captureSCKDesktop(ctx context.Context, rect image.Rectangle, displays []Display) (image.Image, error) {
+	if rect.Empty() {
+		return nil, ErrUnavailable
+	}
+	canvas := image.NewRGBA(image.Rect(0, 0, rect.Dx(), rect.Dy()))
+	covered := false
+	for _, display := range displays {
+		db := image.Rect(display.X, display.Y, display.X+display.Width, display.Y+display.Height)
+		intersection := rect.Intersect(db)
+		if intersection.Empty() {
+			continue
+		}
+		id64, err := strconv.ParseUint(display.ID, 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid macOS display identity", ErrUnavailable)
+		}
+		frame, err := q.captureSCKDisplay(ctx, uint32(id64), db.Dx(), db.Dy())
+		if err != nil {
+			return nil, err
+		}
+		crop := intersection.Sub(db.Min)
+		if !crop.In(frame.Bounds()) {
+			return nil, fmt.Errorf("%w: ScreenCaptureKit display crop is outside the frame", ErrCaptureInvalid)
+		}
+		dst := intersection.Sub(rect.Min)
+		draw.Draw(canvas, dst, frame, crop.Min, draw.Src)
+		covered = true
+	}
+	if !covered {
+		return nil, fmt.Errorf("%w: ScreenCaptureKit found no display pixels for capture", ErrUnavailable)
+	}
+	w, h := CaptureSize(rect)
+	if w == canvas.Bounds().Dx() && h == canvas.Bounds().Dy() {
+		return canvas, nil
+	}
+	out := image.NewRGBA(image.Rect(0, 0, w, h))
+	xd.CatmullRom.Scale(out, out.Bounds(), canvas, canvas.Bounds(), draw.Src, nil)
+	return out, nil
 }
 
 func sckWindowByID(content objc.ID, windowID uint32) (objc.ID, error) {

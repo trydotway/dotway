@@ -1,7 +1,7 @@
 {
   "manifest": {
     "protocol": "013.1",
-    "digest": "sha256:c5d612aa713b0ef5df45d8807044e18e5b997c84f05edb0a5638e3bfe485b6dd",
+    "digest": "sha256:ba2ebf40e4079f3b935b8bf29b8ee7e4c4015f5343a1a8c3954e98287f658d52",
     "count": 34
   },
   "tools": [
@@ -67,6 +67,11 @@
                 "type": "null"
               }
             ]
+          },
+          "expectedRevision": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$",
+            "description": "Optional revision from get_config. A stale revision is rejected without changing policy."
           },
           "origin": {
             "type": "string",
@@ -916,10 +921,34 @@
     },
     {
       "name": "screen.capture",
-      "description": "Capture the current Windows desktop and return a PNG image. Use when visual context is needed.",
+      "description": "Capture the authorized full display for localization. If you do not yet know which window/region matters or need the overall layout, call this once, then use screen.capture_region for later observations. If the target is already known, skip full display and start with screen.capture_region. If the user changes target/window or the old region is no longer valid, localize again before continuing.",
       "inputSchema": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "format": {
+            "type": "string",
+            "enum": [
+              "webp",
+              "jpeg",
+              "png"
+            ],
+            "default": "webp"
+          },
+          "max_edge": {
+            "type": "integer",
+            "minimum": 128,
+            "maximum": 4096,
+            "default": 1280,
+            "description": "Longest output edge; downscales only and never upscales."
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 75,
+            "description": "Lossy quality for WebP/JPEG. The tuned LLM image profile uses 75."
+          }
+        },
         "additionalProperties": false
       },
       "annotations": {
@@ -930,7 +959,7 @@
     },
     {
       "name": "screen.capture_region",
-      "description": "Capture a rectangular desktop region and return a PNG image.",
+      "description": "Capture a rectangular authorized desktop region. Prefer this after localization, or immediately when the target is already known. If the user changes target/window or this region is no longer valid, use screen.capture once to localize again, then return to a smaller region. WebP/1280/quality 75 is the default LLM profile.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -949,6 +978,29 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 8192
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "webp",
+              "jpeg",
+              "png"
+            ],
+            "default": "webp"
+          },
+          "max_edge": {
+            "type": "integer",
+            "minimum": 128,
+            "maximum": 4096,
+            "default": 1280,
+            "description": "Longest output edge; downscales only and never upscales."
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 75,
+            "description": "Lossy quality for WebP/JPEG. The tuned LLM image profile uses 75."
           }
         },
         "required": [
@@ -967,10 +1019,34 @@
     },
     {
       "name": "screen.get_latest",
-      "description": "Return the most recently cached desktop PNG. Falls back to a fresh capture when no cached frame exists.",
+      "description": "Return the newest eligible watcher frame when fresh; otherwise capture a fresh authorized full display. The frame retains capture timestamp, age, format, dimensions and fingerprint metadata.",
       "inputSchema": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "format": {
+            "type": "string",
+            "enum": [
+              "webp",
+              "jpeg",
+              "png"
+            ],
+            "default": "webp"
+          },
+          "max_edge": {
+            "type": "integer",
+            "minimum": 128,
+            "maximum": 4096,
+            "default": 1280,
+            "description": "Longest output edge; downscales only and never upscales."
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 75,
+            "description": "Lossy quality for WebP/JPEG. The tuned LLM image profile uses 75."
+          }
+        },
         "additionalProperties": false
       },
       "annotations": {
@@ -981,7 +1057,7 @@
     },
     {
       "name": "screen.watch_changes",
-      "description": "Start or stop near-realtime desktop change monitoring. Changed frames are cached locally for screen.get_latest.",
+      "description": "Start or stop a bounded local observation watcher. Default cadence is 3000 ms; at most one capture is in flight, only the latest frame is retained, unchanged frames reuse their encoded payload, and Stop/disable/disconnect/session changes cancel the watcher and clear retained pixels.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -993,7 +1069,30 @@
             "type": "integer",
             "minimum": 400,
             "maximum": 5000,
-            "default": 800
+            "default": 3000
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "webp",
+              "jpeg",
+              "png"
+            ],
+            "default": "webp"
+          },
+          "max_edge": {
+            "type": "integer",
+            "minimum": 128,
+            "maximum": 4096,
+            "default": 1280,
+            "description": "Longest output edge; downscales only and never upscales."
+          },
+          "quality": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 75,
+            "description": "Lossy quality for WebP/JPEG. The tuned LLM image profile uses 75."
           }
         },
         "additionalProperties": false

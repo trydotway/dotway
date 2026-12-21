@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -26,15 +27,21 @@ func resolveWindowsApp(ctx context.Context, app string, registered, shortcuts, a
 	if app == "" || strings.ContainsAny(app, "/\\:\x00") {
 		return resolvedWindowsApp{}, ErrAppNotFound
 	}
-	path, err := registered(app)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return resolvedWindowsApp{}, ctxErr
-	}
-	if err == nil && path != "" {
-		return resolvedWindowsApp{path: path}, nil
-	}
-	if err != nil && !errors.Is(err, ErrAppNotFound) {
-		return resolvedWindowsApp{}, err
+	var path string
+	var err error
+	// Friendly names may differ from App Paths executable keys. Try only
+	// fixed aliases through the installed-app registry; never infer a path.
+	for _, name := range windowsRegisteredNames(app) {
+		path, err = registered(name)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return resolvedWindowsApp{}, ctxErr
+		}
+		if err == nil && path != "" {
+			return resolvedWindowsApp{path: path}, nil
+		}
+		if err != nil && !errors.Is(err, ErrAppNotFound) {
+			return resolvedWindowsApp{}, err
+		}
 	}
 	for _, fallback := range []struct {
 		lookup appLookup
@@ -111,4 +118,36 @@ func validWindowsAppID(value string) bool {
 		}
 	}
 	return true
+}
+
+// These aliases identify installed apps or existing windows. Resolution still
+// requires an existing registry executable; no shell command or inferred path.
+func windowsActivationName(app string) string {
+	name := strings.ToLower(strings.TrimSpace(app))
+	switch name {
+	case "windows powershell":
+		return "powershell"
+	case "paint":
+		return "mspaint"
+	case "microsoft edge", "edge":
+		return "msedge"
+	case "brave browser":
+		return "brave"
+	}
+	return name
+}
+
+var errWindowsMultipleMatches = fmt.Errorf("multiple windows match: activate the exact observed window_id: %w", ErrAppAmbiguous)
+
+// windowsRegisteredNames keeps the exact registration first and adds only a
+// known executable alias. Start Menu names are always resolved as supplied.
+func windowsRegisteredNames(app string) []string {
+	names := []string{app}
+	switch strings.ToLower(strings.TrimSpace(app)) {
+	case "microsoft edge", "edge":
+		names = append(names, "msedge")
+	case "brave browser":
+		names = append(names, "brave")
+	}
+	return names
 }

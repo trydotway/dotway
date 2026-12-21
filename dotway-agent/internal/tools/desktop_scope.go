@@ -21,6 +21,21 @@ func (v *visionRuntime) scoped(ctx context.Context) bool {
 
 type desktopV2ScopeKey struct{}
 
+type desktopFullDisplayKey struct{}
+
+func withFullDisplayCapture(ctx context.Context) context.Context {
+	return context.WithValue(ctx, desktopFullDisplayKey{}, true)
+}
+
+func fullDisplayCapture(ctx context.Context) bool {
+	full, _ := ctx.Value(desktopFullDisplayKey{}).(bool)
+	return full
+}
+
+// A request-local predicate only narrows an existing device grant. Bound
+// contract-2 captures, settle samples and region verification all inherit it.
+type desktopCaptureFilterKey struct{}
+
 func (v *visionRuntime) checkScope(ctx context.Context, w computer.Window) error {
 	if !v.scoped(ctx) {
 		return nil
@@ -110,11 +125,11 @@ func (v *visionRuntime) inputContext(ctx context.Context, expected computer.Wind
 		if err != nil {
 			return err
 		}
-		if current.ScopeID != expected.ScopeID {
+		if current.ScopeID != expected.ScopeID || current.WindowID != expected.WindowID {
 			return errDesktopFocusChanged
 		}
 		if p != nil {
-			if current.WindowID != expected.WindowID || current.Bounds != expected.Bounds {
+			if current.Bounds != expected.Bounds {
 				return errDesktopFocusChanged
 			}
 			return v.checkScopedPointer(ctx, current, *p)
@@ -140,6 +155,17 @@ func (v *visionRuntime) rawInputContext(ctx context.Context, point *image.Point)
 }
 
 func (v *visionRuntime) capturePixels(ctx context.Context, region *image.Rectangle, native bool) (image.Image, error) {
+	if fullDisplayCapture(ctx) {
+		if err := v.backend.CheckCaptureSession(ctx); err != nil {
+			return nil, err
+		}
+		if native {
+			if nc, ok := v.backend.(computer.NativeCapturer); ok {
+				return nc.CaptureNative(ctx, region)
+			}
+		}
+		return v.backend.Capture(ctx, region)
+	}
 	if v.scoped(ctx) {
 		// Preserve the native reason for headless, detached or locked sessions.
 		if err := v.backend.CheckCaptureSession(ctx); err != nil {
@@ -157,8 +183,9 @@ func (v *visionRuntime) capturePixels(ctx context.Context, region *image.Rectang
 			region = &rect
 		}
 		generation := v.scopes.Generation()
+		within, _ := ctx.Value(desktopCaptureFilterKey{}).(func(computer.Window) bool)
 		im, err := scoped.CaptureScoped(ctx, *region, func(w computer.Window) bool {
-			return v.checkScope(ctx, w) == nil
+			return v.checkScope(ctx, w) == nil && (within == nil || within(w))
 		})
 		if err != nil {
 			return nil, err
@@ -188,6 +215,12 @@ func desktopScopeCode(err error, fallback string) string {
 		return "STALE_ELEMENT"
 	case errors.Is(err, errOutsideScopedWindow), errors.Is(err, errOutsideDisplay):
 		return "TARGET_OUTSIDE_WINDOW"
+	case errors.Is(err, computer.ErrCaptureInvalid):
+		return "CAPTURE_INVALID"
+	case errors.Is(err, computer.ErrConsentRequired):
+		return "CONSENT_REQUIRED"
+	case errors.Is(err, computer.ErrProtectedSurface):
+		return "PROTECTED_SURFACE"
 	case errors.Is(err, computer.ErrUnavailable):
 		return "UNAVAILABLE"
 	case errors.Is(err, computer.ErrAppAmbiguous):

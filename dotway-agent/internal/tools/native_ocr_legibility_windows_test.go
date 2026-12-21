@@ -494,7 +494,7 @@ func nativeOCRExcelFrame(t *testing.T) {
 	}
 	v := &visionRuntime{backend: computer.New(), scopes: deviceGrant{}}
 	v.calls = make(chan struct{}, 1)
-	v.watches = make(map[desktopActor]desktopWatch)
+	v.watches = make(map[desktopActor]*desktopWatch)
 	raw, err := v.desktopUse(t.Context(), map[string]any{"contract": 2,
 		"actions": []any{map[string]any{"type": "verify", "condition": map[string]any{"window_in_scope": true}}},
 		"observe": map[string]any{"mode": "window", "max_edge": ocrObservationEdge, "format": "jpeg"}})

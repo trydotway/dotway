@@ -5,12 +5,12 @@ import (
 	"encoding/base64"
 	"image"
 	"image/color"
-	"image/jpeg"
 	"slices"
 	"testing"
 	"time"
 
 	"dotway.dev/agent/internal/computer"
+	xwebp "golang.org/x/image/webp"
 )
 
 func TestDesktopImageCoordinatesStayInsideFractionalScreenBounds(t *testing.T) {
@@ -55,30 +55,30 @@ func largeSyntheticDesktopCapture() (*visionRuntime, map[string]any) {
 	return v, v2Args(map[string]any{"type": "observe", "mode": "window"})
 }
 
-func TestDesktopScopedSyntheticJPEGObservationBudget(t *testing.T) {
+func TestDesktopScopedSyntheticWebPObservationBudget(t *testing.T) {
 	v, args := largeSyntheticDesktopCapture()
 	response, state, _ := runV2(t, v, args)
-	if state["status"] != "ready" || state["image_width"] != 1000 || state["image_height"] != 563 ||
+	if state["status"] != "ready" || state["image_width"] != 1280 || state["image_height"] != 720 ||
 		state["effect_dispatched"] != false {
 		t.Fatalf("unexpected observation: %#v", state)
 	}
 	block := response["content"].([]any)[0].(map[string]any)
-	if block["type"] != "image" || block["mimeType"] != "image/jpeg" {
-		t.Fatalf("expected a JPEG observation (type=%v, mime=%v)", block["type"], block["mimeType"])
+	if block["type"] != "image" || block["mimeType"] != "image/webp" {
+		t.Fatalf("expected a WebP observation (type=%v, mime=%v)", block["type"], block["mimeType"])
 	}
 	encoded, err := base64.StdEncoding.DecodeString(block["data"].(string))
 	if err != nil {
 		t.Fatal(err)
 	}
-	const budget = 120_000 // FR-084 default 1000 px frame
+	const budget = 120_000
 	if len(encoded) == 0 || len(encoded) > budget {
-		t.Fatalf("JPEG size = %d bytes, want 1–%d", len(encoded), budget)
+		t.Fatalf("WebP size = %d bytes, want 1–%d", len(encoded), budget)
 	}
-	frame, err := jpeg.DecodeConfig(bytes.NewReader(encoded))
-	if err != nil || frame.Width != 1000 || frame.Height != 563 {
-		t.Fatalf("invalid JPEG dimensions %d×%d: %v", frame.Width, frame.Height, err)
+	frame, err := xwebp.DecodeConfig(bytes.NewReader(encoded))
+	if err != nil || frame.Width != 1280 || frame.Height != 720 {
+		t.Fatalf("invalid WebP dimensions %d×%d: %v", frame.Width, frame.Height, err)
 	}
-	t.Logf("synthetic window JPEG: %d×%d, %d bytes", frame.Width, frame.Height, len(encoded))
+	t.Logf("synthetic window WebP: %d×%d, %d bytes", frame.Width, frame.Height, len(encoded))
 }
 
 func BenchmarkDesktopScopedSyntheticCaptureEncode(b *testing.B) {
@@ -137,4 +137,26 @@ func BenchmarkDesktopScopedSyntheticActionSettle(b *testing.B) {
 	slices.Sort(samples)
 	b.ReportMetric(float64(samples[(len(samples)-1)/2])/float64(time.Millisecond), "p50-ms")
 	b.ReportMetric(float64(samples[(95*len(samples)+99)/100-1])/float64(time.Millisecond), "p95-ms")
+}
+
+// Match the declared byte budget against the actual wire image, including
+// JPEG/PNG lengths requiring one or two Base64 padding characters.
+func TestDesktopUseV2ImageByteCountMatchesWirePayload(t *testing.T) {
+	for _, format := range []string{"jpeg", "png"} {
+		for width := 128; width <= 136; width++ {
+			v, f, g := newScopedFixture()
+			g.granted[f.window.ScopeID] = true
+			args := v2Args(map[string]any{"type": "observe", "mode": "region", "region": map[string]any{"x": 40, "y": 30, "width": width, "height": 91}, "format": format, "max_edge": 256})
+			response, state, _ := runV2(t, v, args)
+			block := response["content"].([]any)[0].(map[string]any)
+			raw, err := base64.StdEncoding.DecodeString(block["data"].(string))
+			if err != nil {
+				t.Fatal(err)
+			}
+			obs := state["observation"].(map[string]any)
+			if got := obs["bytes"]; got != len(raw) {
+				t.Errorf("%s width=%d bytes=%v want actual payload=%d", format, width, got, len(raw))
+			}
+		}
+	}
 }

@@ -40,7 +40,7 @@ func (x11) Draw(ctx context.Context, points []image.Point) (result error) {
 	}
 	hold := requestedDragHold(ctx, 0)
 	defer func() {
-		_ = wait(context.WithoutCancel(ctx), hold)
+		_ = wait(ctx, hold)
 		if err := x.input(xproto.ButtonRelease, 1, image.Point{}); result == nil {
 			result = err
 		}

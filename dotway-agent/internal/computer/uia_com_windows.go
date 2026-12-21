@@ -71,10 +71,16 @@ type uiaObject struct {
 }
 
 func uiaHRESULT(operation string, status uintptr) error {
-	if int32(status) < 0 {
-		return fmt.Errorf("%w: UI Automation %s returned HRESULT 0x%08x", ErrUnavailable, operation, uint32(status))
+	if int32(status) >= 0 {
+		return nil
 	}
-	return nil
+	// UIA_E_ELEMENTNOTAVAILABLE. Dynamic browser accessibility trees replace
+	// nodes during ordinary navigation/playback. This is a stale object, not
+	// proof that password/scope/ownership checks passed.
+	if uint32(status) == 0x80040201 {
+		return fmt.Errorf("%w: UI Automation %s returned HRESULT 0x%08x", ErrSemanticStale, operation, uint32(status))
+	}
+	return fmt.Errorf("%w: UI Automation %s returned HRESULT 0x%08x", ErrUnavailable, operation, uint32(status))
 }
 
 func (o *uiaObject) release() {

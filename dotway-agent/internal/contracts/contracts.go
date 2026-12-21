@@ -22,8 +22,8 @@ type Tool struct {
 }
 
 type Golden struct {
-	Manifest map[string]any `json:"manifest"`
-	Tools    []Tool         `json:"tools"`
+	Manifest Manifest `json:"manifest"`
+	Tools    []Tool   `json:"tools"`
 }
 
 type Manifest struct {
@@ -92,13 +92,22 @@ func VerifyGolden() error {
 	if err != nil {
 		return err
 	}
+	return verifyGolden(g)
+}
+
+func verifyGolden(g Golden) error {
 	got, err := ComputeManifest(g.Tools)
 	if err != nil {
 		return err
 	}
-	want, _ := g.Manifest["digest"].(string)
-	if got.Digest != want {
-		return fmt.Errorf("golden digest mismatch: got %s want %s", got.Digest, want)
+	if got.Protocol != g.Manifest.Protocol {
+		return fmt.Errorf("embedded golden contract protocol mismatch: got %s want %s", got.Protocol, g.Manifest.Protocol)
+	}
+	if got.Count != g.Manifest.Count {
+		return fmt.Errorf("embedded golden contract count mismatch: got %d want %d", got.Count, g.Manifest.Count)
+	}
+	if got.Digest != g.Manifest.Digest {
+		return fmt.Errorf("embedded golden contract digest mismatch: got %s want %s", got.Digest, g.Manifest.Digest)
 	}
 	return nil
 }

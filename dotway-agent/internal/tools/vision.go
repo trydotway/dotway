@@ -1,19 +1,16 @@
 package tools
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
-	"image/png"
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -28,9 +25,15 @@ type desktopFrame struct {
 	capturedAt    time.Time
 	epoch         uint64
 	width, height int
+	bytes         int
 	mime          string
 	mode          string
+	profile       string
+	codec         *desktopCodecSelection
 	space         *coordinateSpace
+	health        *pixelHealth
+	binding       desktopObservationBinding
+	bound         bool
 }
 
 type desktopActor struct {
@@ -38,21 +41,42 @@ type desktopActor struct {
 	actor  string
 }
 
+type desktopObservationBinding struct {
+	owner      desktopActor
+	revision   int64
+	generation uint64
+	session    <-chan struct{}
+}
+
 type desktopWatch struct {
 	interval time.Duration
 	lastPoll time.Time
+	cancel   context.CancelFunc
+	frame    *desktopFrame
+	options  screenCaptureOptions
+	binding  desktopObservationBinding
+	bound    bool
 }
 
 type visionRuntime struct {
+	standby       standbyPool
+	blocked       func() bool
 	backend       computer.Backend
+	indicator     computer.ControlIndicator
 	scopes        desktopGrants
 	legacyDesktop bool
 	calls         chan struct{}
+	localStop     func()
+	stateRevision func() int64
 	epoch         uint64 // Local input generation; it does not track external user or application changes.
 
+	captureOnce sync.Once
+	captureSlot chan struct{}
+
+	watchMu    sync.Mutex
 	frameOwner desktopActor
 	frame      *desktopFrame
-	watches    map[desktopActor]desktopWatch
+	watches    map[desktopActor]*desktopWatch
 	space      *spaceRecord // geometry of the latest contract-v2 observation
 	semantic   *semanticBatch
 }
@@ -81,16 +105,21 @@ func registerVision(r *engine.Registry, ctx context.Context, _ string) {
 		}
 	}
 	_ = registerVisionRuntime(r, &visionRuntime{
-		backend: computer.New(), scopes: deviceGrant{}, legacyDesktop: legacy,
+		backend: computer.New(), scopes: deviceGrant{}, legacyDesktop: legacy, blocked: computerUseBlocked,
 	})
 }
 
-// computerUseBlocked is the local kill switch. Permission to use the desktop
-// comes only from the owner's device-level switch in the Dotway Portal; this
-// device can still refuse it.
+// computerUseBlocked is the local mirror/fence for the one per-device
+// Computer Use state. Before migration, policy preserves the legacy block.
 func computerUseBlocked() bool {
-	manager, err := policy.Global()
-	return err == nil && manager.Config().ComputerUseBlocked
+	return !policy.ComputerUseEnabled()
+}
+
+func (v *visionRuntime) computerUseBlocked() bool {
+	if v != nil && v.blocked != nil {
+		return v.blocked()
+	}
+	return computerUseBlocked()
 }
 
 // computerUseShowShell is the local FR-045 policy: false (default) masks the
@@ -110,7 +139,13 @@ func registerVisionBackend(r *engine.Registry, backend computer.Backend) error {
 
 func registerVisionRuntime(r *engine.Registry, vision *visionRuntime) error {
 	vision.calls = make(chan struct{}, 1)
-	vision.watches = make(map[desktopActor]desktopWatch)
+	vision.watches = make(map[desktopActor]*desktopWatch)
+	if vision.indicator == nil {
+		vision.indicator, _ = vision.backend.(computer.ControlIndicator)
+	}
+	if vision.localStop == nil {
+		vision.localStop = persistComputerUseLocalStop
+	}
 	handlers := map[string]engine.Handler{
 		"screen.capture":           vision.screenCapture,
 		"screen.capture_region":    vision.screenCaptureRegion,
@@ -130,28 +165,167 @@ func registerVisionRuntime(r *engine.Registry, vision *visionRuntime) error {
 	for name, handler := range handlers {
 		// Capabilities only reports state, so it explains a missing grant
 		// instead of failing; every other desktop tool needs the grant.
-		if err := r.Register(name, vision.guard(handler, name != "desktop.capabilities")); err != nil {
+		if err := r.Register(name, vision.guard(handler, name, name != "desktop.capabilities")); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (v *visionRuntime) guard(handler engine.Handler, needsGrant bool) engine.Handler {
+func persistComputerUseLocalStop() {
+	_, _ = policy.SetLocalComputerUseState(false, "local_stop")
+	if manager, err := policy.Global(); err == nil {
+		manager.Audit(policy.DesktopModeEvent, "refused", map[string]any{"reason": "local_stop"})
+	}
+}
+
+func desktopControlMode(name string, args map[string]any) (computer.ControlMode, bool) {
+	switch name {
+	case "screen.capture", "screen.capture_region", "screen.get_latest", "screen.watch_changes",
+		"desktop.find_elements", "desktop.read_value", "desktop.read_clipboard":
+		return computer.ControlObserving, true
+	case "desktop.click", "desktop.type", "desktop.write_clipboard":
+		return computer.ControlControlling, true
+	case "desktop.use":
+		raw, ok := args["actions"].([]any)
+		if !ok || len(raw) == 0 {
+			return "", false
+		}
+		mode := computer.ControlObserving
+		for _, item := range raw {
+			action, ok := item.(map[string]any)
+			if !ok {
+				return "", false
+			}
+			kind, _ := action["type"].(string)
+			if v2Mutating[kind] || kind == "draw" {
+				mode = computer.ControlControlling
+			}
+		}
+		return mode, true
+	default:
+		return "", false
+	}
+}
+
+func localStopResult(result any) (any, bool) {
+	m, ok := result.(map[string]any)
+	if !ok || m == nil {
+		return result, false
+	}
+	m["isError"] = true
+	state, _ := m["structuredContent"].(map[string]any)
+	if state == nil {
+		state = map[string]any{}
+		m["structuredContent"] = state
+	}
+	state["status"] = "stopped"
+	state["code"] = "LOCAL_STOP"
+	state["retryable"] = false
+	content, _ := m["content"].([]any)
+	content = append(content, map[string]any{"type": "text", "text": computer.ErrLocalStop.Error()})
+	m["content"] = content
+	return m, true
+}
+
+func (v *visionRuntime) withControlIndicator(ctx context.Context, name string, args map[string]any, handler engine.Handler) (any, error) {
+	mode, active := desktopControlMode(name, args)
+	if !active || v.indicator == nil {
+		return handler(ctx, args)
+	}
+	// Do not flash or create an inaccessible overlay for a locked, detached or
+	// otherwise unavailable desktop. The native preflight is read-only.
+	if err := v.backend.CheckCaptureSession(ctx); err != nil {
+		v.revokePresentation()
+		return nil, err
+	}
+	key := v.presentationKey(ctx)
+	lease, err := v.beginPresentation(ctx, key, mode)
+	if err != nil {
+		return nil, fmt.Errorf("%w: Dotway Agent indicator could not be shown", errors.Join(computer.ErrUnavailable, err))
+	}
+	controlled, cancel := context.WithCancelCause(ctx)
+	defer cancel(context.Canceled)
+	released := false
+	defer func() {
+		if !released {
+			_ = lease.Close()
+		}
+	}()
+	stop := func() {
+		cancel(computer.ErrLocalStop)
+		// Persist the local authorization fence before any retained pixels can
+		// become eligible again. Watch zeroization follows immediately; both
+		// happen before any WAN acknowledgement.
+		if v.localStop != nil {
+			v.localStop()
+		}
+		v.stopAllWatches()
+	}
+	finished := make(chan struct{})
+	joined := make(chan struct{})
+	go func() {
+		defer close(joined)
+		select {
+		case <-lease.Stopped():
+			stop()
+		case <-finished:
+		case <-controlled.Done():
+		}
+	}()
+	var result any
+	var callErr error
+	if !signalled(lease.Stopped()) && controlled.Err() == nil {
+		result, callErr = handler(controlled, args)
+	} else {
+		callErr = controlled.Err()
+	}
+	close(finished)
+	<-joined
+	cause := context.Cause(controlled)
+	cancel(context.Canceled)
+	payload, _ := result.(map[string]any)
+	var closeErr error
+	if callErr == nil && cause == nil && payload["isError"] != true && !signalled(lease.Stopped()) && v.parkPresentation(ctx, key, lease, mode) {
+		released = true
+	} else {
+		closeErr = lease.Close()
+		released = true
+		if signalled(lease.Stopped()) && !errors.Is(cause, computer.ErrLocalStop) {
+			stop()
+			cause = computer.ErrLocalStop
+		}
+	}
+	if errors.Is(cause, computer.ErrLocalStop) {
+		if projected, ok := localStopResult(result); ok {
+			return projected, errors.Join(callErr, closeErr)
+		}
+		return nil, errors.Join(computer.ErrLocalStop, callErr, closeErr)
+	}
+	return result, errors.Join(callErr, closeErr)
+}
+
+func (v *visionRuntime) guard(handler engine.Handler, name string, needsGrant bool) engine.Handler {
 	return func(ctx context.Context, args map[string]any) (any, error) {
 		if v.backend == nil {
 			return nil, fmt.Errorf("%w: no native computer-use adapter for this platform", computer.ErrUnavailable)
 		}
-		if needsGrant && computerUseBlocked() {
-			return nil, fmt.Errorf("%w: Computer Use is turned off locally on this device (`dotway-agent computer-use enable` turns it back on)", computer.ErrUnavailable)
+		blocked := v.computerUseBlocked()
+		if !computerUseGranted(ctx) || blocked {
+			v.revokePresentation()
+		}
+		if needsGrant && blocked {
+			return nil, fmt.Errorf("%w: Computer Use is off for this device; the owner must re-enable it in the Dotway Portal or Desktop App", computer.ErrUnavailable)
 		}
 		if needsGrant && !computerUseGranted(ctx) {
 			return nil, computer.ErrComputerUseDisabled
 		}
 		if _, ok := desktopScope(ctx); !ok {
+			v.revokePresentation()
 			return nil, errors.New("remote desktop calls require a verified actor")
 		}
 		if _, err := policy.Global(); err != nil {
+			v.revokePresentation()
 			return nil, errors.New("desktop policy is unavailable")
 		}
 		// Serialize desktop work. In particular, concurrent input cannot
@@ -165,10 +339,13 @@ func (v *visionRuntime) guard(handler engine.Handler, needsGrant bool) engine.Ha
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if needsGrant && (v.computerUseBlocked() || !computerUseGranted(ctx)) {
+			return nil, computer.ErrComputerUseDisabled
+		}
 		// FR-045: the owner's local shell-surface policy applies to every
 		// scoped capture made for this call (default masked).
 		ctx = computer.WithShellSurfaces(ctx, computerUseShowShell())
-		return handler(ctx, args)
+		return v.withControlIndicator(ctx, name, args, handler)
 	}
 }
 
@@ -177,49 +354,142 @@ func desktopScope(ctx context.Context) (desktopActor, bool) {
 	return desktopActor{device: meta.DeviceID, actor: meta.Actor}, meta.DeviceID == "" || strings.TrimSpace(meta.Actor) != ""
 }
 
+type screenCaptureOptions struct {
+	format  string
+	maxEdge int
+	quality int
+	auto    desktopAutoPolicy
+}
+
+func parseScreenCaptureOptions(args map[string]any) (screenCaptureOptions, error) {
+	opts := screenCaptureOptions{format: "webp", maxEdge: 1280, quality: 75}
+	if args == nil {
+		return opts, nil
+	}
+	if raw, exists := args["format"]; exists {
+		format, ok := raw.(string)
+		if !ok || (format != "png" && format != "jpeg" && format != "webp" && format != "auto") {
+			return opts, errors.New("format must be auto, png, jpeg or webp")
+		}
+		opts.format = format
+	}
+	if _, exists := args["max_edge"]; exists {
+		maxEdge, err := desktopInteger(args, "max_edge")
+		if err != nil || maxEdge < 128 || maxEdge > 4096 {
+			return opts, errors.New("max_edge must be an integer from 128 to 4096")
+		}
+		opts.maxEdge = maxEdge
+	}
+	if _, exists := args["quality"]; exists {
+		quality, err := desktopInteger(args, "quality")
+		if err != nil || quality < 1 || quality > 100 {
+			return opts, errors.New("quality must be an integer from 1 to 100")
+		}
+		opts.quality = quality
+	}
+	var err error
+	if opts.auto, err = parseDesktopAutoPolicy(args, opts.format); err != nil {
+		return opts, err
+	}
+	return opts, nil
+}
+
 func (v *visionRuntime) capture(ctx context.Context, region *image.Rectangle) (*desktopFrame, error) {
+	return v.captureWithOptions(ctx, region, screenCaptureOptions{format: "png", quality: 80}, nil)
+}
+
+func (v *visionRuntime) captureWithOptions(ctx context.Context, region *image.Rectangle, opts screenCaptureOptions, previous *desktopFrame) (*desktopFrame, error) {
+	release, err := v.acquireCaptureSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return v.captureWithOptionsHeld(ctx, region, opts, previous)
+}
+
+func (v *visionRuntime) captureWithOptionsHeld(ctx context.Context, region *image.Rectangle, opts screenCaptureOptions, previous *desktopFrame) (*desktopFrame, error) {
 	capturedAt := time.Now()
-	scoped := v.scoped(ctx)
+	scoped := v.scoped(ctx) && !fullDisplayCapture(ctx)
 	var generation uint64
 	if scoped {
 		generation = v.scopes.Generation()
 	}
-	im, err := v.capturePixels(ctx, region, false)
+	var report computer.CaptureReport
+	im, err := v.capturePixels(computer.WithCaptureReport(ctx, &report), region, false)
 	if err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var pngBytes bytes.Buffer
-	if err := png.Encode(&pngBytes, im); err != nil {
-		return nil, err
+	if opts.format == "" {
+		opts.format = "png"
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if opts.quality <= 0 {
+		opts.quality = 75
 	}
-	payload := base64.StdEncoding.EncodeToString(pngBytes.Bytes())
-	sum := sha256.Sum256([]byte(payload))
 	bounds := im.Bounds()
-	frame := &desktopFrame{
-		data: payload, hash: hex.EncodeToString(sum[:8]), capturedAt: capturedAt, epoch: v.epoch,
-		width: bounds.Dx(), height: bounds.Dy(),
-	}
-	if region != nil {
-		frame.space = newCoordinateSpace(*region, frame.width, frame.height, v.epoch)
-	} else if desktop := v.virtualDesktopRect(ctx); !desktop.Empty() {
-		frame.space = newCoordinateSpace(desktop, frame.width, frame.height, v.epoch)
+	dw, dh := targetSize(bounds.Dx(), bounds.Dy(), opts.maxEdge)
+	if dw != bounds.Dx() || dh != bounds.Dy() {
+		im = resizeArea(im, dw, dh)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	selection, err := resolveDesktopCodec(im, opts.format, opts.quality, opts.auto)
+	if err != nil {
+		return nil, err
+	}
+	profile := selection.profileKey()
+	fingerprint := fingerprintDesktopImage(im)
+	health := newPixelHealth(report, im)
+	var space *coordinateSpace
+	if region != nil {
+		space = newCoordinateSpace(*region, dw, dh, v.epoch)
+	} else if desktop := v.virtualDesktopRect(ctx); !desktop.Empty() {
+		space = newCoordinateSpace(desktop, dw, dh, v.epoch)
+	}
+	if previous != nil && previous.hash == fingerprint && previous.width == dw && previous.height == dh &&
+		previous.profile == profile {
+		frame := *previous
+		frame.capturedAt = capturedAt
+		frame.epoch = v.epoch
+		frame.health = health
+		frame.space = space
+		return &frame, nil
+	}
+	raw, mime, err := encodeDesktopImageResolved(ctx, im, selection, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	payload := base64.StdEncoding.EncodeToString(raw)
+	frame := &desktopFrame{
+		data: payload, hash: fingerprint, capturedAt: capturedAt, epoch: v.epoch,
+		width: dw, height: dh, bytes: len(raw), mime: mime, profile: profile, codec: selection, health: health, space: space,
 	}
 	if scoped && generation != v.scopes.Generation() {
 		return nil, computer.ErrScopeDenied
 	}
 	if owner, ok := desktopScope(ctx); !scoped && region == nil && ok {
+		v.watchMu.Lock()
 		v.frame, v.frameOwner = frame, owner
+		v.watchMu.Unlock()
 	}
 	return frame, nil
+}
+
+func mimeForDesktopFormat(format string) string {
+	switch format {
+	case "webp":
+		return "image/webp"
+	case "jpeg":
+		return "image/jpeg"
+	default:
+		return "image/png"
+	}
 }
 
 func desktopImageResult(frame *desktopFrame, source string) map[string]any {
@@ -231,9 +501,24 @@ func desktopImageResult(frame *desktopFrame, source string) map[string]any {
 	if frame.space != nil {
 		result["coordinate_space"] = frame.space.toMap()
 	}
+	if frame.health != nil {
+		result["pixel_health"] = frame.health.toMap()
+	}
 	mime := frame.mime
 	if mime == "" {
 		mime = "image/png"
+	}
+	// Preserve the frozen desktop_use v1 structured response. Standalone
+	// screenshot tools expose payload metadata so callers can budget vision
+	// bytes without decoding the image.
+	if source != "desktop-use" {
+		result["mime"] = mime
+		result["bytes"] = frame.bytes
+		result["image_width"] = frame.width
+		result["image_height"] = frame.height
+	}
+	if selection := frame.codec.toMap(); selection != nil {
+		result["codec_selection"] = selection
 	}
 	metadata, _ := json.Marshal(result)
 	return map[string]any{
@@ -266,12 +551,17 @@ func (v *visionRuntime) virtualDesktopRect(ctx context.Context) image.Rectangle 
 	return desktop
 }
 
-func (v *visionRuntime) screenCapture(ctx context.Context, _ map[string]any) (any, error) {
-	frame, err := v.capture(ctx, nil)
+func (v *visionRuntime) screenCapture(ctx context.Context, args map[string]any) (any, error) {
+	opts, err := parseScreenCaptureOptions(args)
 	if err != nil {
 		return nil, err
 	}
-	return desktopImageResult(frame, "fresh"), nil
+	ctx = withFullDisplayCapture(ctx)
+	frame, err := v.captureWithOptions(ctx, nil, opts, nil)
+	if err != nil {
+		return nil, err
+	}
+	return desktopImageResult(frame, "fresh-full"), nil
 }
 
 func desktopInteger(args map[string]any, key string) (int, error) {
@@ -319,8 +609,12 @@ func (v *visionRuntime) screenCaptureRegion(ctx context.Context, args map[string
 		int64(point.X)+int64(w) > math.MaxInt32 || int64(point.Y)+int64(h) > math.MaxInt32 {
 		return nil, errors.New("capture region is outside supported size")
 	}
+	opts, err := parseScreenCaptureOptions(args)
+	if err != nil {
+		return nil, err
+	}
 	rect := image.Rectangle{Min: point, Max: point.Add(image.Pt(w, h))}
-	frame, err := v.capture(ctx, &rect)
+	frame, err := v.captureWithOptions(ctx, &rect, opts, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -329,42 +623,327 @@ func (v *visionRuntime) screenCaptureRegion(ctx context.Context, args map[string
 
 const (
 	maxDesktopCacheAge  = 30 * time.Second
-	maxDesktopWatchIdle = 30 * time.Minute
+	maxDesktopWatchIdle = 30 * time.Second
 	maxDesktopWatches   = 32
+	watchStatePoll      = 150 * time.Millisecond
 )
 
-func (v *visionRuntime) screenGetLatest(ctx context.Context, args map[string]any) (any, error) {
-	if v.scoped(ctx) {
-		return v.screenCapture(ctx, args)
+func (v *visionRuntime) stopAllWatches() {
+	v.watchMu.Lock()
+	defer v.watchMu.Unlock()
+	for actor, watch := range v.watches {
+		if watch != nil && watch.cancel != nil {
+			watch.cancel()
+		}
+		delete(v.watches, actor)
 	}
+	v.frame = nil
+	v.frameOwner = desktopActor{}
+}
+
+func (v *visionRuntime) stopWatch(owner desktopActor) {
+	v.stopWatchIf(owner, nil)
+}
+
+func (v *visionRuntime) stopWatchIf(owner desktopActor, expected *desktopWatch) {
+	v.watchMu.Lock()
+	defer v.watchMu.Unlock()
+	watch := v.watches[owner]
+	if expected != nil && watch != expected {
+		return
+	}
+	if watch != nil && watch.cancel != nil {
+		watch.cancel()
+	}
+	delete(v.watches, owner)
+	if v.frameOwner == owner {
+		v.frame = nil
+		v.frameOwner = desktopActor{}
+	}
+}
+
+func currentComputerUseRevision() int64 {
+	state, ok, err := policy.ReadComputerUseState()
+	if err != nil || !ok {
+		return 0
+	}
+	return state.Revision
+}
+
+func (v *visionRuntime) computerUseRevision() int64 {
+	if v != nil && v.stateRevision != nil {
+		return v.stateRevision()
+	}
+	return currentComputerUseRevision()
+}
+
+var errDesktopObservationAuthorizationChanged = errors.New("desktop observation authorization changed; discard cached pixels and retry with current state")
+
+func (v *visionRuntime) captureCoordinator() chan struct{} {
+	v.captureOnce.Do(func() {
+		v.captureSlot = make(chan struct{}, 1)
+	})
+	return v.captureSlot
+}
+
+func (v *visionRuntime) acquireCaptureSlot(ctx context.Context) (func(), error) {
+	slot := v.captureCoordinator()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	}
+}
+
+func (v *visionRuntime) tryAcquireCaptureSlot() (func(), bool) {
+	slot := v.captureCoordinator()
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, true
+	default:
+		return nil, false
+	}
+}
+
+func (v *visionRuntime) observationBinding(ctx context.Context) (desktopObservationBinding, bool, error) {
+	meta := engine.ExecutionMetaFromContext(ctx)
+	tracked := meta.DeviceID != "" || meta.Actor != "" || meta.SessionDone != nil || meta.ComputerUse
+	if !tracked {
+		return desktopObservationBinding{}, false, nil
+	}
+	owner := desktopActor{device: meta.DeviceID, actor: strings.TrimSpace(meta.Actor)}
+	if owner.device == "" || owner.actor == "" {
+		return desktopObservationBinding{}, true, errors.New("desktop observation requires a verified actor and device")
+	}
+	if meta.SessionDone == nil {
+		return desktopObservationBinding{}, true, errors.New("retained desktop observation requires a current session lease")
+	}
+	if v.computerUseBlocked() || !meta.ComputerUse {
+		return desktopObservationBinding{}, true, computer.ErrComputerUseDisabled
+	}
+	if meta.SessionDone != nil && signalled(meta.SessionDone) {
+		return desktopObservationBinding{}, true, computer.ErrComputerUseDisabled
+	}
+	var generation uint64
+	if v.scopes != nil {
+		generation = v.scopes.Generation()
+	}
+	return desktopObservationBinding{
+		owner: owner, revision: v.computerUseRevision(), generation: generation, session: meta.SessionDone,
+	}, true, nil
+}
+
+func sameObservationBinding(a, b desktopObservationBinding) bool {
+	return a.owner == b.owner && a.revision == b.revision && a.generation == b.generation && a.session == b.session
+}
+
+func (v *visionRuntime) observationBindingCurrent(ctx context.Context, want desktopObservationBinding, wantBound bool) error {
+	got, gotBound, err := v.observationBinding(ctx)
+	if err != nil {
+		return err
+	}
+	if gotBound != wantBound || wantBound && !sameObservationBinding(got, want) {
+		return errDesktopObservationAuthorizationChanged
+	}
+	return nil
+}
+
+func bindDesktopFrame(frame *desktopFrame, binding desktopObservationBinding, bound bool) *desktopFrame {
+	if frame == nil {
+		return nil
+	}
+	frame.binding, frame.bound = binding, bound
+	return frame
+}
+
+func (v *visionRuntime) screenGetLatest(ctx context.Context, args map[string]any) (any, error) {
 	owner, ok := desktopScope(ctx)
 	if !ok {
 		return v.screenCapture(ctx, args)
 	}
-	frame := v.frame
+	release, err := v.acquireCaptureSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	// Re-evaluate authorization only after entering the shared capture
+	// coordinator. If a watcher capture was in flight, get_latest waits for it,
+	// then observes the frame/state it actually produced instead of queueing a
+	// second overlapping capture based on a stale pre-wait snapshot.
+	binding, bound, err := v.observationBinding(ctx)
+	if err != nil {
+		v.stopWatch(owner)
+		return nil, err
+	}
+	if err := v.backend.CheckCaptureSession(ctx); err != nil {
+		v.stopWatch(owner)
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	now := time.Now()
-	cacheAge := maxDesktopCacheAge
-	if watch, watching := v.watches[owner]; watching {
-		if now.Sub(watch.lastPoll) >= maxDesktopWatchIdle {
-			delete(v.watches, owner)
-		} else {
-			cacheAge = watch.interval
-			watch.lastPoll = now
-			v.watches[owner] = watch
+	v.watchMu.Lock()
+	watch := v.watches[owner]
+	if watch != nil && (watch.bound != bound || bound && !sameObservationBinding(watch.binding, binding)) {
+		if watch.cancel != nil {
+			watch.cancel()
+		}
+		delete(v.watches, owner)
+		if v.frameOwner == owner {
+			v.frame, v.frameOwner = nil, desktopActor{}
+		}
+		watch = nil
+	}
+	if watch != nil {
+		watch.lastPoll = now
+	}
+	var frame *desktopFrame
+	maxAge := maxDesktopCacheAge
+	source := "cache"
+	if watch != nil && watch.frame != nil {
+		copyFrame := *watch.frame
+		frame = &copyFrame
+		maxAge = watch.interval + 500*time.Millisecond
+		source = "watch"
+	} else if v.frame != nil && v.frameOwner == owner {
+		copyFrame := *v.frame
+		frame = &copyFrame
+	}
+	if frame != nil && (frame.bound != bound || bound && !sameObservationBinding(frame.binding, binding)) {
+		frame = nil
+		if v.frameOwner == owner {
+			v.frame, v.frameOwner = nil, desktopActor{}
 		}
 	}
-	hit := frame != nil && owner == v.frameOwner && now.Sub(frame.capturedAt) < cacheAge
-	if hit {
-		if err := v.backend.CheckCaptureSession(ctx); err != nil {
-			v.frame = nil
+	v.watchMu.Unlock()
+
+	if frame != nil && now.Sub(frame.capturedAt) <= maxAge {
+		if err := v.observationBindingCurrent(ctx, binding, bound); err != nil {
+			v.stopWatch(owner)
 			return nil, err
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return desktopImageResult(frame, "cache"), nil
+		return desktopImageResult(frame, source), nil
 	}
-	return v.screenCapture(ctx, args)
+
+	if watch != nil {
+		captureCtx := withFullDisplayCapture(ctx)
+		fresh, err := v.captureWithOptionsHeld(captureCtx, nil, watch.options, frame)
+		if err != nil {
+			v.stopWatch(owner)
+			return nil, err
+		}
+		if err := v.observationBindingCurrent(ctx, binding, bound); err != nil {
+			v.stopWatch(owner)
+			return nil, err
+		}
+		bindDesktopFrame(fresh, binding, bound)
+		v.watchMu.Lock()
+		if v.watches[owner] != watch || watch.bound != bound || bound && !sameObservationBinding(watch.binding, binding) {
+			v.watchMu.Unlock()
+			v.stopWatch(owner)
+			return nil, errDesktopObservationAuthorizationChanged
+		}
+		watch.frame = fresh
+		watch.lastPoll = time.Now()
+		v.frame, v.frameOwner = fresh, owner
+		v.watchMu.Unlock()
+		return desktopImageResult(fresh, "fresh-watch"), nil
+	}
+
+	opts, err := parseScreenCaptureOptions(args)
+	if err != nil {
+		return nil, err
+	}
+	captureCtx := withFullDisplayCapture(ctx)
+	fresh, err := v.captureWithOptionsHeld(captureCtx, nil, opts, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := v.observationBindingCurrent(ctx, binding, bound); err != nil {
+		return nil, err
+	}
+	bindDesktopFrame(fresh, binding, bound)
+	v.watchMu.Lock()
+	v.frame, v.frameOwner = fresh, owner
+	v.watchMu.Unlock()
+	return desktopImageResult(fresh, "fresh-full"), nil
+}
+
+func (v *visionRuntime) runDesktopWatch(ctx context.Context, owner desktopActor, watch *desktopWatch, meta engine.ExecutionMeta) {
+	captureTicker := time.NewTicker(watch.interval)
+	stateTicker := time.NewTicker(watchStatePoll)
+	defer captureTicker.Stop()
+	defer stateTicker.Stop()
+	defer v.stopWatchIf(owner, watch)
+	captureCtx := engine.WithExecutionMeta(ctx, meta)
+	captureCtx = withFullDisplayCapture(captureCtx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-meta.SessionDone:
+			return
+		case <-stateTicker.C:
+			if err := v.observationBindingCurrent(captureCtx, watch.binding, watch.bound); err != nil {
+				return
+			}
+			v.watchMu.Lock()
+			idle := time.Since(watch.lastPoll) >= maxDesktopWatchIdle
+			current := v.watches[owner] == watch
+			v.watchMu.Unlock()
+			if !current || idle {
+				return
+			}
+		case <-captureTicker.C:
+			// Watch ticks are opportunistic. If another desktop operation or
+			// capture already owns the coordinator, skip this tick instead of
+			// queueing work; the next ticker event observes the newest state.
+			select {
+			case <-ctx.Done():
+				return
+			case v.calls <- struct{}{}:
+			default:
+				continue
+			}
+			if err := v.observationBindingCurrent(captureCtx, watch.binding, watch.bound); err != nil {
+				<-v.calls
+				return
+			}
+			v.watchMu.Lock()
+			previous := watch.frame
+			current := v.watches[owner] == watch
+			v.watchMu.Unlock()
+			if !current {
+				<-v.calls
+				return
+			}
+			releaseCapture, acquired := v.tryAcquireCaptureSlot()
+			if !acquired {
+				<-v.calls
+				continue
+			}
+			frame, err := v.captureWithOptionsHeld(captureCtx, nil, watch.options, previous)
+			releaseCapture()
+			<-v.calls
+			if err != nil {
+				return
+			}
+			if err := v.observationBindingCurrent(captureCtx, watch.binding, watch.bound); err != nil {
+				return
+			}
+			bindDesktopFrame(frame, watch.binding, watch.bound)
+			v.watchMu.Lock()
+			if v.watches[owner] == watch {
+				watch.frame = frame
+				v.frame, v.frameOwner = frame, owner
+			}
+			v.watchMu.Unlock()
+		}
+	}
 }
 
 func (v *visionRuntime) screenWatchChanges(ctx context.Context, args map[string]any) (any, error) {
@@ -376,29 +955,86 @@ func (v *visionRuntime) screenWatchChanges(ctx context.Context, args map[string]
 			return nil, errors.New("enabled must be a boolean")
 		}
 	}
-	interval := max(400, min(intArg(args, "interval_ms", 800), 5000))
+	interval := max(400, min(intArg(args, "interval_ms", 3000), 5000))
 	owner, ok := desktopScope(ctx)
 	if !ok {
 		return nil, errors.New("desktop monitoring requires a verified actor")
 	}
 	if !enabled {
-		delete(v.watches, owner)
+		v.stopWatch(owner)
 		return desktopResult("Desktop change watcher disabled", map[string]any{"enabled": false, "interval_ms": nil}), nil
 	}
 	if err := v.backend.CheckCaptureSession(ctx); err != nil {
 		return nil, err
 	}
+	binding, bound, err := v.observationBinding(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !bound {
+		return nil, errors.New("desktop monitoring requires a current Computer Use grant")
+	}
+	opts, err := parseScreenCaptureOptions(args)
+	if err != nil {
+		return nil, err
+	}
+	meta := engine.ExecutionMetaFromContext(ctx)
 	now := time.Now()
-	for actor, watch := range v.watches {
-		if now.Sub(watch.lastPoll) >= maxDesktopWatchIdle {
+	watchCtx, cancel := context.WithCancel(context.Background())
+	if meta.SessionDone != nil {
+		// The watcher listens to SessionDone separately; keep a cancellable
+		// context free of request deadlines.
+	}
+	watch := &desktopWatch{
+		interval: time.Duration(interval) * time.Millisecond, lastPoll: now,
+		cancel: cancel, options: opts, binding: binding, bound: bound,
+	}
+	v.watchMu.Lock()
+	for actor, existing := range v.watches {
+		if existing != nil && now.Sub(existing.lastPoll) >= maxDesktopWatchIdle {
+			if existing.cancel != nil {
+				existing.cancel()
+			}
 			delete(v.watches, actor)
 		}
 	}
+	if previous := v.watches[owner]; previous != nil && previous.cancel != nil {
+		previous.cancel()
+	}
 	if _, exists := v.watches[owner]; !exists && len(v.watches) >= maxDesktopWatches {
+		v.watchMu.Unlock()
+		cancel()
 		return nil, errors.New("desktop watch limit reached")
 	}
-	v.watches[owner] = desktopWatch{interval: time.Duration(interval) * time.Millisecond, lastPoll: now}
-	return desktopResult("Desktop change watcher enabled for screen.get_latest polling", map[string]any{"enabled": true, "interval_ms": interval}), nil
+	v.watches[owner] = watch
+	v.watchMu.Unlock()
+
+	captureCtx := engine.WithExecutionMeta(ctx, meta)
+	captureCtx = withFullDisplayCapture(captureCtx)
+	frame, err := v.captureWithOptions(captureCtx, nil, opts, nil)
+	if err != nil {
+		v.stopWatch(owner)
+		return nil, err
+	}
+	if err := v.observationBindingCurrent(captureCtx, binding, bound); err != nil {
+		v.stopWatch(owner)
+		return nil, err
+	}
+	bindDesktopFrame(frame, binding, bound)
+	v.watchMu.Lock()
+	if v.watches[owner] != watch || watch.bound != bound || !sameObservationBinding(watch.binding, binding) {
+		v.watchMu.Unlock()
+		v.stopWatch(owner)
+		return nil, errDesktopObservationAuthorizationChanged
+	}
+	watch.frame = frame
+	v.frame, v.frameOwner = frame, owner
+	v.watchMu.Unlock()
+	go v.runDesktopWatch(watchCtx, owner, watch, meta)
+	return desktopResult("Desktop change watcher enabled with bounded periodic capture", map[string]any{
+		"enabled": true, "interval_ms": interval, "format": opts.format,
+		"max_edge": opts.maxEdge, "quality": opts.quality, "frame_hash": frame.hash,
+	}), nil
 }
 
 func desktopResult(text string, metadata any) map[string]any {
@@ -444,7 +1080,14 @@ func (v *visionRuntime) screenGetDisplays(ctx context.Context, _ map[string]any)
 // invalidateFrame is called before input dispatch, including input that may fail
 // after partially reaching the OS. All callers hold the vision guard.
 func (v *visionRuntime) invalidateFrame() {
+	v.watchMu.Lock()
 	v.frame = nil
+	for _, watch := range v.watches {
+		if watch != nil {
+			watch.frame = nil
+		}
+	}
+	v.watchMu.Unlock()
 	v.epoch++
 }
 
@@ -483,11 +1126,17 @@ func (v *visionRuntime) desktopType(ctx context.Context, args map[string]any) (a
 	if err != nil {
 		return nil, err
 	}
+	target, targetErr := v.backend.ActiveWindow(ctx)
 	v.invalidateFrame()
 	if err := v.backend.Type(ctx, value, time.Duration(interval)*time.Millisecond); err != nil {
 		return nil, err
 	}
-	return desktopResult("Text entered", map[string]any{"characters": count, "interval_ms": interval, "state_epoch": v.epoch}), nil
+	state := map[string]any{"characters": count, "interval_ms": interval, "state_epoch": v.epoch}
+	if targetErr == nil && windowsConsole(target.ProcessName) {
+		state["text_delivery"] = "unverified"
+		return desktopResult("Text dispatched to a console, acceptance unverified. Read the prompt before continuing and do not retype.", state), nil
+	}
+	return desktopResult("Text entered", state), nil
 }
 
 func (v *visionRuntime) readDesktopClipboard(ctx context.Context, _ map[string]any) (any, error) {

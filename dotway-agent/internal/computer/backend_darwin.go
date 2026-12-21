@@ -33,52 +33,53 @@ type cgRect struct {
 }
 
 type quartzAPI struct {
-	consoleUser      func(uintptr, *uint32, *uint32) uintptr
-	retain           func(uintptr) uintptr
-	release          func(uintptr)
-	cfHash           func(uintptr) uintptr
-	cfTypeID         func(uintptr) uintptr
-	stringTypeID     func() uintptr
-	numberTypeID     func() uintptr
-	arrayCount       func(uintptr) int
-	arrayValue       func(uintptr, int) uintptr
-	arrayCreate      func(uintptr, *uintptr, int, uintptr) uintptr
-	dictValue        func(uintptr, uintptr) uintptr
-	numberCreate     func(uintptr, int, unsafe.Pointer) uintptr
-	numberValue      func(uintptr, int, unsafe.Pointer) bool
-	makeString       func(uintptr, *byte, int, uint32, bool) uintptr
-	stringLength     func(uintptr) int
-	getString        func(uintptr, *byte, int, uint32) bool
-	screenAccess     func() bool
-	postAccess       func() bool
-	axTrusted        func() bool
-	activeDisplays   func(uint32, *uint32, *uint32) int32
-	mainDisplay      func() uint32
-	displayBounds    func(uint32) cgRect
-	captureWindow    func(cgRect, uint32, uint32, uint32) uintptr
-	captureWindows   func(cgRect, uintptr, uint32) uintptr
-	windowInfo       func(uint32, uint32) uintptr
-	rectFromDict     func(uintptr, *cgRect) bool
-	makeColorSpace   func() uintptr
-	makeBitmap       func(*byte, uintptr, uintptr, uintptr, uintptr, uintptr, uint32) uintptr
-	drawImage        func(uintptr, cgRect, uintptr)
-	makeMouseEvent   func(uintptr, uint32, cgPoint, uint32) uintptr
-	makeScrollEvent  func(uintptr, uint32, uint32, int32, int32, int32) uintptr
-	setEventLocation func(uintptr, cgPoint)
-	makeKeyEvent     func(uintptr, uint16, bool) uintptr
-	setUnicode       func(uintptr, uintptr, *uint16)
-	setEventInt      func(uintptr, uint32, int64)
-	setFlags         func(uintptr, uint64)
-	postEvent        func(uint32, uintptr)
-	makeAXSystem     func() uintptr
-	makeAXApp        func(int32) uintptr
-	axPID            func(uintptr, *int32) int32
-	axAttribute      func(uintptr, uintptr, *uintptr) int32
-	axAttributeCount func(uintptr, uintptr, *int) int32
-	axAttributeSlice func(uintptr, uintptr, int, int, *uintptr) int32
-	axPerformAction  func(uintptr, uintptr) int32
-	getAXValue       func(uintptr, uint32, unsafe.Pointer) bool
-	procPIDPath      func(int32, *byte, uint32) int32
+	consoleUser         func(uintptr, *uint32, *uint32) uintptr
+	retain              func(uintptr) uintptr
+	release             func(uintptr)
+	cfHash              func(uintptr) uintptr
+	cfTypeID            func(uintptr) uintptr
+	stringTypeID        func() uintptr
+	numberTypeID        func() uintptr
+	arrayCount          func(uintptr) int
+	arrayValue          func(uintptr, int) uintptr
+	arrayCreate         func(uintptr, *uintptr, int, uintptr) uintptr
+	dictValue           func(uintptr, uintptr) uintptr
+	numberCreate        func(uintptr, int, unsafe.Pointer) uintptr
+	numberValue         func(uintptr, int, unsafe.Pointer) bool
+	makeString          func(uintptr, *byte, int, uint32, bool) uintptr
+	stringLength        func(uintptr) int
+	getString           func(uintptr, *byte, int, uint32) bool
+	screenAccess        func() bool
+	postAccess          func() bool
+	axTrusted           func() bool
+	activeDisplays      func(uint32, *uint32, *uint32) int32
+	mainDisplay         func() uint32
+	displayBounds       func(uint32) cgRect
+	captureWindow       func(cgRect, uint32, uint32, uint32) uintptr
+	captureWindows      func(cgRect, uintptr, uint32) uintptr
+	windowInfo          func(uint32, uint32) uintptr
+	rectFromDict        func(uintptr, *cgRect) bool
+	makeColorSpace      func() uintptr
+	makeNamedColorSpace func(uintptr) uintptr
+	makeBitmap          func(*byte, uintptr, uintptr, uintptr, uintptr, uintptr, uint32) uintptr
+	drawImage           func(uintptr, cgRect, uintptr)
+	makeMouseEvent      func(uintptr, uint32, cgPoint, uint32) uintptr
+	makeScrollEvent     func(uintptr, uint32, uint32, int32, int32, int32) uintptr
+	setEventLocation    func(uintptr, cgPoint)
+	makeKeyEvent        func(uintptr, uint16, bool) uintptr
+	setUnicode          func(uintptr, uintptr, *uint16)
+	setEventInt         func(uintptr, uint32, int64)
+	setFlags            func(uintptr, uint64)
+	postEvent           func(uint32, uintptr)
+	makeAXSystem        func() uintptr
+	makeAXApp           func(int32) uintptr
+	axPID               func(uintptr, *int32) int32
+	axAttribute         func(uintptr, uintptr, *uintptr) int32
+	axAttributeCount    func(uintptr, uintptr, *int) int32
+	axAttributeSlice    func(uintptr, uintptr, int, int, *uintptr) int32
+	axPerformAction     func(uintptr, uintptr) int32
+	getAXValue          func(uintptr, uint32, unsafe.Pointer) bool
+	procPIDPath         func(int32, *byte, uint32) int32
 }
 
 var loadQuartz = sync.OnceValues(func() (*quartzAPI, error) {
@@ -99,8 +100,9 @@ var loadQuartz = sync.OnceValues(func() (*quartzAPI, error) {
 			"CGPreflightScreenCaptureAccess": &q.screenAccess, "CGPreflightPostEventAccess": &q.postAccess,
 			"CGGetActiveDisplayList": &q.activeDisplays, "CGMainDisplayID": &q.mainDisplay, "CGDisplayBounds": &q.displayBounds,
 			"CGWindowListCopyWindowInfo": &q.windowInfo, "CGRectMakeWithDictionaryRepresentation": &q.rectFromDict,
-			"CGColorSpaceCreateDeviceRGB": &q.makeColorSpace, "CGBitmapContextCreate": &q.makeBitmap,
-			"CGContextDrawImage": &q.drawImage, "CGEventCreateMouseEvent": &q.makeMouseEvent, "CGEventCreateKeyboardEvent": &q.makeKeyEvent,
+			"CGColorSpaceCreateDeviceRGB": &q.makeColorSpace, "CGColorSpaceCreateWithName": &q.makeNamedColorSpace,
+			"CGBitmapContextCreate": &q.makeBitmap,
+			"CGContextDrawImage":    &q.drawImage, "CGEventCreateMouseEvent": &q.makeMouseEvent, "CGEventCreateKeyboardEvent": &q.makeKeyEvent,
 			"CGEventKeyboardSetUnicodeString": &q.setUnicode, "CGEventSetIntegerValueField": &q.setEventInt, "CGEventSetFlags": &q.setFlags, "CGEventPost": &q.postEvent,
 		}},
 		{"ApplicationServices", map[string]any{
@@ -172,14 +174,30 @@ func beginQuartz(ctx context.Context) (*quartzAPI, error) {
 
 func (q *quartzAPI) checkScreenCapturePermission() error {
 	if !q.screenAccess() {
-		return fmt.Errorf("%w: macOS Screen Recording permission is required", ErrUnavailable)
+		return fmt.Errorf("%w: %w: macOS Screen Recording permission is required", ErrUnavailable, ErrConsentRequired)
 	}
 	return nil
+}
+
+func (q *quartzAPI) makeSRGBColorSpace() uintptr {
+	if q.makeNamedColorSpace != nil {
+		name := q.cfString("kCGColorSpaceSRGB")
+		if name != 0 {
+			defer q.release(name)
+			if space := q.makeNamedColorSpace(name); space != 0 {
+				return space
+			}
+		}
+	}
+	return q.makeColorSpace()
 }
 
 func (q *quartzAPI) checkCapture() error {
 	if err := q.checkScreenCapturePermission(); err != nil {
 		return err
+	}
+	if screenCaptureKitAvailable() {
+		return nil
 	}
 	if q.captureWindow == nil {
 		return fmt.Errorf("%w: this macOS version requires a ScreenCaptureKit adapter", ErrUnavailable)
@@ -243,7 +261,7 @@ func (quartzDesktop) Capture(ctx context.Context, region *image.Rectangle) (imag
 	if err := q.checkCapture(); err != nil {
 		return nil, err
 	}
-	_, desktop, err := q.displays()
+	displays, desktop, err := q.displays()
 	if err != nil {
 		return nil, err
 	}
@@ -254,6 +272,18 @@ func (quartzDesktop) Capture(ctx context.Context, region *image.Rectangle) (imag
 	if rect.Empty() || !rect.In(desktop) || int64(rect.Dx())*int64(rect.Dy()) > MaxCapturePixels {
 		return nil, errors.New("capture region is outside supported desktop bounds")
 	}
+	if screenCaptureKitAvailable() {
+		if frame, sckErr := q.captureSCKDesktop(ctx, rect, displays); sckErr == nil {
+			return frame, nil
+		} else if err := ctx.Err(); err != nil {
+			return nil, err
+		} else if q.captureWindow == nil {
+			return nil, sckErr
+		}
+	}
+	if q.captureWindow == nil {
+		return nil, fmt.Errorf("%w: no qualified macOS display capture API is available", ErrUnavailable)
+	}
 	request := cgRect{cgPoint{float64(rect.Min.X), float64(rect.Min.Y)}, cgSize{float64(rect.Dx()), float64(rect.Dy())}}
 	screenshot := q.captureWindow(request, 1, 0, 1<<4) // OnScreenOnly, nominal resolution.
 	if screenshot == 0 {
@@ -262,7 +292,7 @@ func (quartzDesktop) Capture(ctx context.Context, region *image.Rectangle) (imag
 	defer q.release(screenshot)
 	w, h := CaptureSize(rect)
 	out := image.NewRGBA(image.Rect(0, 0, w, h))
-	rgb := q.makeColorSpace()
+	rgb := q.makeSRGBColorSpace()
 	if rgb == 0 {
 		return nil, errors.New("could not create macOS capture color space")
 	}

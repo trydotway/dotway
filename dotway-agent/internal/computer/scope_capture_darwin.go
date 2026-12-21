@@ -139,6 +139,7 @@ func (quartzDesktop) CaptureScoped(ctx context.Context, region image.Rectangle, 
 			return nil, ErrScopeDenied
 		}
 	}
+	recordCapture(ctx, region, layers)
 	return compositeScoped(region, layers), ctx.Err()
 }
 
@@ -200,7 +201,7 @@ func (q *quartzAPI) cgImageRGBA(ctx context.Context, screenshot uintptr, width, 
 		return nil, ErrUnavailable
 	}
 	out := image.NewRGBA(image.Rect(0, 0, width, height))
-	rgb := q.makeColorSpace()
+	rgb := q.makeSRGBColorSpace()
 	if rgb == 0 {
 		return nil, errors.New("could not create macOS capture color space")
 	}

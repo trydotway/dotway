@@ -18,8 +18,12 @@ func registerState(r *engine.Registry) {
 		if err != nil {
 			return nil, err
 		}
-		raw, _ := json.MarshalIndent(m.SnapshotMap(), "", "  ")
-		return textResult(string(raw)), nil
+		snapshot := m.SnapshotMap()
+		raw, _ := json.MarshalIndent(snapshot, "", "  ")
+		return map[string]any{
+			"content":           []any{map[string]any{"type": "text", "text": string(raw)}},
+			"structuredContent": snapshot,
+		}, nil
 	})
 	_ = r.Register("set_config_value", func(_ context.Context, args map[string]any) (any, error) {
 		key, err := strArg(args, "key")
@@ -30,14 +34,20 @@ func registerState(r *engine.Registry) {
 		if !exists {
 			return nil, fmt.Errorf("missing value")
 		}
+		expectedRevision := optString(args, "expectedRevision", "")
 		m, err := policy.Global()
 		if err != nil {
 			return nil, err
 		}
-		if err := m.Set(key, value); err != nil {
+		revision, err := m.SetIfRevision(key, value, expectedRevision)
+		if err != nil {
 			return nil, err
 		}
-		return textResult(fmt.Sprintf("Updated config value %s", key)), nil
+		structured := map[string]any{"key": key, "revision": revision}
+		return map[string]any{
+			"content":           []any{map[string]any{"type": "text", "text": fmt.Sprintf("Updated config value %s at %s", key, revision)}},
+			"structuredContent": structured,
+		}, nil
 	})
 	_ = r.Register("get_usage_stats", func(context.Context, map[string]any) (any, error) {
 		usage := r.Usage()

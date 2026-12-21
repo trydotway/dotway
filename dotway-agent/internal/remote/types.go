@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"dotway.dev/agent/internal/engine"
@@ -21,12 +22,21 @@ var (
 	ErrIdentityMismatch = errors.New("Dotway pairing does not match the Gateway or device identity")
 )
 
+type ComputerUseState struct {
+	Enabled   bool      `json:"enabled"`
+	Revision  int64     `json:"revision"`
+	Source    string    `json:"source"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 type Config struct {
-	ServerURL      string
-	StateDir       string
-	DeviceName     string
-	AgentVersion   string
-	RuntimeVersion string
+	ServerURL             string
+	StateDir              string
+	DeviceName            string
+	AgentVersion          string
+	RuntimeVersion        string
+	ComputerUseState      func() (ComputerUseState, bool, error)
+	ApplyComputerUseState func(ComputerUseState) error
 	// Release reports the installed Desktop version and build metadata on
 	// each heartbeat (optional; nil uses the package next to this binary).
 	Release    func() ReleaseReport
@@ -101,7 +111,8 @@ type Frame struct {
 	IdempotencyKey   string            `json:"idempotency_key,omitempty"`
 	// Grants are Gateway-authored, per-request device grants, for example
 	// "computer_use" when the owner turned on Computer Use in the Portal.
-	Grants []string `json:"grants,omitempty"`
+	Grants           []string          `json:"grants,omitempty"`
+	ComputerUseState *ComputerUseState `json:"computer_use_state,omitempty"`
 }
 
 // GrantComputerUse is the Gateway grant that authorizes desktop tools.
@@ -117,9 +128,11 @@ func frameHasGrant(frame Frame, grant string) bool {
 }
 
 type Runner struct {
-	config   Config
-	identity Identity
-	registry *engine.Registry
+	config      Config
+	identity    Identity
+	registry    *engine.Registry
+	receiptInit sync.Once
+	receipts    *mutationReceiptCache
 }
 
 func NewRunner(config Config, identity Identity, registry *engine.Registry) (*Runner, error) {

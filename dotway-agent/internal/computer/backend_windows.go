@@ -122,10 +122,25 @@ func beginWindows(ctx context.Context) (func(), error) {
 
 func (winDesktop) CheckCaptureSession(ctx context.Context) error {
 	end, err := beginWindows(ctx)
-	if err == nil {
-		end()
+	if err != nil {
+		return err
 	}
-	return err
+	defer end()
+	return windowsCaptureSurfaceGuard()
+}
+
+func windowsCaptureSurfaceGuard() error {
+	hwnd, _, _ := foregroundWindow.Call()
+	if hwnd == 0 {
+		return fmt.Errorf("%w: no active application window is available", ErrUnavailable)
+	}
+	var pid uint32
+	windowThreadProcess.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	name := filepathBase(processImagePath(pid))
+	if windowsProtectedSurfaceProcess(name) {
+		return fmt.Errorf("%w: %w: Windows is locked or a protected authentication surface is active", ErrUnavailable, ErrProtectedSurface)
+	}
+	return nil
 }
 
 type winRect struct{ left, top, right, bottom int32 }
@@ -245,6 +260,9 @@ func (winDesktop) ActiveWindow(ctx context.Context) (Window, error) {
 			return Window{}, fmt.Errorf("%w: %v", ErrWindowChanging, err)
 		}
 		return Window{}, err
+	}
+	if windowsProtectedSurfaceProcess(w.ProcessName) {
+		return Window{}, fmt.Errorf("%w: %w: Windows is locked or a protected authentication surface is active", ErrUnavailable, ErrProtectedSurface)
 	}
 	if current, _, _ := foregroundWindow.Call(); current != hwnd {
 		return Window{}, fmt.Errorf("%w: foreground window changed during observation", ErrWindowChanging)

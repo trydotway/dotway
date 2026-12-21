@@ -24,6 +24,11 @@ func (v *visionRuntime) desktopCapabilities(ctx context.Context, _ map[string]an
 		"masking": false, "keys": false, "drag": false, "semantic": false, "semantic_invoke": false, "available": false,
 		"device_grant": granted, "blocked_locally": computerUseBlocked(),
 		"shell_surfaces": computer.ShellSurfacesMasked,
+		"golden_control": false, "local_stop": false,
+	}
+	if _, ok := v.backend.(computer.ControlIndicator); ok {
+		state["golden_control"] = true
+		state["local_stop"] = true
 	}
 	if computerUseShowShell() {
 		state["shell_surfaces"] = computer.ShellSurfacesVisible

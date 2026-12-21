@@ -2,11 +2,20 @@ package tools
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
 	"image"
 	"image/draw"
 	"image/jpeg"
 	"image/png"
 	"math"
+	"time"
+
+	webp "github.com/mayahiro/go-webp"
 )
 
 // coordinateSpace maps image pixels of one frame to screen pixels.
@@ -100,6 +109,67 @@ func resizeArea(src image.Image, dw, dh int) *image.RGBA {
 	if dw >= sw && dh >= sh {
 		return in
 	}
+	if dw > 0 && dh > 0 && sw%dw == 0 && sh%dh == 0 {
+		return resizeAreaInteger(in, dw, dh, sw/dw, sh/dh)
+	}
+	return resizeAreaGeneric(in, dw, dh)
+}
+
+// resizeAreaInteger is the exact box-filter fast path for integer scale ratios
+// such as the W12 2560x1440 -> 1280x720 profile. It is mathematically the
+// same area average as resizeAreaGeneric but avoids per-destination tap slices
+// and float accumulation.
+func resizeAreaInteger(in *image.RGBA, dw, dh, scaleX, scaleY int) *image.RGBA {
+	if scaleX == 2 && scaleY == 2 {
+		return resizeArea2x(in, dw, dh)
+	}
+	out := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	denom := uint32(scaleX * scaleY)
+	round := denom / 2
+	for y := 0; y < dh; y++ {
+		sy0 := y * scaleY
+		for x := 0; x < dw; x++ {
+			sx0 := x * scaleX
+			var r, g, b uint32
+			for sy := 0; sy < scaleY; sy++ {
+				row := in.Pix[(sy0+sy)*in.Stride:]
+				for sx := 0; sx < scaleX; sx++ {
+					p := row[(sx0+sx)*4:]
+					r += uint32(p[0])
+					g += uint32(p[1])
+					b += uint32(p[2])
+				}
+			}
+			i := y*out.Stride + x*4
+			out.Pix[i] = uint8((r + round) / denom)
+			out.Pix[i+1] = uint8((g + round) / denom)
+			out.Pix[i+2] = uint8((b + round) / denom)
+			out.Pix[i+3] = 255
+		}
+	}
+	return out
+}
+
+func resizeArea2x(in *image.RGBA, dw, dh int) *image.RGBA {
+	out := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < dh; y++ {
+		row0 := in.Pix[(y*2)*in.Stride:]
+		row1 := in.Pix[(y*2+1)*in.Stride:]
+		dst := out.Pix[y*out.Stride:]
+		for x := 0; x < dw; x++ {
+			s := x * 8
+			d := x * 4
+			dst[d] = uint8((uint32(row0[s]) + uint32(row0[s+4]) + uint32(row1[s]) + uint32(row1[s+4]) + 2) / 4)
+			dst[d+1] = uint8((uint32(row0[s+1]) + uint32(row0[s+5]) + uint32(row1[s+1]) + uint32(row1[s+5]) + 2) / 4)
+			dst[d+2] = uint8((uint32(row0[s+2]) + uint32(row0[s+6]) + uint32(row1[s+2]) + uint32(row1[s+6]) + 2) / 4)
+			dst[d+3] = 255
+		}
+	}
+	return out
+}
+
+func resizeAreaGeneric(in *image.RGBA, dw, dh int) *image.RGBA {
+	sw, sh := in.Rect.Dx(), in.Rect.Dy()
 	xTaps, yTaps := areaTaps(sw, dw), areaTaps(sh, dh)
 	// A destination row only needs the source rows covered by its taps.
 	// Keep the most recent horizontal row for neighboring fractional taps.
@@ -148,19 +218,248 @@ func clampByte(v float32) uint8 {
 	}
 }
 
+func fingerprintDesktopImage(img image.Image) string {
+	rgba := toRGBA(img)
+	h := sha256.New()
+	var dims [8]byte
+	binary.LittleEndian.PutUint32(dims[:4], uint32(rgba.Rect.Dx()))
+	binary.LittleEndian.PutUint32(dims[4:], uint32(rgba.Rect.Dy()))
+	_, _ = h.Write(dims[:])
+	_, _ = h.Write(rgba.Pix)
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:8])
+}
+
+type desktopAutoPolicy struct {
+	Deadline    time.Duration
+	TargetBytes int
+	Readability string
+}
+
+func desktopAbsInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+type desktopContentStats struct {
+	FlatRatio    float64
+	TextureScore float64
+	ColorScore   float64
+}
+
+type desktopCodecSelection struct {
+	Requested   string
+	Format      string
+	Quality     int
+	Reason      string
+	DeadlineMS  int
+	TargetBytes int
+	Readability string
+}
+
+func (s *desktopCodecSelection) profileKey() string {
+	if s == nil {
+		return ""
+	}
+	return s.Requested + "|" + s.Format + "|" + fmt.Sprint(s.Quality) + "|" + fmt.Sprint(s.DeadlineMS) + "|" + fmt.Sprint(s.TargetBytes) + "|" + s.Readability
+}
+
+func (s *desktopCodecSelection) toMap() map[string]any {
+	if s == nil || s.Requested != "auto" {
+		return nil
+	}
+	return map[string]any{
+		"requested_format": s.Requested,
+		"selected_format":  s.Format,
+		"selected_quality": s.Quality,
+		"reason":           s.Reason,
+		"deadline_ms":      s.DeadlineMS,
+		"target_bytes":     s.TargetBytes,
+		"readability":      s.Readability,
+	}
+}
+
+func analyzeDesktopContent(img image.Image) desktopContentStats {
+	rgba := toRGBA(img)
+	b := rgba.Bounds()
+	const step = 8
+	var flat, pairs int
+	var texture, colorTotal float64
+	lumaAt := func(x, y int) int {
+		i := y*rgba.Stride + x*4
+		return (299*int(rgba.Pix[i]) + 587*int(rgba.Pix[i+1]) + 114*int(rgba.Pix[i+2])) / 1000
+	}
+	for y := b.Min.Y; y+step < b.Max.Y; y += step {
+		for x := b.Min.X; x+step < b.Max.X; x += step {
+			l := lumaAt(x, y)
+			right := desktopAbsInt(l - lumaAt(x+step, y))
+			down := desktopAbsInt(l - lumaAt(x, y+step))
+			texture += float64(right + down)
+			if right <= 4 {
+				flat++
+			}
+			if down <= 4 {
+				flat++
+			}
+			pairs += 2
+
+			i := y*rgba.Stride + x*4
+			r, g, bv := int(rgba.Pix[i]), int(rgba.Pix[i+1]), int(rgba.Pix[i+2])
+			mx := max(r, max(g, bv))
+			mn := min(r, min(g, bv))
+			colorTotal += float64(mx - mn)
+		}
+	}
+	if pairs == 0 {
+		return desktopContentStats{}
+	}
+	return desktopContentStats{
+		FlatRatio:    float64(flat) / float64(pairs),
+		TextureScore: texture / float64(pairs),
+		ColorScore:   colorTotal / (float64(pairs) / 2),
+	}
+}
+
+func parseDesktopAutoPolicy(args map[string]any, format string) (desktopAutoPolicy, error) {
+	policy := desktopAutoPolicy{Readability: "balanced"}
+	hasAutoHint := false
+	for _, key := range []string{"deadline_ms", "target_bytes", "readability"} {
+		if _, ok := args[key]; ok {
+			hasAutoHint = true
+			break
+		}
+	}
+	if format != "auto" {
+		if hasAutoHint {
+			return policy, errors.New("deadline_ms, target_bytes and readability are only valid with format auto")
+		}
+		return policy, nil
+	}
+	if _, ok := args["deadline_ms"]; ok {
+		ms, err := desktopInteger(args, "deadline_ms")
+		if err != nil || ms < 1 || ms > 5000 {
+			return policy, errors.New("deadline_ms must be an integer from 1 to 5000")
+		}
+		policy.Deadline = time.Duration(ms) * time.Millisecond
+	}
+	if _, ok := args["target_bytes"]; ok {
+		n, err := desktopInteger(args, "target_bytes")
+		if err != nil || n < 1024 || n > 16*1024*1024 {
+			return policy, errors.New("target_bytes must be an integer from 1024 to 16777216")
+		}
+		policy.TargetBytes = n
+	}
+	if raw, ok := args["readability"]; ok {
+		value, ok := raw.(string)
+		if !ok {
+			return policy, errors.New("readability must be a string")
+		}
+		switch value {
+		case "balanced", "text", "lossless":
+			policy.Readability = value
+		default:
+			return policy, errors.New("readability must be balanced, text or lossless")
+		}
+	}
+	return policy, nil
+}
+
+func resolveDesktopCodec(img image.Image, requested string, quality int, policy desktopAutoPolicy) (*desktopCodecSelection, error) {
+	if requested == "" {
+		requested = "webp"
+	}
+	if requested != "auto" {
+		switch requested {
+		case "png":
+			return &desktopCodecSelection{Requested: requested, Format: "png", Quality: 100}, nil
+		case "jpeg", "webp":
+			if quality <= 0 {
+				quality = 75
+			}
+			return &desktopCodecSelection{Requested: requested, Format: requested, Quality: quality}, nil
+		default:
+			return nil, errors.New("unsupported desktop image format")
+		}
+	}
+	readability := policy.Readability
+	if readability == "" {
+		readability = "balanced"
+	}
+	switch readability {
+	case "balanced", "text", "lossless":
+	default:
+		return nil, errors.New("auto readability must be balanced, text or lossless")
+	}
+	stats := analyzeDesktopContent(img)
+	selection := &desktopCodecSelection{
+		Requested: "auto", DeadlineMS: int(policy.Deadline.Milliseconds()),
+		TargetBytes: policy.TargetBytes, Readability: readability,
+	}
+	if readability == "lossless" {
+		selection.Format, selection.Quality, selection.Reason = "png", 100, "lossless_readability"
+		return selection, nil
+	}
+	uiLike := stats.FlatRatio >= 0.85
+	if readability == "text" || uiLike {
+		selection.Format, selection.Quality = "png", 100
+		if readability == "text" {
+			selection.Reason = "text_readability"
+		} else {
+			selection.Reason = "ui_flatness"
+		}
+		return selection, nil
+	}
+	if policy.TargetBytes > 0 && policy.TargetBytes <= 100_000 &&
+		(policy.Deadline == 0 || policy.Deadline >= 450*time.Millisecond) {
+		selection.Format, selection.Quality, selection.Reason = "webp", 75, "detail_byte_priority"
+		return selection, nil
+	}
+	selection.Format, selection.Quality, selection.Reason = "jpeg", 80, "detail_latency_priority"
+	return selection, nil
+}
+
+type desktopImageEncodeFunc func(context.Context, image.Image, string, int) ([]byte, string, error)
+
+func encodeDesktopImageResolved(ctx context.Context, img image.Image, selection *desktopCodecSelection, encoder desktopImageEncodeFunc) ([]byte, string, error) {
+	if selection == nil {
+		return nil, "", errors.New("desktop image codec selection is required")
+	}
+	if encoder == nil {
+		encoder = encodeDesktopImageContext
+	}
+	return encoder(ctx, img, selection.Format, selection.Quality)
+}
+
 // encodeDesktopImage returns encoded bytes and MIME type.
 func encodeDesktopImage(img image.Image, format string, quality int) ([]byte, string, error) {
+	return encodeDesktopImageContext(context.Background(), img, format, quality)
+}
+
+func encodeDesktopImageContext(ctx context.Context, img image.Image, format string, quality int) ([]byte, string, error) {
 	var buf bytes.Buffer
-	if format == "png" {
+	switch format {
+	case "png":
 		if err := png.Encode(&buf, img); err != nil {
 			return nil, "", err
 		}
 		return buf.Bytes(), "image/png", nil
+	case "jpeg":
+		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
+			return nil, "", err
+		}
+		return buf.Bytes(), "image/jpeg", nil
+	case "webp":
+		if err := webp.EncodeContext(ctx, &buf, img, &webp.Options{
+			Compression: webp.CompressionLossy, Quality: quality,
+		}); err != nil {
+			return nil, "", err
+		}
+		return buf.Bytes(), "image/webp", nil
+	default:
+		return nil, "", errors.New("unsupported desktop image format")
 	}
-	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
-		return nil, "", err
-	}
-	return buf.Bytes(), "image/jpeg", nil
 }
 
 const thumbWidth, thumbHeight = 32, 18

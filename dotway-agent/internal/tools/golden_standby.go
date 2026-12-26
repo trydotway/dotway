@@ -92,6 +92,7 @@ func (v *visionRuntime) retireLocked(p *parkedIndicator) error {
 }
 
 func (v *visionRuntime) revokePresentation() {
+	computer.HideAgentPointers()
 	v.standby.mu.Lock()
 	defer v.standby.mu.Unlock()
 	v.standby.epoch++

@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"errors"
+	"log"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -177,6 +178,9 @@ func start() error {
 	if pid, pidErr := readRunningPID(); pidErr == nil && processMatches(pid, cfg.BinaryPath) {
 		return nil
 	}
+	if noteHolder(cfg) {
+		return nil
+	}
 	return startRegistered(cfg)
 }
 
@@ -225,13 +229,21 @@ func stop() error {
 	}
 	stopGuard(cfg)
 	pid, err := readRunningPID()
-	if errors.Is(err, registry.ErrNotExist) {
-		return nil
+	if err == nil {
+		err = stopRegistered(cfg, pid)
+	} else if errors.Is(err, registry.ErrNotExist) {
+		err = nil
 	}
 	if err != nil {
 		return err
 	}
-	return stopRegistered(cfg, pid)
+	// The one that holds the state folder, if the note named another.
+	if holder := agentHolding(cfg); holder != 0 {
+		if image, imageErr := processImage(holder); imageErr == nil {
+			return stopRegistered(Config{BinaryPath: image}, holder)
+		}
+	}
+	return nil
 }
 
 func stopRegistered(cfg Config, pid uint32) error {
@@ -326,8 +338,17 @@ func hideConsoleWindow() {
 	}
 }
 
-func runManaged(run func(context.Context) error) error {
+func runManaged(stateDir string, run func(context.Context) error) error {
 	hideConsoleWindow()
+	unlock, other := lockAgent(stateDir, agentLockPatience)
+	defer unlock()
+	if other != 0 {
+		log.Printf("state=stopped reason=another_agent_runs pid=%d", other)
+		if cfg, err := installedConfig(); err == nil {
+			noteHolder(cfg)
+		}
+		return nil
+	}
 	pid := uint32(os.Getpid())
 	_ = writeRunningPID(pid)
 	writeNote("FailedPID", 0)

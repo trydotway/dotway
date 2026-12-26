@@ -138,6 +138,7 @@ type Frame struct {
 	BoundDevice        string            `json:"bound_device,omitempty"`
 	IdempotencyKey     string            `json:"idempotency_key,omitempty"`
 	TaskTitle          string            `json:"task_title,omitempty"`
+	AgentName          string            `json:"agent_name,omitempty"`
 	// Grants are Gateway-authored, per-request device grants, for example
 	// "computer_use" when the owner turned on Computer Use in the Portal.
 	Grants           []string          `json:"grants,omitempty"`

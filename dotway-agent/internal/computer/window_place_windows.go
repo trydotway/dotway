@@ -216,15 +216,18 @@ func (winDesktop) DragWindow(ctx context.Context, w Window, points []image.Point
 	if err := checkWindowsClick(ctx, start); err != nil {
 		return err
 	}
+	showPointer(ctx, hwnd, start, pointerPresses)
+	at := start
+	defer func() { showPointer(ctx, hwnd, at, pointerLifts) }()
 	if err := submitWindows([]winInput{{union: mouseInput{flags: 2}}}); err != nil {
 		return err
 	}
-	at := start
 	move := func(p image.Point) error {
 		if ok, _, err := setCursor.Call(uintptr(p.X), uintptr(p.Y)); ok == 0 {
 			return winError("SetCursorPos", err)
 		}
 		at = p
+		showPointer(ctx, hwnd, p, pointerMoves)
 		return wait(ctx, 12*time.Millisecond)
 	}
 	defer func() {

@@ -254,12 +254,15 @@ func strokeWork(ctx context.Context, points []image.Point) (result error) {
 		return err
 	}
 	defer end()
+	showPointer(ctx, target.root, points[0], pointerPresses)
 	if err := errors.Join(target.pointer(wmMouseMove, 0, points[0]), target.pointer(wmLeftDown, mkLeft, points[0])); err != nil {
+		showPointer(ctx, target.root, points[0], pointerLifts)
 		return err
 	}
 	last := points[0]
 	defer func() {
 		result = errors.Join(result, target.pointer(wmLeftUp, 0, last))
+		showPointer(ctx, target.root, last, pointerLifts)
 		_ = wait(context.WithoutCancel(ctx), pressTime)
 	}()
 	for _, p := range points[1:] {
@@ -272,6 +275,7 @@ func strokeWork(ctx context.Context, points []image.Point) (result error) {
 		if err := target.pointer(wmMouseMove, mkLeft, p); err != nil {
 			return err
 		}
+		showPointer(ctx, target.root, p, pointerMoves)
 		last = p
 	}
 	return nil
@@ -286,6 +290,7 @@ func clickWork(ctx context.Context, p image.Point, button string, count int, mod
 		return err
 	}
 	defer end()
+	showPointer(ctx, target.root, p, pointerClicks)
 	if err := target.pointer(wmMouseMove, 0, p); err != nil {
 		return fmt.Errorf("%w: %w", ErrInputNotSent, err)
 	}
@@ -307,6 +312,7 @@ func scrollWork(ctx context.Context, p image.Point, dx, dy int) error {
 		return err
 	}
 	defer end()
+	showPointer(ctx, target.root, p, pointerMoves)
 	place := packWords(p.X, p.Y) // the wheel counts in screen pixels
 	for message, steps := range map[uint32]int{wmMouseWheel: dy, wmMouseHWheel: dx} {
 		for ; steps != 0; steps -= sign(steps) {

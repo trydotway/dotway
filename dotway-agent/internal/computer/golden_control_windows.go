@@ -186,6 +186,7 @@ type goldenWindowState struct {
 	stopVisual    stopVisual
 	trackingMouse bool
 	glass         uintptr
+	pointer       bool // of an agent; see agent_pointer_windows.go
 }
 type goldenPresentation struct {
 	mode  ControlMode
@@ -393,28 +394,7 @@ func (l *windowsGoldenLease) drawBadge(hwnd uintptr, s *goldenWindowState) error
 	if s.glass != 0 {
 		s.tintGlassEnds(im)
 	}
-	w, h := im.Rect.Dx(), im.Rect.Dy()
-	dc, _, _ := badgeDC.Call(0)
-	if dc == 0 {
-		return ErrUnavailable
-	}
-	defer badgeFreeDC.Call(dc)
-	info := goldenBitmapInfo{Header: goldenBitmapInfoHeader{Size: uint32(unsafe.Sizeof(goldenBitmapInfoHeader{})), Width: int32(w), Height: -int32(h), Planes: 1, BitCount: 32}}
-	var data unsafe.Pointer
-	bitmap, _, _ := badgeDIB.Call(dc, uintptr(unsafe.Pointer(&info)), 0, uintptr(unsafe.Pointer(&data)), 0, 0)
-	if bitmap == 0 || data == nil {
-		return ErrUnavailable
-	}
-	defer goldenDeleteObject.Call(bitmap)
-	copy(unsafe.Slice((*byte)(data), len(im.Pix)), badgeBGRA(im))
-	old, _, _ := selectObject.Call(dc, bitmap)
-	if old == 0 {
-		return ErrUnavailable
-	}
-	defer selectObject.Call(dc, old)
-	size, origin := goldenPoint{int32(w), int32(h)}, goldenPoint{}
-	blend := [4]byte{0, 0, 255, 1}
-	if ok, _, e := layeredUpdate.Call(hwnd, 0, 0, uintptr(unsafe.Pointer(&size)), dc, uintptr(unsafe.Pointer(&origin)), 0, uintptr(unsafe.Pointer(&blend[0])), 2); ok == 0 {
+	if e := updateLayered(hwnd, im, nil); e != nil {
 		return fmt.Errorf("render Dotway badge: %w", e)
 	}
 	return nil

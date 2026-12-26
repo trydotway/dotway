@@ -39,6 +39,9 @@ func (winDesktop) Draw(ctx context.Context, points []image.Point) (result error)
 	if err := checkWindowsClick(ctx, points[0]); err != nil {
 		return err
 	}
+	showPointer(ctx, 0, points[0], pointerPresses)
+	last := points[0]
+	defer func() { showPointer(ctx, 0, last, pointerLifts) }()
 	if err := submitWindows([]winInput{{union: mouseInput{flags: 2}}}); err != nil {
 		return err
 	}
@@ -59,6 +62,8 @@ func (winDesktop) Draw(ctx context.Context, points []image.Point) (result error)
 		if ok, _, err := setCursor.Call(uintptr(point.X), uintptr(point.Y)); ok == 0 {
 			return winError("SetCursorPos", err)
 		}
+		showPointer(ctx, 0, point, pointerMoves)
+		last = point
 		if err := wait(ctx, 8*time.Millisecond); err != nil {
 			return err
 		}

@@ -29,6 +29,7 @@ Dotway runs on your computer and gives the AI agents you connect a controlled wa
 
 - **You approve every computer** in the Dotway Portal, and you can take that back at any time.
 - **A badge on the screen** names what the AI does right now. Its Stop button ends it at once.
+- **Every AI has a pointer of its own** on Windows, in its colour and with its name, so you see who works where.
 - **Work side by side.** On Windows, an AI can click and draw in a window behind yours while your mouse, your keyboard and the window in front stay with you.
 - **Out of reach on purpose:** sign-in and permission windows, password managers, Windows Security, and programs that run as administrator while Dotway does not.
 
@@ -81,30 +82,30 @@ go build ./cmd/dotway-agent
 **npm packages**, for all six platforms, from a clean commit:
 
 ```sh
-go run scripts/release/spec013-npm/main.go -version 2.0.0-rc.28 -out /absolute/new/directory
+go run scripts/release/spec013-npm/main.go -version 2.0.0-rc.29 -out /absolute/new/directory
 ```
 
 **Desktop app**: Wails CLI 3.0.0 and Node.js 22, on Linux also the headers of GTK 4 and WebKitGTK 6.0. See [the build tool](scripts/release/spec001-desktop/README.md).
 
 ### Check a release against this source
 
-Builds are reproducible. The notes of a release name its source commit. For 2.0.0-rc.28 this gives the `dotway.exe` of the npm package `@trydotway/cli-win32-x64`:
+Builds are reproducible. The notes of a release name its source commit. For 2.0.0-rc.29 this gives the `dotway.exe` of the npm package `@trydotway/cli-win32-x64`:
 
 ```sh
 cd dotway-agent
 B=dotway.dev/agent/internal/buildinfo
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOAMD64=v1 GOWORK=off GOFLAGS= go build -mod=readonly -trimpath -buildvcs=false \
-  -ldflags "-s -w -X $B.Version=2.0.0-rc.28 -X $B.Revision=1550b2c2150b334831acdbb6a00f8feaf7206f16 -X $B.BuiltAt=2026-12-25T19:53:22Z" \
+  -ldflags "-s -w -X $B.Version=2.0.0-rc.29 -X $B.Revision=550ee0238c5dae7ad7e7cba8509afe7945432d06 -X $B.BuiltAt=2026-12-26T10:26:49Z" \
   -o dotway.exe ./cmd/dotway-agent
 sha256sum dotway.exe
-# 180b229023fcc4aa326f61f0f8d8e28f28c82c3a7f0037221bc2a47d0df4482b
+# eef1573d5d28b7aa055d54a91864644eab1383e7493551a5c4f846706b9a1e87
 ```
 
 `Revision` is the commit of the internal repository the release was built from.
 
 ## Releases
 
-Every release has `SHA256SUMS` and SPDX component lists. 2.0.0-rc.28 was built outside of GitHub Actions, so it has no GitHub build attestation; use the check above. The tag `v2.0.0-rc.28` was made before this source was published and points to the source of 2.0.0-rc.11.
+Every release has `SHA256SUMS` and SPDX component lists. 2.0.0-rc.28 and 2.0.0-rc.29 were built outside of GitHub Actions, so they have no GitHub build attestation; use the check above. The tag `v2.0.0-rc.28` was made before this source was published and points to the source of 2.0.0-rc.11.
 
 ## Security
 

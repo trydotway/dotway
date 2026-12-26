@@ -226,6 +226,9 @@ var scopeLayerCallback = windows.NewCallback(func(hwnd uintptr, list *windowsSco
 				list.err = fmt.Errorf("%w: inconsistent local indicator identity", ErrCaptureInvalid)
 				return 0
 			}
+			if state.pointer {
+				return 1 // it takes no input and moves, so it is no part of the stack
+			}
 			item.indicator = &state.registration
 		}
 	}

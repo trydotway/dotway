@@ -84,6 +84,9 @@ func pressControl(ctx context.Context, client *uiaObject, w Window, want Control
 			return true, errors.Join(ErrNoPress, err)
 		}
 		var err error
+		if hwnd, err := windowsHandleOf(w.WindowID); err == nil && !c.Bounds.Empty() {
+			showPointer(ctx, hwnd, c.Bounds.Min.Add(c.Bounds.Size().Div(2)), pointerClicks)
+		}
 		how, err = pressElement(ctx, o)
 		return true, err
 	})

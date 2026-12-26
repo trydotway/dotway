@@ -3,7 +3,6 @@ package tools
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"hash"
@@ -31,6 +30,7 @@ type transferFile struct {
 	temp, name   string
 	size, offset int64
 	overwrite    bool
+	packer       packer
 }
 
 // FileTransfers owns pinned file handles for one authenticated Agent connection.
@@ -76,7 +76,8 @@ func (t *FileTransfers) Handle(ctx context.Context, actor, job string, args map[
 	key := actor + "\x00" + job
 	op, _ := args["op"].(string)
 	if op == "probe" {
-		return map[string]any{"capability": "file-transfer-v1", "max_chunk_bytes": TransferChunkSize, "max_size_bytes": TransferSizeLimit, "variable_read_chunk": true}, nil
+		return map[string]any{"capability": "file-transfer-v1", "max_chunk_bytes": TransferChunkSize, "max_size_bytes": TransferSizeLimit, "variable_read_chunk": true,
+			"encodings": []string{transferDeflate}}, nil
 	}
 	if op == "abort" {
 		t.remove(key)
@@ -229,15 +230,15 @@ func (f *transferFile) step(ctx context.Context, op string, args map[string]any)
 			return nil, err
 		}
 		f.consume(buf)
+		if encoding, _ := args["encoding"].(string); encoding == transferDeflate {
+			data, used := f.packer.pack(buf)
+			return map[string]any{"data": data, "encoding": used, "plain_bytes": n}, nil
+		}
 		return map[string]any{"data": buf}, nil
 	case "write":
-		data, _ := args["data"].(string)
-		if len(data) > (TransferChunkSize+2)/3*4 {
-			return nil, errors.New("transfer chunk too large")
-		}
-		buf, err := base64.StdEncoding.DecodeString(data)
-		if err != nil || len(buf) == 0 || len(buf) > TransferChunkSize || int64(len(buf)) > f.size-f.offset {
-			return nil, errors.New("invalid transfer chunk")
+		buf, err := readTransferChunk(args, f.size-f.offset)
+		if err != nil {
+			return nil, err
 		}
 		if _, err := f.file.Write(buf); err != nil {
 			return nil, err

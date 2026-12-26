@@ -369,12 +369,14 @@ func TestResultWriteTimeoutStartsAfterSerializedWriterIsAvailable(t *testing.T) 
 	s := &session{conn: conn}
 	s.write.Lock()
 	done := make(chan error, 1)
-	go func() {
-		done <- s.sendWithWriteTimeout(t.Context(), 25*time.Millisecond, Frame{
-			Type: "result", ID: strings.Repeat("a", 32),
-			Response: map[string]any{"content": []any{map[string]any{"type": "text", "text": "PASS"}}},
-		})
-	}()
+	kind, message, err := encodeFrame(Frame{
+		Type: "result", ID: strings.Repeat("a", 32),
+		Response: map[string]any{"content": []any{map[string]any{"type": "text", "text": "PASS"}}},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { done <- s.writeWithTimeout(t.Context(), 25*time.Millisecond, kind, message) }()
 
 	// Queue longer than the actual write budget. The timeout must not start
 	// until the shared writer becomes available.

@@ -109,7 +109,7 @@ func submitBorrowed(events []winInput) error {
 }
 
 // borrowWindows sends act at most once, right after the last check.
-func borrowWindows(ctx context.Context, p image.Point, rest time.Duration, act func() error) error {
+func borrowWindows(ctx context.Context, p image.Point, rest time.Duration, shows pointerAct, act func() error) error {
 	notSent := func(err error) error {
 		if errors.Is(err, ErrInputNotSent) {
 			return err
@@ -180,6 +180,7 @@ func borrowWindows(ctx context.Context, p image.Point, rest time.Duration, act f
 	if err := checkInput(ctx, &p); err != nil {
 		return notSent(err)
 	}
+	showPointer(ctx, 0, p, shows)
 	if err := act(); err != nil {
 		return err
 	}
@@ -188,7 +189,7 @@ func borrowWindows(ctx context.Context, p image.Point, rest time.Duration, act f
 }
 
 func (winDesktop) BorrowClick(ctx context.Context, p image.Point, button string, count int) error {
-	return borrowWindows(ctx, p, BorrowRest, func() error {
+	return borrowWindows(ctx, p, BorrowRest, pointerClicks, func() error {
 		events, err := windowsClickEvents(p, virtualWindowsBounds(), button, count)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrInputNotSent, err)
@@ -198,7 +199,7 @@ func (winDesktop) BorrowClick(ctx context.Context, p image.Point, button string,
 }
 
 func (winDesktop) BorrowScroll(ctx context.Context, p image.Point, dy int) error {
-	return borrowWindows(ctx, p, BorrowWheelRest, func() error {
+	return borrowWindows(ctx, p, BorrowWheelRest, pointerMoves, func() error {
 		return submitBorrowed([]winInput{{union: mouseInput{data: uint32(int32(-dy)), flags: mouseWheel}}})
 	})
 }

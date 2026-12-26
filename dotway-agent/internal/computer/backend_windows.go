@@ -254,6 +254,9 @@ func captureWindows(ctx context.Context, region *image.Rectangle, native bool) (
 	tool, _ := ctx.Value(toolObservationKey{}).(bool)
 	var badgeRects map[uintptr]image.Rectangle
 	if tool {
+		// The pointers of the agents stand still until the picture is done.
+		agentPointers.still.RLock()
+		defer agentPointers.still.RUnlock()
 		// A badge that is just appearing or closing is left as it is.
 		if badgeRects, err = toolBadgeBounds(rect); err != nil {
 			badgeRects = nil
@@ -507,6 +510,7 @@ func (winDesktop) ClickWithOptions(ctx context.Context, p image.Point, button st
 		if err := checkWindowsClick(ctx, p); err != nil {
 			return err
 		}
+		showPointer(ctx, 0, p, pointerClicks)
 		if err := submitWindows(events); err != nil {
 			_ = submitWindows(append([]winInput{{union: mouseInput{flags: up}}}, release...))
 			return err

@@ -126,6 +126,7 @@ func (s *taskSession) conclude(state sessionState, why string) (leave func()) {
 	s.changed()
 	return func() {
 		s.end()
+		computer.HideAgentPointers()
 		if lease != nil {
 			_ = lease.Close()
 		}
@@ -839,7 +840,7 @@ func (v *visionRuntime) moveInSession(ctx context.Context, s *taskSession, seat 
 	}
 	defer v.leaveDesktop()
 	s.mu.Lock()
-	state, why, turn, joined, name := s.state, s.why, s.turn, s.seats[1].joined, s.seats[1-seat].name
+	state, why, turn, joined, name, player := s.state, s.why, s.turn, s.seats[1].joined, s.seats[1-seat].name, s.seats[seat].name
 	s.mu.Unlock()
 	switch {
 	case state != sessionActive:
@@ -874,7 +875,7 @@ func (v *visionRuntime) moveInSession(ctx context.Context, s *taskSession, seat 
 				return err
 			}
 		}
-		if err := v.clickCell(ctx, s, cell); err != nil {
+		if err := v.clickCell(playerOf(ctx, player), s, cell); err != nil {
 			extra["input_dispatched"] = i > 0
 			return err
 		}

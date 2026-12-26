@@ -61,8 +61,10 @@ func composeServiceBinaryPath(c Config, escapeArg func(string) string) string {
 	return command.String()
 }
 
-func RunManaged(run func(context.Context) error) error {
-	return runManaged(run)
+// RunManaged is the life of a background Agent. On Windows only one works with a
+// state folder; systemd and launchd see to that by themselves.
+func RunManaged(stateDir string, run func(context.Context) error) error {
+	return runManaged(stateDir, run)
 }
 
 // RunGuard waits for the Agent named in args and starts it again unless it ended

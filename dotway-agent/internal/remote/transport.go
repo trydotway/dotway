@@ -23,7 +23,6 @@ import (
 	"dotway.dev/agent/internal/policy"
 	"dotway.dev/agent/internal/tools"
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 const maxConcurrentRemoteRequests = 16
@@ -44,6 +43,7 @@ type session struct {
 	lastResult                atomic.Int64 // Unix nanoseconds
 	routeAckRequired          bool
 	computerUseStateSupported bool
+	binaryFrames              bool
 	protocol                  string
 	attemptID                 string
 	origin                    string
@@ -199,7 +199,7 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 	headers.Set("X-DOTB-Capability-Protocol", protocol)
 	headers.Set("X-DOTB-Connection-Attempt", attemptID)
 	if protocol == CapabilityProtocol {
-		headers.Set("X-DOTB-Features", strings.Join([]string{TaskContextFeature, BadgeLocaleFeature, RouteReadyFeature, ComputerUseStateFeature}, ","))
+		headers.Set("X-DOTB-Features", strings.Join([]string{TaskContextFeature, BadgeLocaleFeature, RouteReadyFeature, ComputerUseStateFeature, BinaryFrameFeature}, ","))
 	}
 	headers.Set("X-DOTB-OS", runtime.GOOS)
 	headers.Set("X-DOTB-Arch", runtime.GOARCH)
@@ -227,7 +227,7 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "Dotway Agent session ended")
 	conn.SetReadLimit(16 << 20)
-	routeAckRequired, stateSupported := false, false
+	routeAckRequired, stateSupported, binaryFrames := false, false, false
 	if response != nil {
 		for _, feature := range strings.Split(response.Header.Get("X-DOTB-Gateway-Features"), ",") {
 			switch strings.TrimSpace(feature) {
@@ -235,6 +235,8 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 				routeAckRequired = true
 			case ComputerUseStateFeature:
 				stateSupported = true
+			case BinaryFrameFeature:
+				binaryFrames = true
 			}
 		}
 	}
@@ -243,7 +245,7 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 		done: sessionCtx.Done(), runner: r, conn: conn, jobs: map[string]context.CancelFunc{},
 		requestSlots: make(chan struct{}, maxConcurrentRemoteRequests), stopSession: stop,
 		protocol: protocol, routeAckRequired: routeAckRequired, attemptID: attemptID, origin: origin,
-		computerUseStateSupported: stateSupported,
+		computerUseStateSupported: stateSupported, binaryFrames: binaryFrames,
 	}
 	s.initBadgeLanguage()
 	lifecycleState := "ready"
@@ -436,7 +438,7 @@ func (s *session) readLoop(ctx context.Context) error {
 	}()
 	for {
 		var frame Frame
-		if err := wsjson.Read(ctx, s.conn, &frame); err != nil {
+		if err := s.readFrame(ctx, &frame); err != nil {
 			return err
 		}
 		switch frame.Type {
@@ -637,6 +639,7 @@ func (s *session) invoke(ctx context.Context, frame Frame) map[string]any {
 		SessionID:       cleanMeta(frame.ConnectorSessionID, 64),
 		IdempotencyKey:  cleanMeta(frame.IdempotencyKey, 256),
 		TaskTitle:       cleanMeta(frame.TaskTitle, 256),
+		AgentName:       cleanMeta(frame.AgentName, 64),
 		ComputerUse:     frameHasGrant(frame, GrantComputerUse),
 		BadgeVietnamese: &s.language.vietnamese,
 		SessionDone:     s.done,
@@ -691,11 +694,14 @@ func toolError(code, message string) map[string]any {
 }
 
 func (s *session) sendResult(ctx context.Context, id string, response map[string]any) error {
-	writeTimeout := 10 * time.Second
-	if raw, err := json.Marshal(response); err == nil && len(raw) > 256<<10 {
-		writeTimeout = 30 * time.Second
+	kind, message, err := encodeFrame(Frame{Type: "result", ID: id, Response: response}, s.binaryFrames)
+	if err == nil {
+		writeTimeout := 10 * time.Second
+		if len(message) > 256<<10 {
+			writeTimeout = 30 * time.Second
+		}
+		err = s.writeWithTimeout(ctx, writeTimeout, kind, message)
 	}
-	err := s.sendWithWriteTimeout(ctx, writeTimeout, Frame{Type: "result", ID: id, Response: response})
 	s.lastResult.Store(time.Now().UnixNano())
 	return err
 }
@@ -712,12 +718,12 @@ func (s *session) completePostResponse(action engine.PostResponseAction, sendErr
 	}
 }
 
-// sendWithWriteTimeout starts the per-frame write budget only after the
+// writeWithTimeout starts the per-frame write budget only after the
 // serialized WebSocket writer is available. Large concurrent tool results can
 // spend meaningful time queued behind earlier frames; counting that queue time
 // against every result's write timeout causes later results to expire before
 // they can write and can destabilize an otherwise healthy Agent session.
-func (s *session) sendWithWriteTimeout(ctx context.Context, timeout time.Duration, frame Frame) error {
+func (s *session) writeWithTimeout(ctx context.Context, timeout time.Duration, kind websocket.MessageType, message []byte) error {
 	s.write.Lock()
 	defer s.write.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -725,13 +731,17 @@ func (s *session) sendWithWriteTimeout(ctx context.Context, timeout time.Duratio
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return wsjson.Write(writeCtx, s.conn, frame)
+	return s.conn.Write(writeCtx, kind, message)
 }
 
 func (s *session) send(ctx context.Context, frame Frame) error {
+	message, err := json.Marshal(frame)
+	if err != nil {
+		return err
+	}
 	s.write.Lock()
 	defer s.write.Unlock()
-	return wsjson.Write(ctx, s.conn, frame)
+	return s.conn.Write(ctx, websocket.MessageText, message)
 }
 
 func (s *session) track(id string, cancel context.CancelFunc) bool {

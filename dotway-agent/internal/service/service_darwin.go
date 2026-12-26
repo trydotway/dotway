@@ -60,7 +60,7 @@ func launchctl(args ...string) error {
 	return command.Run()
 }
 
-func runManaged(run func(context.Context) error) error { return run(context.Background()) }
+func runManaged(_ string, run func(context.Context) error) error { return run(context.Background()) }
 
 func preflightInstall() error { return nil }
 

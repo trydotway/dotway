@@ -239,7 +239,7 @@ var (
 	exportEvents           = codeSet("tool.call", "path.access", "command.execute", "process.start", "ssh.start", "config.update", "config.last_good", "config.recover", "agent.lifecycle", DesktopActionEvent, DesktopModeEvent, TaskContextEvent)
 	exportOutcomes         = codeSet("success", "error", "allowed", "denied", "skipped", "stale", "restored", "refused", "conflict", "failed")
 	exportShells           = codeSet("bash", "sh", "dash", "ksh", "zsh", "fish", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "cmd", "cmd.exe")
-	exportLifecycleStates  = codeSet("not_enrolled", "logged_out", "stopped", "enrolled_offline", "offline", "connecting", "stopping", "reconnecting", "initializing_tools", "ready", "healthy", "degraded", "updating", "expected_reboot", "expected_shutdown", "auth_required", "revoked", "failed")
+	exportLifecycleStates  = codeSet("not_enrolled", "logged_out", "stopped", "enrolled_offline", "offline", "connecting", "stopping", "reconnecting", "initializing_tools", "ready", "healthy", "degraded", "updating", "expected_reboot", "expected_shutdown", "auth_required", "revoked", "failed", "suspended")
 	// exportReasons is the closed set of reason codes this Agent writes
 	// (T069-03); TestExportReasonsCoverWrittenCodes guards it against drift.
 	exportReasons = codeSet(
@@ -249,7 +249,7 @@ var (
 		// Agent lifecycle
 		"agent_stopped", "awaiting_approval", "explicit_stop", "explicit_logout", "explicit_unenroll",
 		"connection_intent_stopped", "enrollment_required", "gateway_revoked", "transport_disconnected", "remote_agent_disconnect",
-		"gateway_unavailable", "agent_starting", "identity_pairing_mismatch", "agent_start_failed",
+		"gateway_unavailable", "plan_limit", "agent_starting", "identity_pairing_mismatch", "agent_start_failed",
 		"awaiting_routed_tools_proof", "routed_tools_verified", "legacy_transport_authenticated",
 		// task title retirement
 		"presentation_retired", "presentation_revoked", "call_cleanup", "call_finished", "computer_use_disabled", "agent_session_disconnected", "unused_title_expired",

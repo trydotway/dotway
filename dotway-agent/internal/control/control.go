@@ -28,6 +28,7 @@ const (
 	CodeStartFailed        = "start_failed"
 	CodeConnectTimeout     = "connect_timeout"
 	CodeRejected           = "rejected"
+	CodePlanLimit          = "plan_limit" // approved, but the plan does not cover this computer
 	CodeManagedElsewhere   = "managed_elsewhere"
 	CodeFailed             = "failed"
 )
@@ -234,6 +235,12 @@ func rejected(lifecycle string) bool {
 	return false
 }
 
+// Suspended: the plan of the account does not cover this computer. It stays
+// approved, and the Agent connects by itself once it is covered again.
+func (s State) Suspended() bool {
+	return s.Enrolled && s.Lifecycle.State == "suspended"
+}
+
 type UpOptions struct {
 	Repair   bool // register and restart even when everything looks right
 	TakeOver bool // move an Agent registered by the App to the CLI
@@ -286,7 +293,10 @@ func (c *Controller) Up(ctx context.Context, profile Profile, options UpOptions)
 		return result, fail(CodeInterrupted, err)
 	}
 
-	since, err := c.activate(profile, target, register, replace || options.Repair, before.Service.Running)
+	// A paused Agent asks once a minute. Whoever runs this command may just have
+	// upgraded, so it asks now.
+	restart := replace || options.Repair || before.Suspended()
+	since, err := c.activate(profile, target, register, restart, before.Service.Running)
 	if err == nil {
 		err = c.waitConnected(ctx, profile, since)
 		// The Gateway can have forgotten this device since it was approved.
@@ -327,6 +337,9 @@ func (c *Controller) signIn(ctx context.Context, profile Profile) error {
 	})
 	if err != nil {
 		c.step(StepSignIn, Failed)
+		if errors.Is(err, remote.ErrSuspended) {
+			return fail(CodePlanLimit, err)
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return fail(CodeSignInTimeout, errors.New("the sign-in was not approved in time"))
 		}
@@ -412,6 +425,9 @@ func (c *Controller) pollConnected(parent context.Context, profile Profile, sinc
 			last = state.Lifecycle
 			if state.Connected() {
 				return nil
+			}
+			if state.Suspended() {
+				return fail(CodePlanLimit, remote.ErrSuspended)
 			}
 			if rejected(last.State) {
 				return fail(CodeRejected, errors.New("the Gateway asks this device to sign in again"))

@@ -116,6 +116,8 @@ const viVN: Readonly<Record<string, string>> = {
   "Offline": "Ngoại tuyến",
   "Sign in required": "Cần đăng nhập",
   "Revoked": "Đã bị thu hồi",
+  "Paused by your plan": "Tạm ngưng do gói hiện tại",
+  "Free covers one computer. Upgrade or restore this computer under Plan & Billing in the Portal. It connects by itself after that.": "Gói Free dùng cho một máy. Hãy nâng cấp hoặc khôi phục máy này ở mục Gói & thanh toán trong Portal. Sau đó máy sẽ tự kết nối.",
   "Needs attention": "Cần xử lý",
   "Unavailable": "Không khả dụng",
   "Agent is running and connected to the Gateway.": "Agent đang chạy và đã kết nối.",

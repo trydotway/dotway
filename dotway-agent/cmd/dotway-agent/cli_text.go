@@ -19,6 +19,11 @@ var vietnamese = map[string]string{
 	"Not connected yet": "Chưa kết nối",
 	"Sign in again":     "Cần đăng nhập lại",
 
+	"Paused by your plan": "Tạm ngưng do gói hiện tại",
+	"Your plan does not cover this computer now. Free covers one computer.": "Gói hiện tại chưa bao gồm máy này. Gói Free dùng cho một máy.",
+	"Upgrade, or restore this computer: %s":                                 "Nâng cấp hoặc khôi phục máy này: %s",
+	"Dotway keeps running and connects by itself after that.":               "Dotway vẫn chạy và sẽ tự kết nối lại sau đó.",
+
 	"Computer":   "Máy",
 	"Gateway":    "Gateway",
 	"Background": "Chạy nền",

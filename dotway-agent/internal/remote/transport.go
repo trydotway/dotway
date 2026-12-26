@@ -117,14 +117,16 @@ func (r *Runner) Run(ctx context.Context) error {
 			return err
 		}
 		backoff = reconnectBackoffAfterSession(backoff, connected)
-		_ = r.writeLifecycle("reconnecting", map[string]any{
-			"device_id": r.identity.DeviceID, "reason": "transport_disconnected",
-		})
-		r.config.Logger.Printf("state=reconnecting device=%s error=%v", r.identity.DeviceID, err)
-		delay := backoff + reconnectJitter(backoff/4)
-		if delay > r.config.MaxBackoff {
-			delay = r.config.MaxBackoff
+		state, reason := "reconnecting", "transport_disconnected"
+		delay := min(backoff+reconnectJitter(backoff/4), r.config.MaxBackoff)
+		if r.suspended = errors.Is(err, ErrSuspended); r.suspended {
+			state, reason = FailureLifecycle(err)
+			delay, backoff = suspendedRetry+reconnectJitter(suspendedRetry/4), time.Second/2
 		}
+		_ = r.writeLifecycle(state, map[string]any{
+			"device_id": r.identity.DeviceID, "reason": reason,
+		})
+		r.config.Logger.Printf("state=%s device=%s error=%v", state, r.identity.DeviceID, err)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -170,10 +172,12 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 	if err != nil {
 		return false, err
 	}
-	_ = r.writeLifecycle("connecting", map[string]any{
-		"device_id": r.identity.DeviceID, "gateway": origin, "capability_protocol": protocol,
-		"connection_attempt_id": attemptID,
-	})
+	if !r.suspended { // asking again is no news for the person who looks at the status
+		_ = r.writeLifecycle("connecting", map[string]any{
+			"device_id": r.identity.DeviceID, "gateway": origin, "capability_protocol": protocol,
+			"connection_attempt_id": attemptID,
+		})
+	}
 	ts := timestamp()
 	nonce, err := randomNonce()
 	if err != nil {
@@ -216,6 +220,8 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 				return false, ErrApprovalRequired
 			case http.StatusForbidden:
 				return false, ErrRevoked
+			case http.StatusLocked:
+				return false, ErrSuspended
 			case http.StatusUpgradeRequired:
 				if protocol == CapabilityProtocol {
 					return false, errCapabilityProtocolFallback

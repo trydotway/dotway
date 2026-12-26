@@ -26,6 +26,9 @@ var (
 	ErrApprovalRequired = errors.New("Dotway device approval is required")
 	ErrRevoked          = errors.New("Dotway device authorization was revoked")
 	ErrIdentityMismatch = errors.New("Dotway pairing does not match the Gateway or device identity")
+	// ErrSuspended is not final: the approval stays, and the Agent asks again until
+	// the plan covers this computer.
+	ErrSuspended = errors.New("the plan of your Dotway account does not cover this computer now")
 )
 
 type ComputerUseState struct {
@@ -166,6 +169,7 @@ type Runner struct {
 	e2eeTransfers *tools.E2EETransfers
 	directAfter   time.Time     // no try of the direct way before
 	liveness      time.Duration // shorter times for tests
+	suspended     bool          // the last answer was that the plan does not cover this computer
 }
 
 func NewRunner(config Config, identity Identity, registry *engine.Registry) (*Runner, error) {

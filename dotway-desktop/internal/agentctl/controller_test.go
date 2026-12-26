@@ -53,6 +53,7 @@ func TestStatusPresentation(t *testing.T) {
 		{"auth-required", Status{Enrolled: true, Lifecycle: Lifecycle{State: "auth_required"}}, "Sign in required"},
 		{"not-enrolled-record", Status{Enrolled: true, Lifecycle: Lifecycle{State: "not_enrolled"}}, "Sign in required"},
 		{"revoked", Status{Enrolled: true, Lifecycle: Lifecycle{State: "revoked"}}, "Revoked"},
+		{"paused-by-plan", Status{Enrolled: true, AgentRunning: true, Lifecycle: Lifecycle{State: "suspended"}}, PausedByPlan},
 	}
 	for _, tc := range cases {
 		tc := tc

@@ -235,13 +235,14 @@ func TestHeadline(t *testing.T) {
 	c, _ := testCLI(t)
 	_ = c
 	for want, state := range map[string]control.State{
-		"Connected":         {Enrolled: true, Wanted: true, Service: running, Lifecycle: at("ready")},
-		"Offline":           {Enrolled: true, Wanted: true, Lifecycle: at("ready")},
-		"Off":               {Enrolled: true, Lifecycle: at("stopped")},
-		"Not connected yet": {Wanted: true},
-		"Sign in again":     {Wanted: true, Lifecycle: at("revoked")},
-		"Reconnecting":      {Enrolled: true, Wanted: true, Service: running, Lifecycle: at("reconnecting")},
-		"Connecting":        {Enrolled: true, Wanted: true, Service: running, Lifecycle: at("initializing_tools")},
+		"Connected":           {Enrolled: true, Wanted: true, Service: running, Lifecycle: at("ready")},
+		"Offline":             {Enrolled: true, Wanted: true, Lifecycle: at("ready")},
+		"Off":                 {Enrolled: true, Lifecycle: at("stopped")},
+		"Not connected yet":   {Wanted: true},
+		"Sign in again":       {Wanted: true, Lifecycle: at("revoked")},
+		"Reconnecting":        {Enrolled: true, Wanted: true, Service: running, Lifecycle: at("reconnecting")},
+		"Paused by your plan": {Enrolled: true, Wanted: true, Service: running, Lifecycle: at("suspended")},
+		"Connecting":          {Enrolled: true, Wanted: true, Service: running, Lifecycle: at("initializing_tools")},
 	} {
 		if got, _ := headline(state); got != want {
 			t.Errorf("got %q want %q", got, want)

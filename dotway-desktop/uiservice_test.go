@@ -75,7 +75,7 @@ func TestSnapshotShowsLatestIntentDuringTransition(t *testing.T) {
 }
 
 func TestSnapshotPreservesDurableAuthFailure(t *testing.T) {
-	for _, state := range []string{"Sign in required", "Revoked"} {
+	for _, state := range []string{"Sign in required", "Revoked", agentctl.PausedByPlan} {
 		result := AppSnapshot{State: state}
 		applyConnectionIntent(&result, agentctl.ConnectionIntentState{Failure: "Could not connect."})
 		if result.State != state || result.SwitchOn || result.ConnectionPending {

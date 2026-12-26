@@ -159,7 +159,7 @@ func applyConnectionIntent(result *AppSnapshot, intent agentctl.ConnectionIntent
 			result.Detail = "Approve this device in the Dotway Portal, or switch off to cancel."
 		case result.State == "Connected":
 			// The core only checks that the newest Agent runs.
-		case result.ServiceRunning && (result.State == "Connecting" || result.State == "Reconnecting" || result.State == "Needs attention"):
+		case result.ServiceRunning && (result.State == "Connecting" || result.State == "Reconnecting" || result.State == "Needs attention" || result.State == agentctl.PausedByPlan):
 			// Preserve the live Agent phase while the connection worker is waiting
 			// for truthful routed readiness. The frontend refreshes every 3s, so a
 			// slow route exposes its current phase/recovery before the Q29 deadline.
@@ -167,7 +167,7 @@ func applyConnectionIntent(result *AppSnapshot, intent agentctl.ConnectionIntent
 			result.State = "Connecting"
 			result.Detail = "Starting the background Agent."
 		}
-	} else if intent.Failure != "" && result.State != "Sign in required" && result.State != "Revoked" && result.State != "Connected" {
+	} else if intent.Failure != "" && result.State != "Sign in required" && result.State != "Revoked" && result.State != "Connected" && result.State != agentctl.PausedByPlan {
 		result.State = "Needs attention"
 		result.Detail = intent.Failure
 		result.SwitchOn = result.ServiceRunning

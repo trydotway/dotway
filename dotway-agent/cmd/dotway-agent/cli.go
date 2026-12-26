@@ -463,6 +463,11 @@ func (c *cli) explain(err error) {
 		t.Println(trf("This session cannot run a background Agent. Sign in to this computer directly or over SSH, or keep Dotway in this window with %s.", "dotway run"))
 		return
 	}
+	if failure.Code == control.CodePlanLimit {
+		t.Println(t.Paint(cliui.Warn, tr("Paused by your plan")))
+		c.planHelp(remote.DefaultGateway)
+		return
+	}
 	t.Println(t.Paint(cliui.Bad, tr("Something went wrong")) + ": " + failure.Error())
 	if failure.Restored {
 		t.Println(tr("The previous version keeps running, so nothing is lost."))
@@ -473,6 +478,13 @@ func (c *cli) explain(err error) {
 		next = "dotway up"
 	}
 	t.Println(trf("Try %s", t.Paint(cliui.Strong, next)))
+}
+
+// planHelp says what to do about a computer that the plan does not cover.
+func (c *cli) planHelp(server string) {
+	c.term.Println(tr("Your plan does not cover this computer now. Free covers one computer."))
+	c.term.Println(trf("Upgrade, or restore this computer: %s", portalLink(server, "plan-billing")))
+	c.term.Println(tr("Dotway keeps running and connects by itself after that."))
 }
 
 // ask returns fallback when nobody can answer.

@@ -163,6 +163,7 @@ func TestCoreFailuresKeepTheirCode(t *testing.T) {
 		"sign_in_timeout": "The approval was not given in time. Turn the switch on to try again.",
 		"connect_timeout": "Dotway runs but cannot reach the Gateway. Check the network.",
 		"busy":            "Another Dotway command is still running. Try again in a moment.",
+		"plan_limit":      pausedDetail,
 		"some_new_code":   "Agent action failed. Check Diagnostics or OS permissions.",
 	} {
 		controller, _ := gatewayControllerFixture(t, "", "", false)

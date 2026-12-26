@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -34,9 +35,8 @@ func encodeFrame(frame Frame, binaryFrames bool) (websocket.MessageType, []byte,
 	if err != nil {
 		return 0, nil, err
 	}
-	message := make([]byte, binaryFrameHead, binaryFrameHead+len(head)+len(data))
-	binary.BigEndian.PutUint32(message, uint32(len(head)))
-	return websocket.MessageBinary, append(append(message, head...), data...), nil
+	size := binary.BigEndian.AppendUint32(nil, uint32(len(head)))
+	return websocket.MessageBinary, bytes.Join([][]byte{size, head, data}, nil), nil
 }
 
 func decodeFrame(kind websocket.MessageType, message []byte, binaryFrames bool, frame *Frame) error {

@@ -172,6 +172,7 @@ func runApp() error {
 	defer cancel()
 	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		go ui.startUpdateChecks(ctx)
+		go ui.syncCore(ctx)
 		if runtime.GOOS == "linux" && startedAtLogin && !prefs.Get().ShowWindowOnStartup {
 			// Some Linux desktop sessions have no working tray. Do not make the
 			// application inaccessible when the launch-at-login window is hidden.

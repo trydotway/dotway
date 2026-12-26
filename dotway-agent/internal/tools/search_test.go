@@ -279,3 +279,20 @@ func TestSearchEarlyTerminationZeroTimeoutSemantics(t *testing.T) {
 		t.Fatalf("earlyTermination=false returned %d/40", len(allResults))
 	}
 }
+
+func TestShortSearchIsAnsweredInOneCall(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 300 {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("file-%03d.txt", i)), []byte("hay\nneedle here\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := time.Now()
+	result, err := startSearch(t.Context(), map[string]any{"path": dir, "pattern": "needle", "searchType": "content", "contextLines": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := extractText(result); !strings.Contains(text, "Status: COMPLETED") || !strings.Contains(text, "needle here") {
+		t.Fatalf("after %v: %.300s", time.Since(started), text)
+	}
+}

@@ -3,12 +3,20 @@ package computer
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 )
 
 // ControlMode is the local, user-visible state of an authorized Computer Use
 // lease. It intentionally contains no task text, window title, actor identity
 // or other remote content.
 type ControlMode string
+
+type toolObservationKey struct{}
+
+// WithToolObservation distinguishes tool output from ordinary OS recordings.
+func WithToolObservation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, toolObservationKey{}, true)
+}
 
 const (
 	ControlStandby     ControlMode = "standby" // presentation only, never valid for BeginControl
@@ -18,10 +26,14 @@ const (
 
 var ErrLocalStop = errors.New("LOCAL_STOP: Computer Use was stopped locally on this device")
 
-// ControlIndicatorRequest contains only fixed-vocabulary local UI state. The
-// native indicator must be visible before BeginControl returns successfully.
+// ControlIndicatorRequest carries trusted local state plus an optional
+// pre-validated TaskContext title. TaskTitle is presentation metadata only;
+// it never changes authorization, scope or input capability. The native
+// indicator must be visible before BeginControl returns successfully.
 type ControlIndicatorRequest struct {
-	Mode ControlMode
+	Vietnamese *atomic.Bool
+	Mode       ControlMode
+	TaskTitle  string
 }
 
 // ControlLease represents one bounded, locally visible Computer Use call.
@@ -30,6 +42,14 @@ type ControlIndicatorRequest struct {
 type ControlLease interface {
 	Stopped() <-chan struct{}
 	Close() error
+}
+
+// TaskAwareLease is implemented by native indicators that can replace only
+// the pre-validated presentation title while retaining the same local lease.
+// UpdateTask must never recreate input/capture authority or change Stop.
+type TaskAwareLease interface {
+	ControlLease
+	UpdateTask(context.Context, string) error
 }
 
 // ControlIndicator is implemented by a native interactive-session backend.

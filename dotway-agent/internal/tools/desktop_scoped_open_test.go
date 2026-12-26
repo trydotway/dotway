@@ -125,3 +125,63 @@ func TestDesktopUseV2ScopedOpenUnverifiableIsBlockedBeforeEffect(t *testing.T) {
 		t.Fatalf("pre-effect resolver failure was not blocked: state=%#v receipt=%#v", state, receipts[0])
 	}
 }
+
+// packagedApp is Calculator on Windows 11: no executable by that name.
+type packagedApp struct {
+	notRunningApp
+	app      computer.Window
+	open     bool
+	err      error
+	launches int
+}
+
+func (f *packagedApp) OpenPackaged(_ context.Context, app string, launch bool, authorize func(computer.Window) error) (computer.Window, bool, error) {
+	launched := false
+	switch {
+	case app != "Calculator":
+		return computer.Window{}, false, computer.ErrAppNotFound
+	case !f.open && !launch:
+		return computer.Window{}, false, computer.ErrAppNotFound
+	case !f.open:
+		f.launches++
+		f.open, launched = true, true
+	}
+	if f.err != nil {
+		return computer.Window{}, launched, f.err
+	}
+	f.window = f.app
+	return f.app, launched, authorize(f.app)
+}
+
+func TestDesktopUseV2OpensPackagedApps(t *testing.T) {
+	_, fixture, _ := newScopedFixture()
+	id := strings.Repeat("7", 32)
+	f := &packagedApp{notRunningApp: notRunningApp{scopedFixture: fixture, openErr: computer.ErrAppNotFound}, app: computer.Window{
+		Title: "Calculator", Bounds: computer.Bounds{Width: 400, Height: 600}, Controllable: true,
+		WindowID: id, RootOwnerID: id, ScopeID: strings.Repeat("8", 32), ProcessName: "ApplicationFrameHost.exe", PID: 6200,
+	}}
+	v := &visionRuntime{backend: f, scopes: deviceGrant{}}
+	run := func(kind, app string) (map[string]any, map[string]any) {
+		_, state, receipts := runV2(t, v, v2Args(map[string]any{"type": kind, "app": app}))
+		return state, receipts[0]
+	}
+	if state, r := run("activate", "Calculator"); r["code"] != "APP_NOT_FOUND" || state["effect_dispatched"] != false || f.launches != 0 {
+		t.Fatalf("activate must not launch: %#v", r)
+	}
+	if state, r := run("open", "Calculator"); state["status"] != "ready" || r["effect_dispatched"] != true || r["activated_existing"] != nil || f.launches != 1 {
+		t.Fatalf("open: %#v %#v", state, r)
+	}
+	if state, r := run("open", "Calculator"); state["status"] != "ready" || r["activated_existing"] != true || f.launches != 1 {
+		t.Fatalf("open again: %#v %#v", state, r)
+	}
+	if state, r := run("activate", "Calculator"); state["status"] != "ready" || f.launches != 1 {
+		t.Fatalf("activate: %#v %#v", state, r)
+	}
+	if _, r := run("open", "Nothing"); r["code"] != "APP_NOT_FOUND" || r["effect_dispatched"] != false {
+		t.Fatalf("unknown app: %#v", r)
+	}
+	f.open, f.err = false, context.DeadlineExceeded
+	if state, r := run("open", "Calculator"); state["status"] != "outcome_unknown" || r["effect_dispatched"] != true || r["code"] != "DEADLINE_EXCEEDED" {
+		t.Fatalf("launched without a window: %#v %#v", state, r)
+	}
+}

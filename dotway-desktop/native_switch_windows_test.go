@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,7 +118,7 @@ func init() {
 		return
 	}
 	switch os.Args[1] {
-	case "status", "diagnostics", "computer-use", "activity", "service", "enroll", "logout":
+	case "status", "diagnostics", "computer-use", "activity", "up", "down", "logout":
 		qaCLIHelper()
 		os.Exit(0)
 	}
@@ -149,16 +150,65 @@ func qaCLIHelper() {
 		return data
 	}
 	op := os.Args[1]
-	if (op == "service" || op == "computer-use") && len(os.Args) > 2 {
+	if op == "computer-use" && len(os.Args) > 2 {
 		op += " " + os.Args[2]
 	}
-	if op == "enroll" {
-		_ = call("enroll begin")
-		fmt.Println("Open: http://127.0.0.1/fixture-verification")
-		_ = call("enroll approve")
+	switch op {
+	case "up":
+		qaCoreUp(call)
+		return
+	case "down":
+		_ = call("service stop")
+		fmt.Println(`{"event":"result","ok":true,"state":"stopped"}`)
 		return
 	}
 	os.Stdout.Write(call(op))
+}
+
+// qaCoreUp plays "dotway up --json --open" against the fixture.
+func qaCoreUp(call func(string) []byte) {
+	var now struct {
+		Enrolled  bool
+		Lifecycle struct{ State string }
+		Service   struct{ Installed, Enabled, Running bool }
+	}
+	read := func() {
+		if json.Unmarshal(call("status"), &now) != nil {
+			os.Exit(1)
+		}
+	}
+	rejected := func() bool {
+		switch now.Lifecycle.State {
+		case "auth_required", "revoked", "logged_out", "not_enrolled":
+			return true
+		}
+		return !now.Enrolled
+	}
+	if read(); rejected() {
+		fmt.Println(`{"event":"step","id":"sign_in","state":"running"}`)
+		_ = call("enroll begin")
+		fmt.Println(`{"event":"verification","code":"FIXTURE","url":"http://127.0.0.1/fixture-verification"}`)
+		_ = call("enroll approve")
+		fmt.Println(`{"event":"step","id":"sign_in","state":"done"}`)
+		read()
+	}
+	if !now.Service.Installed || !now.Service.Enabled {
+		_ = call("service install")
+		_ = call("service start")
+	} else if !now.Service.Running {
+		_ = call("service start")
+	}
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if read(); now.Lifecycle.State == "ready" && now.Service.Running {
+			fmt.Println(`{"event":"result","ok":true,"state":"connected"}`)
+			return
+		} else if rejected() {
+			fmt.Println(`{"event":"result","ok":false,"code":"rejected"}`)
+			os.Exit(1)
+		}
+	}
+	fmt.Println(`{"event":"result","ok":false,"code":"connect_timeout"}`)
+	os.Exit(1)
 }
 
 type qaFixture struct {
@@ -172,6 +222,8 @@ type qaFixture struct {
 	Pending                                                                    map[string]int
 	Calls                                                                      map[string]int
 	Opened                                                                     int
+	RouteReadyDelay                                                            time.Duration
+	RouteReadyAt                                                               time.Time
 }
 
 func qaNewFixture(n int) *qaFixture {
@@ -250,6 +302,11 @@ func (f *qaFixture) active(op string) bool {
 	return f.Pending[op] > 0
 }
 func (f *qaFixture) count(op string) int { f.mu.Lock(); defer f.mu.Unlock(); return f.Calls[op] }
+func (f *qaFixture) routeReadyTime() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.RouteReadyAt
+}
 func (f *qaFixture) handler(token string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer "+token {
@@ -342,7 +399,23 @@ func (f *qaFixture) handler(token string) http.HandlerFunc {
 			}
 			f.Running = true
 			f.Wanted = true
-			f.State = "ready"
+			if f.RouteReadyDelay > 0 {
+				delay := f.RouteReadyDelay
+				f.State = "initializing_tools"
+				f.RouteReadyAt = time.Time{}
+				go func() {
+					time.Sleep(delay)
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					if f.Running && f.Wanted && f.State == "initializing_tools" {
+						f.State = "ready"
+						f.RouteReadyAt = time.Now()
+					}
+				}()
+			} else {
+				f.State = "ready"
+				f.RouteReadyAt = time.Now()
+			}
 		case "service stop":
 			if f.FailStop {
 				fail("synthetic stop failure")
@@ -351,7 +424,9 @@ func (f *qaFixture) handler(token string) http.HandlerFunc {
 			f.Running = false
 			f.Wanted = false
 			f.State = "stopped"
+			f.RouteReadyAt = time.Time{}
 		case "enroll begin":
+			f.Opened++ // the core opens the page
 		case "enroll approve":
 			if f.FailEnroll {
 				fail("synthetic rejected approval")
@@ -924,6 +999,154 @@ func (h *qaNativeHarness) run(n int) error {
 	return errors.New("unknown case")
 }
 
+type qaT009Attempt struct {
+	Attempt        int   `json:"attempt"`
+	RouteDelayMS   int64 `json:"route_delay_ms"`
+	ClickToRouteMS int64 `json:"click_to_route_ms"`
+	RouteToUIMS    int64 `json:"route_to_ui_ms"`
+	ClickToUIMS    int64 `json:"click_to_ui_ms"`
+}
+
+type qaT009Report struct {
+	Schema      int             `json:"schema"`
+	Task        string          `json:"task"`
+	Cohort      string          `json:"cohort"`
+	Result      string          `json:"result"`
+	ThresholdMS int64           `json:"threshold_ms"`
+	Attempts    []qaT009Attempt `json:"attempts"`
+	P50MS       int64           `json:"p50_ms"`
+	P95MS       int64           `json:"p95_ms"`
+	MaxMS       int64           `json:"max_ms"`
+	Limitations []string        `json:"limitations"`
+}
+
+func qaPercentileMS(values []int64, percentile int) int64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sorted := append([]int64(nil), values...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	index := (percentile*len(sorted)+99)/100 - 1
+	if index < 0 {
+		index = 0
+	}
+	if index >= len(sorted) {
+		index = len(sorted) - 1
+	}
+	return sorted[index]
+}
+
+func (h *qaNativeHarness) runT009TruthfulReady(reportPath string) error {
+	if !filepath.IsAbs(reportPath) {
+		return errors.New("T009 report path must be absolute")
+	}
+	if err := h.wait("initial frontend", func() bool {
+		d, e := h.dom()
+		return e == nil && d["ready"] == true
+	}); err != nil {
+		return err
+	}
+	if err := h.render("Stopped", false); err != nil {
+		return err
+	}
+	const attemptsRequired = 30
+	const thresholdMS int64 = 5000
+	attempts := make([]qaT009Attempt, 0, attemptsRequired)
+	totals := make([]int64, 0, attemptsRequired)
+	for i := 1; i <= attemptsRequired; i++ {
+		delay := time.Duration(120+(i%5)*20) * time.Millisecond
+		h.fixture.mu.Lock()
+		h.fixture.RouteReadyDelay = delay
+		h.fixture.RouteReadyAt = time.Time{}
+		h.fixture.mu.Unlock()
+
+		clickAt := time.Now()
+		if err := h.click(1); err != nil {
+			return fmt.Errorf("attempt %d click: %w", i, err)
+		}
+		routeDeadline := time.Now().Add(2 * time.Second)
+		var routeAt time.Time
+		for time.Now().Before(routeDeadline) {
+			d, domErr := h.dom()
+			routeAt = h.fixture.routeReadyTime()
+			if routeAt.IsZero() && domErr == nil && d["state"] == "Connected" {
+				return fmt.Errorf("attempt %d false Ready rendered before synthetic routed tools proof", i)
+			}
+			if !routeAt.IsZero() {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if routeAt.IsZero() {
+			return fmt.Errorf("attempt %d synthetic routed tools proof deadline", i)
+		}
+
+		var uiReadyAt time.Time
+		if err := h.wait("truthful native Ready", func() bool {
+			d, e := h.dom()
+			if e == nil && d["state"] == "Connected" && d["checked"] == "true" {
+				uiReadyAt = time.Now()
+				return true
+			}
+			return false
+		}); err != nil {
+			return fmt.Errorf("attempt %d: %w", i, err)
+		}
+		clickToRoute := routeAt.Sub(clickAt).Milliseconds()
+		routeToUI := uiReadyAt.Sub(routeAt).Milliseconds()
+		clickToUI := uiReadyAt.Sub(clickAt).Milliseconds()
+		if routeToUI < 0 {
+			return fmt.Errorf("attempt %d Ready preceded route proof by %dms", i, -routeToUI)
+		}
+		if clickToUI >= thresholdMS {
+			return fmt.Errorf("attempt %d Ready latency %dms exceeds strict <5s threshold", i, clickToUI)
+		}
+		attempts = append(attempts, qaT009Attempt{
+			Attempt: i, RouteDelayMS: delay.Milliseconds(), ClickToRouteMS: clickToRoute,
+			RouteToUIMS: routeToUI, ClickToUIMS: clickToUI,
+		})
+		totals = append(totals, clickToUI)
+
+		if err := h.click(1); err != nil {
+			return fmt.Errorf("attempt %d disconnect click: %w", i, err)
+		}
+		if err := h.settled(false); err != nil {
+			return fmt.Errorf("attempt %d disconnect: %w", i, err)
+		}
+	}
+	h.fixture.mu.Lock()
+	h.fixture.RouteReadyDelay = 0
+	h.fixture.mu.Unlock()
+	maxMS := int64(0)
+	for _, value := range totals {
+		if value > maxMS {
+			maxMS = value
+		}
+	}
+	report := qaT009Report{
+		Schema: 1, Task: "T009-175", Cohort: "windows-hidden-native-click-to-truthful-ready-synthetic-route",
+		Result: "PASS", ThresholdMS: thresholdMS, Attempts: attempts,
+		P50MS: qaPercentileMS(totals, 50), P95MS: qaPercentileMS(totals, 95), MaxMS: maxMS,
+		Limitations: []string{
+			"Hidden native Windows WebView2 and production frontend/UIService/ConnectionManager are real; CLI, profile and routed-tools proof are isolated synthetic fixtures.",
+			"No Production enrollment, installed Dotway replacement, Windows service mutation, trusted physical input or real Gateway network fault is exercised.",
+			"This cohort proves native UI propagation after synthetic routed-tools proof; Agent-Gateway route_ready_v1 is qualified separately by loopback protocol tests.",
+		},
+	}
+	data, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err = os.WriteFile(reportPath, append(data, '\n'), 0600); err != nil {
+		return err
+	}
+	h.metrics = map[string]int64{
+		"attempts": attemptsRequired, "threshold_ms": thresholdMS,
+		"p50_ms": report.P50MS, "p95_ms": report.P95MS, "max_ms": report.MaxMS,
+	}
+	return nil
+}
+
 func qaBindingID(method string) uint32 {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte("main.UIService." + method))
@@ -974,6 +1197,7 @@ func qaRunOwnedChild(cmd *exec.Cmd) ([]byte, error) {
 }
 
 func TestNativeSwitchCase(t *testing.T) {
+	t009Mode := os.Getenv("DOTWAY_NATIVE_QA_T009") == "1"
 	raw := os.Getenv("DOTWAY_NATIVE_QA_CASE")
 	if raw == "" {
 		t.Skip("only launched by TestNativeSwitch50")
@@ -999,6 +1223,17 @@ func TestNativeSwitchCase(t *testing.T) {
 	started := time.Now()
 	record := qaRecord{ID: fmt.Sprintf("W%02d", n), Name: qaNames[n-1], Result: "FAIL", Layer: "hidden-native-WebView2 + product frontend/UIService/ConnectionManager + synthetic CLI"}
 	f := qaNewFixture(n)
+	if t009Mode {
+		record.ID = "T009-175"
+		record.Name = "truthful_ready_latency_30_native_synthetic_route"
+		f.State = "stopped"
+		f.Enrolled = true
+		f.Wanted = false
+		f.Running = false
+		f.Installed = true
+		f.Enabled = true
+		f.Identity = "fixture-device-t009"
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -1059,7 +1294,7 @@ func TestNativeSwitchCase(t *testing.T) {
 	// Keep the hidden window out of WindowManager so mode changes cannot focus,
 	// show or center a native window. The actual frontend still changes view.
 	ui := NewUIService(app, controller, prefs, wm, "0.2.0-qa", "http://127.0.0.1", "http://127.0.0.1")
-	ui.connections = agentctl.NewConnectionManager(controller, func(string) error { f.change(func() { f.Opened++ }); return nil }, func(result agentctl.ConnectionResult) {
+	ui.connections = agentctl.NewConnectionManager(controller, func(result agentctl.ConnectionResult) {
 		app.Event.Emit("dotway:enrollment", EnrollmentEvent{OK: result.Err == nil, Message: result.Message()})
 	})
 	app.RegisterService(application.NewService(ui))
@@ -1072,7 +1307,11 @@ func TestNativeSwitchCase(t *testing.T) {
 		var runErr error
 		select {
 		case <-ready:
-			runErr = h.run(n)
+			if t009Mode {
+				runErr = h.runT009TruthfulReady(filepath.Join(dir, "t009-results.json"))
+			} else {
+				runErr = h.run(n)
+			}
 		case <-time.After(20 * time.Second):
 			runErr = errors.New("hidden native runtime did not become ready")
 		}
@@ -1082,15 +1321,19 @@ func TestNativeSwitchCase(t *testing.T) {
 			record.Error = runErr.Error()
 		}
 		record.Interaction = "native DOM observation and production UI event handlers"
-		switch n {
-		case 15, 16:
-			record.Interaction = "direct UIService idempotence requests with native DOM assertions"
-		case 33, 34:
-			record.Interaction = "initial DOM switch then direct UIService duplicate requests with native DOM assertions"
-		case 35, 36:
-			record.Interaction = "direct UIService alternating requests with native DOM assertions"
-		case 49, 50:
-			record.Interaction = "direct UIService logout then DOM enrollment and native DOM assertions"
+		if t009Mode {
+			record.Interaction = "30 native DOM switch attempts; synthetic routed-tools proof; production UIService/ConnectionManager"
+		} else {
+			switch n {
+			case 15, 16:
+				record.Interaction = "direct UIService idempotence requests with native DOM assertions"
+			case 33, 34:
+				record.Interaction = "initial DOM switch then direct UIService duplicate requests with native DOM assertions"
+			case 35, 36:
+				record.Interaction = "direct UIService alternating requests with native DOM assertions"
+			case 49, 50:
+				record.Interaction = "direct UIService logout then DOM enrollment and native DOM assertions"
+			}
 		}
 		record.Metrics = h.metrics
 		record.DOM = h.last
@@ -1196,29 +1439,23 @@ type qaLiveBackend struct {
 func (b qaLiveBackend) Status(ctx context.Context) (agentctl.Status, error) {
 	return b.controller.Status(ctx)
 }
-func (b qaLiveBackend) Start(ctx context.Context) error {
+func (b qaLiveBackend) Up(ctx context.Context, signingIn func(bool)) (bool, error) {
 	s, e := b.controller.Status(ctx)
 	if e != nil {
-		return e
+		return false, e
 	}
 	if s.NeedsEnrollment() {
-		return errors.New("LIVE BLOCKED: approved authentication is required")
+		return false, errors.New("LIVE BLOCKED: approved authentication is required")
 	}
 	if strings.TrimSuffix(s.Gateway, "/") != strings.TrimSuffix(b.origin, "/") {
-		return errors.New("LIVE BLOCKED: profile Gateway differs from the explicit UAT origin")
+		return false, errors.New("LIVE BLOCKED: profile Gateway differs from the explicit UAT origin")
 	}
-	if !s.Service.Installed || !s.Service.Enabled || s.Service.Manager != "windows-user-startup" {
-		return errors.New("LIVE BLOCKED: existing enabled Windows registration is required")
+	if !s.Service.Installed || !s.Service.Enabled || s.Service.Manager != "windows-user-startup" || s.NeedsCore() {
+		return false, errors.New("LIVE BLOCKED: registration changes are forbidden")
 	}
-	return b.controller.Start(ctx)
+	return b.controller.Up(ctx, signingIn)
 }
-func (b qaLiveBackend) Disconnect(ctx context.Context) error { return b.controller.Disconnect(ctx) }
-func (b qaLiveBackend) RepairBackground(context.Context) error {
-	return errors.New("LIVE BLOCKED: registration changes are forbidden")
-}
-func (b qaLiveBackend) Enroll(context.Context, func(string) error) error {
-	return errors.New("LIVE BLOCKED: enrollment is forbidden")
-}
+func (b qaLiveBackend) Down(ctx context.Context) error { return b.controller.Down(ctx) }
 func (b qaLiveBackend) LogoutProfile(context.Context) error {
 	return errors.New("LIVE BLOCKED: logout is forbidden")
 }
@@ -1614,7 +1851,7 @@ func TestNativeSwitchLive(t *testing.T) {
 			report["restore_skipped"] = "pending manager work did not drain; a direct Start could race late OFF"
 		} else if statusErr != nil || !current.Connected() {
 			report["guarded_restore_used"] = true
-			if restoreErr := guarded.Start(restore); restoreErr != nil {
+			if _, restoreErr := guarded.Up(restore, nil); restoreErr != nil {
 				report["restore_error"] = restoreErr.Error()
 				runErr = errors.Join(runErr, fmt.Errorf("LIVE guarded restore: %w", restoreErr))
 			}
@@ -1704,7 +1941,7 @@ func TestNativeSwitchLive(t *testing.T) {
 	wm := NewWindowManager(app, prefs)
 	w := app.Window.NewWithOptions(application.WebviewWindowOptions{Name: "qa-live", Title: "Dotway hidden live smoke", Width: 420, Height: 560, Hidden: true, DisableResize: true, URL: "/?window=main", Windows: application.WindowsWindow{HiddenOnTaskbar: true}})
 	ui := NewUIService(app, controller, prefs, wm, "0.2.0-qa", "https://uat.trydotway.com", origin)
-	manager = agentctl.NewConnectionManager(guarded, func(string) error { return errors.New("LIVE forbidden browser/enrollment") }, func(r agentctl.ConnectionResult) {
+	manager = agentctl.NewConnectionManager(guarded, func(r agentctl.ConnectionResult) {
 		app.Event.Emit("dotway:enrollment", EnrollmentEvent{OK: r.Err == nil, Message: r.Message()})
 	})
 	ui.connections = manager

@@ -12,10 +12,8 @@ import (
 // starting the Agent after a newer OFF or logout.
 type ConnectionBackend interface {
 	Status(context.Context) (Status, error)
-	Start(context.Context) error
-	RepairBackground(context.Context) error
-	Disconnect(context.Context) error
-	Enroll(context.Context, func(string) error) error
+	Up(ctx context.Context, signingIn func(bool)) (signedIn bool, err error)
+	Down(context.Context) error
 	LogoutProfile(context.Context) error
 }
 
@@ -34,26 +32,25 @@ type ConnectionResult struct {
 }
 
 type ConnectionManager struct {
-	mu               sync.Mutex
-	backend          ConnectionBackend
-	openVerification func(string) error
-	completed        func(ConnectionResult)
-	wanted           bool
-	pending          bool
-	enrolling        bool
-	worker           bool
-	closed           bool
-	workerDone       chan struct{}
-	connecting       bool
-	revision         uint64
-	cancel           context.CancelFunc
-	failure          string
-	logoutRequested  bool
-	logoutWaiters    []chan error
+	mu              sync.Mutex
+	backend         ConnectionBackend
+	completed       func(ConnectionResult)
+	wanted          bool
+	pending         bool
+	enrolling       bool
+	worker          bool
+	closed          bool
+	workerDone      chan struct{}
+	connecting      bool
+	revision        uint64
+	cancel          context.CancelFunc
+	failure         string
+	logoutRequested bool
+	logoutWaiters   []chan error
 }
 
-func NewConnectionManager(backend ConnectionBackend, open func(string) error, completed func(ConnectionResult)) *ConnectionManager {
-	return &ConnectionManager{backend: backend, openVerification: open, completed: completed}
+func NewConnectionManager(backend ConnectionBackend, completed func(ConnectionResult)) *ConnectionManager {
+	return &ConnectionManager{backend: backend, completed: completed}
 }
 
 func (m *ConnectionManager) State() ConnectionIntentState {
@@ -213,9 +210,11 @@ func (m *ConnectionManager) disconnect(ctx context.Context) error {
 	if err == nil && !status.AgentRunning && !status.Service.Running && status.ConnectionWanted != nil && !*status.ConnectionWanted {
 		return nil
 	}
-	return m.backend.Disconnect(ctx)
+	return m.backend.Down(ctx)
 }
 
+// connect leaves everything to the core. Only a connection that is already as
+// it should be needs no command.
 func (m *ConnectionManager) connect(ctx context.Context) (bool, error) {
 	status, err := m.status(ctx)
 	if err != nil {
@@ -224,50 +223,14 @@ func (m *ConnectionManager) connect(ctx context.Context) (bool, error) {
 	if err = ctx.Err(); err != nil {
 		return false, err
 	}
-	if status.Connected() && !(status.Service.Installed && !status.Service.Enabled) {
+	if status.Connected() && !(status.Service.Installed && !status.Service.Enabled) && !status.NeedsCore() {
 		return false, nil
 	}
-	enrolled := false
-	if status.NeedsEnrollment() {
+	return m.backend.Up(ctx, func(signingIn bool) {
 		m.mu.Lock()
-		m.enrolling = true
+		m.enrolling = signingIn
 		m.mu.Unlock()
-		err = m.backend.Enroll(ctx, m.openVerification)
-		m.mu.Lock()
-		m.enrolling = false
-		m.mu.Unlock()
-		if err != nil {
-			return false, err
-		}
-		if err = ctx.Err(); err != nil {
-			return false, err
-		}
-		enrolled = true
-		status, err = m.status(ctx)
-		if err != nil {
-			return enrolled, err
-		}
-	}
-	if err = ctx.Err(); err != nil {
-		return enrolled, err
-	}
-	needsEnable := status.Service.Installed && !status.Service.Enabled
-	if (status.Connected() || status.Service.Running) && !needsEnable {
-		return enrolled, nil
-	}
-	actionCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
-	defer cancel()
-	if status.Service.Installed && !needsEnable {
-		err = m.backend.Start(actionCtx)
-	} else {
-		// An installed but disabled unit cannot honor ON at the next login.
-		// Repair re-enables registration; starting an active unit is a no-op.
-		err = m.backend.RepairBackground(actionCtx)
-	}
-	if err == nil {
-		err = ctx.Err()
-	}
-	return enrolled, err
+	})
 }
 
 func (r ConnectionResult) Message() string {
@@ -275,19 +238,20 @@ func (r ConnectionResult) Message() string {
 		if errors.Is(r.Err, context.DeadlineExceeded) {
 			return "The connection action timed out. Check Diagnostics and try again."
 		}
-		if r.Wanted {
-			return "Could not connect Dotway. " + ActionErrorMessage(r.Err)
+		var core *CoreError
+		if errors.As(r.Err, &core) && ActionErrorMessage(core) != ActionErrorMessage(nil) {
+			return ActionErrorMessage(core) // already says what happened
 		}
-		return "Could not stop Dotway. " + ActionErrorMessage(r.Err)
+		if r.Wanted {
+			return "Dotway could not connect. Open Diagnostics for the reason."
+		}
+		return "Dotway could not be turned off. Open Diagnostics for the reason."
 	}
 	if r.Logout {
-		return "Dotway profile logged out."
-	}
-	if r.Enrolled {
-		return "Device enrollment completed. Starting Dotway."
+		return "This computer is signed out."
 	}
 	if r.Wanted {
-		return "Connecting Dotway."
+		return "This computer is connected." // the core waits until it is
 	}
-	return "Dotway background Agent stopped."
+	return "Dotway is off on this computer."
 }

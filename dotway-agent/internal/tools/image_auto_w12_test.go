@@ -163,6 +163,23 @@ func TestW12AutoCodecRunsAfterConsentAndScopedMasking(t *testing.T) {
 	}
 }
 
+// The catalog offers the auto hints for the final observation as well.
+func TestFinalObservationAcceptsAutoHints(t *testing.T) {
+	v, f, g := newScopedFixture()
+	g.granted[f.window.ScopeID] = true
+	args := v2Args(map[string]any{"type": "key", "keys": "enter"})
+	args["observe"] = map[string]any{"mode": "window", "format": "auto", "readability": "text", "deadline_ms": 75, "target_bytes": 65536}
+	if _, _, err := parseDesktopUseV2(v, args); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"type", "scope_id", "quality"} {
+		args["observe"] = map[string]any{"mode": "window", field: "x"}
+		if _, _, err := parseDesktopUseV2(v, args); err == nil {
+			t.Fatalf("observe field %q accepted", field)
+		}
+	}
+}
+
 func TestW12DesktopUseAutoObserve(t *testing.T) {
 	v, f, g := newScopedFixture()
 	g.granted[f.window.ScopeID] = true

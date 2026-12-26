@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"dotway.dev/agent/internal/buildinfo"
+	"dotway.dev/agent/internal/cliruntime"
 	"dotway.dev/agent/internal/contracts"
+	"dotway.dev/agent/internal/control"
 	"dotway.dev/agent/internal/engine"
 	"dotway.dev/agent/internal/policy"
 	"dotway.dev/agent/internal/remote"
@@ -40,6 +42,9 @@ type commonOptions struct {
 }
 
 func main() {
+	if name, args := os.Args[0], os.Args[1:]; useCLI(name, args) {
+		os.Exit(runCLI(args))
+	}
 	command, args := splitCommand(os.Args[1:])
 	var err error
 	switch command {
@@ -53,6 +58,8 @@ func main() {
 		err = serviceCommand(append([]string{"stop"}, args...))
 	case "service-run":
 		err = serviceRun(args)
+	case "service-guard":
+		err = platformservice.RunGuard(args)
 	case "status":
 		err = status(args)
 	case "logout":
@@ -73,6 +80,8 @@ func main() {
 		err = configCommand(args)
 	case "computer-use":
 		err = computerUseCommand(args)
+	case "__capture-worker":
+		err = captureWorkerCommand(args)
 	case "version":
 		writeVersion(os.Stdout)
 	case "help":
@@ -170,6 +179,10 @@ func registry(stateDir string) (*engine.Registry, error) {
 }
 
 func registryForSession(ctx context.Context, stateDir string) (*engine.Registry, error) {
+	return registryForSessionWithTaskContext(ctx, stateDir, nil)
+}
+
+func registryForSessionWithTaskContext(ctx context.Context, stateDir string, taskContexts *tools.TaskContextRegistry) (*engine.Registry, error) {
 	stateDir, err := remote.ResolveStateDir(stateDir)
 	if err != nil {
 		return nil, err
@@ -178,7 +191,7 @@ func registryForSession(ctx context.Context, stateDir string) (*engine.Registry,
 	if err != nil {
 		return nil, err
 	}
-	if err = tools.RegisterCoreForSession(ctx, result, stateDir); err != nil {
+	if err = tools.RegisterCoreForSessionWithTaskContext(ctx, result, stateDir, taskContexts); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -200,7 +213,11 @@ func prepareRemoteDisconnect(stateDir string) error {
 }
 
 func remoteRegistryForSession(ctx context.Context, stateDir string) (*engine.Registry, error) {
-	result, err := registryForSession(ctx, stateDir)
+	return remoteRegistryForSessionWithTaskContext(ctx, stateDir, nil)
+}
+
+func remoteRegistryForSessionWithTaskContext(ctx context.Context, stateDir string, taskContexts *tools.TaskContextRegistry) (*engine.Registry, error) {
+	result, err := registryForSessionWithTaskContext(ctx, stateDir, taskContexts)
 	if err != nil {
 		return nil, err
 	}
@@ -284,7 +301,11 @@ func resolvedState(options commonOptions) (string, error) {
 }
 
 func remoteConfig(options commonOptions, stateDir string) remote.Config {
-	return remote.Config{
+	return remoteConfigWithTaskContext(options, stateDir, nil)
+}
+
+func remoteConfigWithTaskContext(options commonOptions, stateDir string, taskContexts *tools.TaskContextRegistry) remote.Config {
+	cfg := remote.Config{
 		ServerURL: options.server, StateDir: stateDir,
 		AgentVersion: buildinfo.Version, RuntimeVersion: "dotway-go-" + buildinfo.Version,
 		ComputerUseState: func() (remote.ComputerUseState, bool, error) {
@@ -297,9 +318,34 @@ func remoteConfig(options commonOptions, stateDir string) remote.Config {
 			_, _, err := policy.ApplyRemoteComputerUseState(policy.ComputerUseState{
 				Schema: 1, Enabled: in.Enabled, Revision: in.Revision, Source: in.Source, UpdatedAt: in.UpdatedAt,
 			})
+			if err == nil && !in.Enabled && taskContexts != nil {
+				taskContexts.RetireAll("computer_use_disabled")
+			}
 			return err
 		},
 	}
+	if taskContexts != nil {
+		cfg.ApplyTaskContext = func(ctx context.Context, in remote.TaskContextUpdate) (remote.TaskContextAck, error) {
+			ack, err := taskContexts.Apply(ctx, tools.TaskContextUpdate{
+				Actor: in.Actor, SessionID: in.SessionID, DeviceID: in.DeviceID,
+				Operation: in.Operation, TaskID: in.TaskID, Revision: in.Revision, DisplayTitle: in.DisplayTitle,
+			})
+			return remote.TaskContextAck{
+				TaskID: ack.TaskID, Revision: ack.Revision, Rendered: ack.Rendered,
+				LeaseEpoch: ack.LeaseEpoch, Status: ack.Status,
+			}, err
+		}
+		cfg.RetireTaskContext = taskContexts.RetireAll
+		// Written in the background: a log write must never delay Local Stop.
+		taskContexts.OnRetire = func(reason string, m tools.TaskContextMetrics) {
+			go func() {
+				if mgr, err := policy.Global(); err == nil {
+					mgr.AuditTaskContextRetired(reason, m.Accepted, m.Rejected, m.Rendered, m.Retired, m.LastRevision, m.LastRenderTime)
+				}
+			}()
+		}
+	}
+	return cfg
 }
 
 func enroll(args []string) error {
@@ -314,59 +360,71 @@ func enroll(args []string) error {
 	if err != nil {
 		return err
 	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	waited := false
+	deviceID, err := enrollDevice(ctx, options, stateDir, *timeout, func(pending *remote.Enrollment) {
+		waited = true
+		if pending.Code != "" {
+			fmt.Printf("Dotway verification code: %s\nOpen: %s\n", strings.ToUpper(pending.Code), pending.VerificationURL)
+		} else if pending.Status == "verified" {
+			fmt.Println("Dotway verification is complete. Finish approval in the sign-in page already opened.")
+		} else {
+			fmt.Println("Dotway enrollment is awaiting approval.")
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if waited {
+		fmt.Printf("Dotway device %s approved.\n", deviceID)
+	} else {
+		fmt.Printf("Dotway device %s is approved.\n", deviceID)
+	}
+	return nil
+}
+
+// enrollDevice returns once the owner approved this device. pending is called
+// only when the owner still has to act.
+func enrollDevice(ctx context.Context, options commonOptions, stateDir string, timeout time.Duration, pending func(*remote.Enrollment)) (string, error) {
 	identity, err := remote.LoadOrCreateIdentity(stateDir, true)
 	if errors.Is(err, remote.ErrIdentityMismatch) {
 		// Explicit interactive enrollment, never background repair.
 		if err = remote.ClearAuthorization(stateDir, true); err != nil {
-			return err
+			return "", err
 		}
 		identity, err = remote.LoadOrCreateIdentity(stateDir, true)
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	client, err := remote.NewClient(remoteConfig(options, stateDir), identity)
 	if err != nil {
-		return err
+		return "", err
 	}
-	pairing, pending, err := client.EnsureApproved(context.Background(), true)
+	pairing, enrollment, err := client.EnsureApproved(ctx, true)
 	if remote.AuthenticationFailure(err) {
 		if err = remote.ClearAuthorization(stateDir, true); err != nil {
-			return err
+			return "", err
 		}
 		identity, err = remote.LoadOrCreateIdentity(stateDir, true)
 		if err != nil {
-			return err
+			return "", err
 		}
 		client, err = remote.NewClient(remoteConfig(options, stateDir), identity)
 		if err != nil {
-			return err
+			return "", err
 		}
-		pairing, pending, err = client.EnsureApproved(context.Background(), true)
+		pairing, enrollment, err = client.EnsureApproved(ctx, true)
 	}
-	if err != nil {
-		return err
+	if err != nil || enrollment == nil {
+		return identity.DeviceID, err
 	}
-	if pending == nil {
-		fmt.Printf("Dotway device %s is approved.\n", identity.DeviceID)
-		return nil
-	}
-	if pending.Code != "" {
-		fmt.Printf("Dotway verification code: %s\nOpen: %s\n", strings.ToUpper(pending.Code), pending.VerificationURL)
-	} else if pending.Status == "verified" {
-		fmt.Println("Dotway verification is complete. Finish approval in the sign-in page already opened.")
-	} else {
-		fmt.Println("Dotway enrollment is awaiting approval.")
-	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	pending(enrollment)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	ctx, timeoutCancel := context.WithTimeout(ctx, *timeout)
-	defer timeoutCancel()
-	if _, err = client.WaitApproved(ctx, pairing); err != nil {
-		return err
-	}
-	fmt.Printf("Dotway device %s approved.\n", identity.DeviceID)
-	return nil
+	_, err = client.WaitApproved(ctx, pairing)
+	return identity.DeviceID, err
 }
 
 func connect(args []string) error {
@@ -463,18 +521,20 @@ func runRemote(ctx context.Context, options commonOptions) (runErr error) {
 		}
 		return fmt.Errorf("%w: %v", remote.ErrIdentityMismatch, err)
 	}
-	client, err := remote.NewClient(remoteConfig(options, stateDir), identity)
+	taskContexts := tools.NewTaskContextRegistry()
+	cfg := remoteConfigWithTaskContext(options, stateDir, taskContexts)
+	client, err := remote.NewClient(cfg, identity)
 	if err != nil {
 		return err
 	}
 	if err = client.WaitUntilApproved(ctx); err != nil {
 		return err
 	}
-	reg, err := remoteRegistryForSession(ctx, stateDir)
+	reg, err := remoteRegistryForSessionWithTaskContext(ctx, stateDir, taskContexts)
 	if err != nil {
 		return err
 	}
-	runner, err := remote.NewRunner(remoteConfig(options, stateDir), identity, reg)
+	runner, err := remote.NewRunner(cfg, identity, reg)
 	if err != nil {
 		return err
 	}
@@ -526,7 +586,25 @@ func status(args []string) error {
 	if err != nil {
 		return err
 	}
-	output := map[string]any{"product": "Dotway", "state_dir": stateDir}
+	raw, _ := json.MarshalIndent(statusDocument(stateDir), "", "  ")
+	fmt.Println(string(raw))
+	return nil
+}
+
+// statusDocument is the machine-readable status the App parses.
+func statusDocument(stateDir string) map[string]any {
+	output := map[string]any{"product": "Dotway", "state_dir": stateDir, "version": buildinfo.Version}
+	if store, err := cliruntime.Open(); err == nil {
+		output["managed_by"] = control.OwnerNone
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if registration, err := platformservice.CurrentRegistration(ctx); err == nil && registration.Installed {
+			output["managed_by"] = control.OwnerOther
+			if store.Owns(registration.BinaryPath) {
+				output["managed_by"] = control.OwnerCLI
+			}
+		}
+		cancel()
+	}
 	if wanted, intentErr := remote.ConnectionWanted(stateDir); intentErr == nil {
 		output["connection_wanted"] = wanted
 	}
@@ -549,9 +627,7 @@ func status(args []string) error {
 	if serviceErr == nil {
 		output["service"] = serviceStatus
 	}
-	raw, _ := json.MarshalIndent(output, "", "  ")
-	fmt.Println(string(raw))
-	return nil
+	return output
 }
 
 func logout(args []string) error {
@@ -565,14 +641,28 @@ func logout(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err = remote.WriteConnectionIntent(stateDir, "stopped"); err != nil {
+	revoked, err := logoutProfile(stateDir, options)
+	if err != nil {
 		return err
+	}
+	if revoked {
+		fmt.Println("Dotway profile logged out and Gateway enrollment revoked. Connect again to enroll this device.")
+	} else {
+		fmt.Println("Dotway profile logged out locally. Connect again to enroll this device.")
+	}
+	return nil
+}
+
+// logoutProfile stops the Agent and removes the local profile. revoked is
+// false when the Gateway could not confirm the revocation.
+func logoutProfile(stateDir string, options commonOptions) (revoked bool, err error) {
+	if err = remote.WriteConnectionIntent(stateDir, "stopped"); err != nil {
+		return false, err
 	}
 	if err = platformservice.Stop(); err != nil {
-		return err
+		return false, err
 	}
 
-	revoked := false
 	pairing, pairingErr := remote.LoadPairing(stateDir)
 	identity, identityErr := remote.LoadOrCreateIdentity(stateDir, false)
 	if identityErr != nil && !errors.Is(identityErr, os.ErrNotExist) {
@@ -592,15 +682,7 @@ func logout(args []string) error {
 			}
 		}
 	}
-	if err = remote.ClearProfile(stateDir); err != nil {
-		return err
-	}
-	if revoked {
-		fmt.Println("Dotway profile logged out and Gateway enrollment revoked. Connect again to enroll this device.")
-	} else {
-		fmt.Println("Dotway profile logged out locally. Connect again to enroll this device.")
-	}
-	return nil
+	return revoked, remote.ClearProfile(stateDir)
 }
 
 func unenroll(args []string) error {

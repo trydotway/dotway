@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,13 @@ import (
 const (
 	Name        = "dotway-agent"
 	DisplayName = "Dotway Agent"
+)
+
+// Output and Errors receive what the operating system's service tool prints.
+// The interactive CLI redirects both so they cannot corrupt its own output.
+var (
+	Output io.Writer = os.Stdout
+	Errors io.Writer = os.Stderr
 )
 
 type Config struct {
@@ -57,6 +65,12 @@ func RunManaged(run func(context.Context) error) error {
 	return runManaged(run)
 }
 
+// RunGuard waits for the Agent named in args and starts it again unless it ended
+// on purpose. Only Windows needs it, and only the Agent starts it.
+func RunGuard(args []string) error {
+	return runGuard(args)
+}
+
 func PreflightInstall() error {
 	return preflightInstall()
 }
@@ -90,6 +104,9 @@ func Restart() error {
 func Uninstall() error {
 	return uninstall()
 }
+
+// Available reports whether this session can manage a background Agent at all.
+func Available() error { return available() }
 
 func CurrentStatus() (Status, error) {
 	return status()

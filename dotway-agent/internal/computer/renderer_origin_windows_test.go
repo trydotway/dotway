@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -56,6 +57,7 @@ type originFixtureSpec struct {
 	Class     string
 	Spawn     string // executable that the owner starts as its renderer
 	Child     Bounds
+	Sandbox   bool // the renderer runs with the rights of a browser's GPU process
 	Protected bool
 	Stdin     bool // stop when the test closes the pipe
 }
@@ -163,6 +165,18 @@ func runOriginFixture(spec originFixtureSpec) error {
 	case "decoy":
 		style = goldenWS_POPUP
 	}
+	if spec.Role == "renderer" && spec.Sandbox {
+		// Windows refuses a parent of higher integrity here. As in Chromium,
+		// the surface starts under a hidden window of its own process and the
+		// side with more rights moves it into the browser window.
+		static, _ := windows.UTF16PtrFromString("Static")
+		hidden, _, err := createWindowW.Call(goldenWS_EX_TOOLWINDOW|goldenWS_EX_NOACTIVATE, uintptr(unsafe.Pointer(static)), 0, goldenWS_POPUP, 0, 0, 1, 1, 0, 0, instance, 0)
+		if hidden == 0 {
+			return winError("CreateWindowExW", err)
+		}
+		defer destroyWindow.Call(hidden)
+		spec.Parent = hidden
+	}
 	b := spec.Bounds
 	hwnd, _, err := createWindowW.Call(ex, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(title)), style,
 		uintptr(int64(b.X)), uintptr(int64(b.Y)), uintptr(b.Width), uintptr(b.Height), spec.Parent, 0, instance, 0)
@@ -183,8 +197,16 @@ func runOriginFixture(spec originFixtureSpec) error {
 		return err
 	}
 	if spec.Spawn != "" {
-		child := originCommand(spec.Spawn, originFixtureSpec{Role: "renderer", Class: chromiumRendererClass, Parent: hwnd, Bounds: spec.Child})
+		child := originCommand(spec.Spawn, originFixtureSpec{Role: "renderer", Class: chromiumRendererClass, Parent: hwnd, Bounds: spec.Child, Sandbox: spec.Sandbox})
 		child.Stdout = os.Stdout
+		if spec.Sandbox {
+			token, err := restrictedToken()
+			if err != nil {
+				return err
+			}
+			defer token.Close()
+			child.SysProcAttr.Token = syscall.Token(token)
+		}
 		if err := child.Start(); err != nil {
 			return err
 		}
@@ -225,6 +247,42 @@ func originCommand(exe string, spec originFixtureSpec) *exec.Cmd {
 	cmd.Env = append(os.Environ(), originSpec+"="+string(raw))
 	cmd.SysProcAttr = &windows.SysProcAttr{HideWindow: true}
 	return cmd
+}
+
+// restrictedToken is this process's token as Chromium gives it to its GPU
+// process: no rights of an administrator and low integrity.
+func restrictedToken() (windows.Token, error) {
+	var own, restricted windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ALL_ACCESS, &own); err != nil {
+		return 0, err
+	}
+	defer own.Close()
+	// Windows calls a token elevated as long as one of these groups counts:
+	// Administrators, and local accounts that belong to it.
+	var deny [2]windows.SIDAndAttributes
+	for i, group := range []string{"S-1-5-32-544", "S-1-5-114"} {
+		sid, err := windows.StringToSid(group)
+		if err != nil {
+			return 0, err
+		}
+		deny[i].Sid = sid
+	}
+	create := windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateRestrictedToken")
+	const disableMaxPrivilege = 1
+	if ok, _, err := create.Call(uintptr(own), disableMaxPrivilege, uintptr(len(deny)), uintptr(unsafe.Pointer(&deny[0])), 0, 0, 0, 0, uintptr(unsafe.Pointer(&restricted))); ok == 0 {
+		return 0, winError("CreateRestrictedToken", err)
+	}
+	low, err := windows.CreateWellKnownSid(windows.WinLowLabelSid)
+	if err != nil {
+		restricted.Close()
+		return 0, err
+	}
+	label := windows.Tokenmandatorylabel{Label: windows.SIDAndAttributes{Sid: low, Attributes: windows.SE_GROUP_INTEGRITY}}
+	if err := windows.SetTokenInformation(restricted, windows.TokenIntegrityLevel, (*byte)(unsafe.Pointer(&label)), label.Size()); err != nil {
+		restricted.Close()
+		return 0, err
+	}
+	return restricted, nil
 }
 
 type originFixture struct {
@@ -352,6 +410,21 @@ func (f *originFixture) describe(owner, renderer uintptr) originWindow {
 	return originWindow{rect: w.Bounds.rectangle(), client: windowsClientBounds(owner), child: child.image(), scope: w.ScopeID}
 }
 
+// checkSandboxed proves that the fixture has the tokens of a real browser. An
+// ordinary user has no elevated owner to test, so there both sides are equal.
+func (f *originFixture) checkSandboxed(owner, renderer uintptr) {
+	f.t.Helper()
+	o, err := describeWindowsWindow(owner, false)
+	r, rerr := describeWindowsWindow(renderer, false)
+	if err != nil || rerr != nil {
+		f.t.Fatal(err, rerr)
+	}
+	f.t.Logf("owner elevated=%v, renderer elevated=%v controllable=%v", o.Elevated, r.Elevated, r.Controllable)
+	if r.Elevated || o.Elevated != windows.GetCurrentProcessToken().IsElevated() {
+		f.t.Fatal("the fixture does not reproduce the sandbox of a browser")
+	}
+}
+
 // compare counts renderer pixels that are exact, opaque black or anything
 // else, skipping covered areas and the quadrant seams.
 func (f *originFixture) compare(shot originShot, region image.Rectangle, w originWindow, skip image.Rectangle) (exact, black, other int) {
@@ -445,10 +518,13 @@ func TestNativeRendererOriginFixture(t *testing.T) {
 		class     string
 		child     Bounds
 		protected bool
+		sandbox   bool
 		visible   bool
 	}{
 		{name: "window-own-renderer", spawn: self, child: Bounds{Width: 362, Height: 220}, visible: true},
 		{name: "renderer-larger-than-window", spawn: self, child: oversized, visible: true},
+		{name: "sandboxed-renderer", spawn: self, child: fits, sandbox: true, visible: true},
+		{name: "sandboxed-other-app", spawn: foreign, child: fits, sandbox: true},
 		{name: "same-app-other-creator", outside: true, class: chromiumRendererClass, child: fits},
 		{name: "other-app-renderer", spawn: foreign, child: fits},
 		{name: "same-app-unknown-surface", outside: true, class: "DotwayQAUnknownSurface", child: fits},
@@ -456,7 +532,7 @@ func TestNativeRendererOriginFixture(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &originFixture{t: t, events: make(chan originFixtureEvent, 16), pids: map[int]bool{}}
-			f.start(self, originFixtureSpec{Role: "owner", Class: "DotwayQAOriginOwner", Bounds: place, Spawn: tc.spawn, Child: tc.child, Protected: tc.protected})
+			f.start(self, originFixtureSpec{Role: "owner", Class: "DotwayQAOriginOwner", Bounds: place, Spawn: tc.spawn, Child: tc.child, Protected: tc.protected, Sandbox: tc.sandbox})
 			owner := f.wait("owner")
 			if tc.outside {
 				f.start(self, originFixtureSpec{Role: "renderer", Class: tc.class, Parent: owner.HWND, Bounds: tc.child})
@@ -465,8 +541,16 @@ func TestNativeRendererOriginFixture(t *testing.T) {
 			if owner.PID == renderer.PID {
 				t.Fatal("fixture did not cross a process boundary")
 			}
+			if tc.sandbox {
+				if old, _, err := user32.NewProc("SetParent").Call(renderer.HWND, owner.HWND); old == 0 {
+					t.Fatal(winError("SetParent", err))
+				}
+			}
 			time.Sleep(250 * time.Millisecond)
 			w := f.describe(owner.HWND, renderer.HWND)
+			if tc.sandbox {
+				f.checkSandboxed(owner.HWND, renderer.HWND)
+			}
 			granted := func(c Window) bool { return c.Controllable && c.ScopeID == w.scope }
 			content := w.client.Intersect(w.child)
 			f.checkForeground()
@@ -596,6 +680,7 @@ func TestNativeRendererOriginInventory(t *testing.T) {
 	type row struct {
 		app, renderer, decision string
 		created                 bool
+		windowHigh, childHigh   bool
 		origin                  rendererOrigin
 	}
 	seen := map[row]int{}
@@ -615,7 +700,7 @@ func TestNativeRendererOriginInventory(t *testing.T) {
 				continue
 			}
 			origin := windowsRendererOrigin(windowsScopeLayer{hwnd: hwnd, window: w}, foreignChildEntry{hwnd: child, pid: uint32(c.PID)})
-			r := row{app: w.ProcessName, renderer: c.ProcessName, decision: "masked", created: origin.spawnedBy(w), origin: origin}
+			r := row{app: w.ProcessName, renderer: c.ProcessName, decision: "masked", created: origin.spawnedBy(w), windowHigh: w.Elevated, childHigh: c.Elevated, origin: origin}
 			if independentlyApprovedRenderer(w, c, chromiumRendererClass, origin, func(x Window) bool { return x.Controllable && x.ScopeID == w.ScopeID }) {
 				r.decision = "own content"
 			}
@@ -623,7 +708,7 @@ func TestNativeRendererOriginInventory(t *testing.T) {
 		}
 	}
 	for r, n := range seen {
-		t.Logf("%s: renderer=%s decision=%q windows=%d created_by_window=%t direct=%t same_user=%t capturable=%t",
-			r.app, r.renderer, r.decision, n, r.created, r.origin.attached, r.origin.sameUser, r.origin.capturable)
+		t.Logf("%s: renderer=%s decision=%q windows=%d created_by_window=%t window_elevated=%t renderer_elevated=%t direct=%t same_user=%t capturable=%t",
+			r.app, r.renderer, r.decision, n, r.created, r.windowHigh, r.childHigh, r.origin.attached, r.origin.sameUser, r.origin.capturable)
 	}
 }

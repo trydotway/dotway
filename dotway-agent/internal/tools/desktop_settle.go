@@ -11,11 +11,18 @@ import (
 
 type settleOptions struct {
 	Min, Stable, Timeout, Interval time.Duration
+	// Reacted is enough standing still after the window has changed, for a step
+	// whose next one waits for its own target. 0 asks for Stable always.
+	Reacted time.Duration
 }
 
 var defaultSettle = settleOptions{Min: 30 * time.Millisecond, Stable: 120 * time.Millisecond, Timeout: 1500 * time.Millisecond, Interval: 40 * time.Millisecond}
 
 func (o settleOptions) enabled() bool { return o.Timeout > 0 }
+
+// fixed reports a plain wait of Min (stable_ms 0). It looks at no pixels, so a
+// caller can keep the pace of a game or an animation that never stands still.
+func (o settleOptions) fixed() bool { return o.enabled() && o.Stable == 0 }
 
 type settleResult struct {
 	Settled, Changed bool
@@ -156,7 +163,7 @@ func (v *visionRuntime) settle(ctx context.Context, inScope func(computer.Window
 		now := time.Now()
 		if sample != last {
 			last, lastChange = sample, now
-		} else if now.Sub(lastChange) >= opts.Stable {
+		} else if still := now.Sub(lastChange); still >= opts.Stable || opts.Reacted > 0 && result.Changed && still >= opts.Reacted {
 			result.Settled = true
 			result.Elapsed = time.Since(start)
 			return result, nil

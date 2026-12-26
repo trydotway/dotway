@@ -3,15 +3,21 @@ package computer
 import (
 	"bytes"
 	_ "embed"
+	"golang.org/x/image/font/gofont/gobold"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/png"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	xd "golang.org/x/image/draw"
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/gofont/goregular"
+	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/math/fixed"
 )
 
 // Only presentation survives across successful calls. This is not a grant TTL.
@@ -28,6 +34,10 @@ var goldenControlLogoPNG []byte
 //
 //go:embed brand/status-vi.png
 var statusStrip []byte
+
+var badgeFont = sync.OnceValues(func() (*opentype.Font, error) {
+	return opentype.Parse(goregular.TTF)
+})
 
 var badgeAssets = sync.OnceValues(func() ([2]image.Image, error) {
 	var images [2]image.Image
@@ -134,16 +144,52 @@ const (
 )
 
 type badgePainter struct {
-	dpi                   int
-	base, body, dot, work *image.RGBA
-	text                  [4]*image.RGBA
-	reveal                []uint16
+	vietnamese                *atomic.Bool
+	forceEnglish, lastEnglish bool
+	englishText               [4]*image.RGBA
+	compactVI                 [4]*image.RGBA
+	stopMask                  *image.Alpha
+	dpi                       int
+	base, body, dot, work     *image.RGBA
+	text                      [4]*image.RGBA
+	titleFace, stateFace      font.Face
+	reveal                    []uint16
 }
 
 func scalePiece(im image.Image, src image.Rectangle, w, h int) *image.RGBA {
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	xd.CatmullRom.Scale(dst, dst.Bounds(), im, src, draw.Src, nil)
 	return dst
+}
+func (b *badgePainter) english() bool {
+	return b.forceEnglish || (b.vietnamese != nil && !b.vietnamese.Load())
+}
+
+var badgeBold = sync.OnceValues(func() (*opentype.Font, error) { return opentype.Parse(gobold.TTF) })
+
+func (b *badgePainter) prepareLabels() error {
+	px := func(n int) int { return goldenScale(n, b.dpi) }
+	bold, err := badgeBold()
+	if err != nil {
+		return err
+	}
+	face, err := opentype.NewFace(bold, &opentype.FaceOptions{Size: 9.5, DPI: float64(b.dpi), Hinting: font.HintingFull})
+	if err != nil {
+		return err
+	}
+	defer face.Close()
+	for i, label := range []string{"In control", "Observing", "Waiting", "Stopped"} {
+		im := image.NewRGBA(image.Rect(0, 0, px(140), px(24)))
+		d := font.Drawer{Dst: im, Src: image.White, Face: face}
+		w := d.MeasureString(label).Round()
+		d.Dot = fixed.P((im.Rect.Dx()-w)/2, px(17))
+		d.DrawString(label)
+		b.englishText[i] = im
+		// Use the approved Vietnamese glyph masks for diacritics at small sizes.
+		vi := b.text[i]
+		b.compactVI[i] = scalePiece(vi, vi.Bounds(), px(96), px(16))
+	}
+	return nil
 }
 func newBadge(dpi int) (*badgePainter, error) {
 	assets, err := badgeAssets()
@@ -152,12 +198,31 @@ func newBadge(dpi int) (*badgePainter, error) {
 	}
 	px := func(n int) int { return goldenScale(n, dpi) }
 	b := &badgePainter{dpi: dpi}
+	fontData, err := badgeFont()
+	if err != nil {
+		return nil, err
+	}
+	titleData, err := titleFont()
+	if err != nil {
+		return nil, err
+	}
+	b.titleFace, err = opentype.NewFace(titleData, &opentype.FaceOptions{Size: 9, DPI: float64(dpi), Hinting: font.HintingFull})
+	if err != nil {
+		return nil, err
+	}
+	b.stateFace, err = opentype.NewFace(fontData, &opentype.FaceOptions{Size: 6.5, DPI: float64(dpi), Hinting: font.HintingFull})
+	if err != nil {
+		return nil, err
+	}
 	b.base = image.NewRGBA(image.Rect(0, 0, px(188), px(84)))
 	b.work = image.NewRGBA(b.base.Rect)
 	b.body = scalePiece(assets[0], assets[0].Bounds(), px(68), px(44))
 	b.dot = scalePiece(assets[0], image.Rect(47, 0, 219, 171), px(18), px(18))
 	for i := range b.text {
 		b.text[i] = scalePiece(assets[1], image.Rect(0, i*96, 560, (i+1)*96), px(140), px(24))
+	}
+	if err := b.prepareLabels(); err != nil {
+		return nil, err
 	}
 	b.reveal = make([]uint16, b.body.Rect.Dx()*b.body.Rect.Dy())
 	total := badgeRoute[len(badgeRoute)-1].r + 67
@@ -187,56 +252,118 @@ func newBadge(dpi int) (*badgePainter, error) {
 			b.reveal[i] = uint16(65535 * unit(at/total))
 		}
 	}
-	// The surface itself is translucent. Never sample or cache desktop pixels.
+	// Keep the pill translucent even when the compositor supplies no material.
+	// All distances are logical pixels. Feather edges by one physical pixel.
 	s := float64(dpi) / 96
+	b.stopMask = image.NewAlpha(image.Rect(px(162), px(54), px(174), px(66)))
 	for y := 0; y < b.base.Rect.Dy(); y++ {
 		for x := 0; x < b.base.Rect.Dx(); x++ {
 			fx, fy := (float64(x)+.5)/s, (float64(y)+.5)/s
 			d := 20 - math.Hypot(max(0, math.Abs(fx-94)-74), fy-60)
-			if d < -.5/s {
+			coverage := unit(.5 + d*s)
+			if coverage == 0 {
 				continue
 			}
-			rim := unit(1.35 - d*s)
-			lit := .58*math.Exp(-math.Abs(fy-40)/5) + .23*math.Exp(-math.Abs(fy-80)/3) + .09*math.Cos(fx/26)
-			v := unit(lit + .64*rim)
-			c := color.NRGBA{byte(35 + 170*v), byte(55 + 170*v), byte(104 + 143*v), byte((202 + 31*rim) * unit(.5+d*s))}
-			sd := 13.2 - math.Hypot(fx-168, fy-60)
-			if sd > 0 {
-				c = color.NRGBA{255, 255, 255, 255}
+
+			// A fine specular rim and two soft highlights leave the text band dark.
+			rim := unit(.5 + (.88-d)*s)
+			top, bottom := math.Exp(-math.Abs(fy-40)/5), math.Exp(-math.Abs(fy-80)/3)
+			v := unit(.27*top + .19*bottom + .055*math.Cos(fx/25) + .69*rim)
+			a := (174 - 30*top - 22*bottom + 55*rim) * coverage
+			b.base.Set(x, y, color.NRGBA{byte(27 + 186*v), byte(48 + 177*v), byte(103 + 152*v), byte(a + .5)})
+
+			dx, dy := math.Abs(fx-168), math.Abs(fy-60)
+			if disk := unit(.5 + (13.2-math.Hypot(dx, dy))*s); disk > 0 {
+				// Composite white over the tint, including the antialiased edge.
+				c := b.base.RGBAAt(x, y)
+				mix := func(v byte) byte { return byte(float64(v) + (255-float64(v))*disk + .5) }
+				b.base.SetRGBA(x, y, color.RGBA{mix(c.R), mix(c.G), mix(c.B), mix(c.A)})
 			}
-			if math.Hypot(max(0, math.Abs(fx-168)-3), max(0, math.Abs(fy-60)-3)) <= 2 {
-				c = color.NRGBA{25, 41, 81, 255}
+			if image.Pt(x, y).In(b.stopMask.Rect) {
+				// The 10x10 rounded glyph is independent of the 40x40 hit target.
+				dist := 2 - math.Hypot(max(0, dx-3), max(0, dy-3))
+				b.stopMask.SetAlpha(x, y, color.Alpha{A: byte(255*unit(.5+dist*s) + .5)})
 			}
-			b.base.Set(x, y, c)
 		}
 	}
 	return b, nil
 }
+
 func (b *badgePainter) paintStop(im *image.RGBA, state stopVisual) {
-	if state == stopNormal {
+	ink := color.RGBA{25, 41, 81, 255}
+	switch state {
+	case stopHover:
+		ink = color.RGBA{244, 59, 32, 255}
+	case stopPressed:
+		ink = color.RGBA{132, 10, 31, 255}
+	}
+	mask := b.stopMask
+	draw.DrawMask(im, mask.Rect, image.NewUniform(ink), image.Point{}, mask, mask.Rect.Min, draw.Over)
+}
+
+func englishControlStatus(mode ControlMode, stopped bool) string {
+	if stopped {
+		return "Stopped"
+	}
+	switch mode {
+	case ControlControlling:
+		return "In control"
+	case ControlStandby:
+		return "Waiting"
+	default:
+		return "Observing"
+	}
+}
+
+func truncateBadgeText(face font.Face, value string, maxWidth int) string {
+	if face == nil || maxWidth <= 0 || font.MeasureString(face, value).Ceil() <= maxWidth {
+		return value
+	}
+	const ellipsis = "..."
+	if font.MeasureString(face, ellipsis).Ceil() > maxWidth {
+		return ""
+	}
+	runes := []rune(value)
+	for len(runes) > 0 {
+		runes = runes[:len(runes)-1]
+		candidate := string(runes) + ellipsis
+		if font.MeasureString(face, candidate).Ceil() <= maxWidth {
+			return candidate
+		}
+	}
+	return ellipsis
+}
+
+func (b *badgePainter) paintDynamicText(im *image.RGBA, mode ControlMode, taskTitle string, stopped bool) {
+	if taskTitle == "" || b.titleFace == nil || b.stateFace == nil {
 		return
 	}
 	px := func(n int) int { return goldenScale(n, b.dpi) }
-	rect := image.Rect(px(148), px(40), px(188), px(80))
-	radius := float64(px(9))
-	bg := color.RGBA{R: 222, G: 52, B: 64, A: 255}
-	if state == stopPressed {
-		bg = color.RGBA{R: 176, G: 30, B: 43, A: 255}
+	maxWidth := px(130)
+	taskTitle = truncateBadgeText(b.titleFace, drawableTitle(b.titleFace, taskTitle), maxWidth)
+	title := font.Drawer{
+		Dst: im, Src: image.NewUniform(color.RGBA{R: 255, G: 255, B: 255, A: 255}),
+		Face: b.titleFace, Dot: fixed.P(px(14), px(60)),
 	}
-	for y := rect.Min.Y; y < rect.Max.Y; y++ {
-		for x := rect.Min.X; x < rect.Max.X; x++ {
-			dx := math.Max(0, math.Max(float64(rect.Min.X)+radius-(float64(x)+0.5), (float64(x)+0.5)-(float64(rect.Max.X)-radius)))
-			dy := math.Max(0, math.Max(float64(rect.Min.Y)+radius-(float64(y)+0.5), (float64(y)+0.5)-(float64(rect.Max.Y)-radius)))
-			if math.Hypot(dx, dy) <= radius {
-				im.SetRGBA(x, y, bg)
-			}
-		}
+	title.DrawString(taskTitle)
+	if !b.lastEnglish {
+		label := b.compactVI[badgeIndex(mode, stopped)]
+		draw.Draw(im, label.Rect.Add(image.Pt(px(14), px(62))), label, image.Point{}, draw.Over)
+		return
 	}
-	icon := image.Rect(px(164), px(56), px(172), px(64))
-	draw.Draw(im, icon, &image.Uniform{C: color.RGBA{255, 255, 255, 255}}, image.Point{}, draw.Src)
+	state := font.Drawer{
+		Dst: im, Src: image.NewUniform(color.RGBA{R: 218, G: 228, B: 255, A: 255}),
+		Face: b.stateFace, Dot: fixed.P(px(14), px(73)),
+	}
+	state.DrawString(englishControlStatus(mode, stopped))
 }
 
 func (b *badgePainter) paint(mode ControlMode, age, waiting time.Duration, stopped, reduced bool, stopState ...stopVisual) *image.RGBA {
+	return b.paintTask(mode, age, waiting, "", stopped, reduced, stopState...)
+}
+
+func (b *badgePainter) paintTask(mode ControlMode, age, waiting time.Duration, taskTitle string, stopped, reduced bool, stopState ...stopVisual) *image.RGBA {
+	b.lastEnglish = b.english()
 	im := b.work
 	copy(im.Pix, b.base.Pix)
 	state := stopNormal
@@ -245,8 +372,15 @@ func (b *badgePainter) paint(mode ControlMode, age, waiting time.Duration, stopp
 	}
 	b.paintStop(im, state)
 	px := func(n int) int { return goldenScale(n, b.dpi) }
-	label := b.text[badgeIndex(mode, stopped)]
-	draw.Draw(im, label.Rect.Add(image.Pt(px(14), px(48))), label, image.Point{}, draw.Over)
+	if taskTitle == "" {
+		label := b.text[badgeIndex(mode, stopped)]
+		if b.lastEnglish {
+			label = b.englishText[badgeIndex(mode, stopped)]
+		}
+		draw.Draw(im, label.Rect.Add(image.Pt(px(14), px(48))), label, image.Point{}, draw.Over)
+	} else {
+		b.paintDynamicText(im, mode, taskTitle, stopped)
+	}
 	blink, ink := badgeMotion(age, reduced)
 	if ink > 0 {
 		p := image.Pt((im.Rect.Dx()-b.body.Rect.Dx())/2, 0)
@@ -282,14 +416,9 @@ func (b *badgePainter) paint(mode ControlMode, age, waiting time.Duration, stopp
 func badgeBGRA(im *image.RGBA) []byte {
 	buf := make([]byte, len(im.Pix))
 	for i := 0; i < len(buf); i += 4 {
-		a := uint32(im.Pix[i+3])
-		// UpdateLayeredWindow/AC_SRC_ALPHA consumes premultiplied BGRA.
-		// Rounding avoids the bright fringe that straight-alpha RGB creates
-		// around antialiased logo edges.
-		buf[i] = byte((uint32(im.Pix[i+2])*a + 127) / 255)
-		buf[i+1] = byte((uint32(im.Pix[i+1])*a + 127) / 255)
-		buf[i+2] = byte((uint32(im.Pix[i])*a + 127) / 255)
-		buf[i+3] = byte(a)
+		// image.RGBA already stores premultiplied channels. Applying alpha
+		// again darkens the tint and the antialiased edges of the artwork.
+		buf[i], buf[i+1], buf[i+2], buf[i+3] = im.Pix[i+2], im.Pix[i+1], im.Pix[i], im.Pix[i+3]
 	}
 	return buf
 }

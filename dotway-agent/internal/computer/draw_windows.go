@@ -20,6 +20,9 @@ func (winDesktop) Draw(ctx context.Context, points []image.Point) (result error)
 		return err
 	}
 	defer end()
+	if WorkWindow(ctx) != "" {
+		return strokeWork(ctx, points)
+	}
 	hold := requestedDragHold(ctx, dragHold)
 	bounds := virtualWindowsBounds()
 	for _, p := range points {

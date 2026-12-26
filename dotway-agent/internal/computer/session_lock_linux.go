@@ -10,10 +10,10 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-// linuxSessionProtection performs a read-only login1 check before any desktop
-// capture. It never unlocks a session or opens a protected surface. Unknown
-// state is reported as unknown so existing non-systemd X11 sessions can still
-// use the normal native availability checks.
+// linuxSessionProtection performs a read-only systemd-logind check before
+// capture. It never unlocks, activates, or mutates a user session. Unknown
+// state remains unknown so non-systemd X11 sessions use native availability
+// checks instead of being rejected speculatively.
 func linuxSessionProtection(ctx context.Context) (protected bool, reason string, known bool) {
 	sessionID := strings.TrimSpace(os.Getenv("XDG_SESSION_ID"))
 	if sessionID == "" {
@@ -25,7 +25,8 @@ func linuxSessionProtection(ctx context.Context) (protected bool, reason string,
 	}
 	manager := conn.Object("org.freedesktop.login1", dbus.ObjectPath("/org/freedesktop/login1"))
 	var path dbus.ObjectPath
-	if call := manager.CallWithContext(ctx, "org.freedesktop.login1.Manager.GetSession", 0, sessionID); call.Err != nil || call.Store(&path) != nil || !path.IsValid() {
+	call := manager.CallWithContext(ctx, "org.freedesktop.login1.Manager.GetSession", 0, sessionID)
+	if call.Err != nil || call.Store(&path) != nil || !path.IsValid() {
 		return false, "", false
 	}
 	obj := conn.Object("org.freedesktop.login1", path)

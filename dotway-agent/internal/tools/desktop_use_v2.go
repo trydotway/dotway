@@ -27,6 +27,10 @@ const (
 	phaseCompleted   = "completed"
 	v2MaxActions     = 16
 	v2DefaultMaxEdge = 1280 // W12 LLM profile; benchmark-tuned, downscale only, never upscale
+	// JPEG costs a fraction of the time of the pure Go WebP encoder on every
+	// call, for a larger picture (Spec014 OD-014-02). Only desktop_use: the
+	// screen_capture tools and the watcher keep WebP 75.
+	v2DefaultFormat = "jpeg"
 )
 
 type observeSpec struct {
@@ -63,19 +67,27 @@ type v2Options struct {
 var v2Fields = map[string]map[string]bool{
 	"activate": {"type": true, "app": true, "window_id": true, "scope_id": true, "settle": true, "verify": true},
 	"open":     {"type": true, "app": true, "expect_title": true, "settle": true, "verify": true},
-	"key":      {"type": true, "keys": true, "repeat": true, "platform_shortcuts": true, "settle": true, "verify": true},
-	"type":     {"type": true, "text": true, "newline": true, "tab": true, "commit": true, "settle": true, "verify": true},
-	"click":    {"type": true, "x": true, "y": true, "space": true, "button": true, "count": true, "modifiers": true, "settle": true, "verify": true},
-	"move":     {"type": true, "x": true, "y": true, "space": true, "settle": true, "verify": true},
-	"scroll":   {"type": true, "x": true, "y": true, "dx": true, "dy": true, "space": true, "settle": true, "verify": true},
-	"drag":     {"type": true, "from": true, "to": true, "space": true, "steps": true, "hold_ms": true, "settle": true, "verify": true},
-	"wait_for": {"type": true, "condition": true, "timeout_ms": true},
-	"observe":  {"type": true, "mode": true, "max_edge": true, "format": true, "region": true, "deadline_ms": true, "target_bytes": true, "readability": true},
-	"verify":   {"type": true, "condition": true},
-	"invoke":   {"type": true, "element_ref": true, "settle": true, "verify": true},
+	"key":      {"type": true, "keys": true, "repeat": true, "platform_shortcuts": true, "scope_id": true, "settle": true, "verify": true},
+	"type":     {"type": true, "text": true, "newline": true, "tab": true, "commit": true, "scope_id": true, "settle": true, "verify": true},
+	"press":    {"type": true, "text": true, "control": true, "timeout_ms": true, "scope_id": true, "settle": true, "verify": true},
+	"click":    {"type": true, "text": true, "control": true, "timeout_ms": true, "x": true, "y": true, "space": true, "button": true, "count": true, "modifiers": true, "scope_id": true, "settle": true, "verify": true},
+	"move":     {"type": true, "x": true, "y": true, "space": true, "scope_id": true, "settle": true, "verify": true},
+	"scroll":   {"type": true, "x": true, "y": true, "dx": true, "dy": true, "space": true, "scope_id": true, "settle": true, "verify": true},
+	"drag":     {"type": true, "from": true, "to": true, "space": true, "steps": true, "hold_ms": true, "scope_id": true, "settle": true, "verify": true},
+	"wait_for": {"type": true, "condition": true, "timeout_ms": true, "scope_id": true},
+	"observe":  {"type": true, "mode": true, "max_edge": true, "format": true, "region": true, "deadline_ms": true, "target_bytes": true, "readability": true, "scope_id": true},
+	"verify":   {"type": true, "condition": true, "scope_id": true},
+	"invoke":   {"type": true, "element_ref": true, "scope_id": true, "settle": true, "verify": true},
 	// list_windows is passive: it reports top-level windows so a caller can
 	// activate an exact window_id instead of guessing from process lists.
-	"list_windows": {"type": true},
+	"list_windows": {"type": true, "scope_id": true},
+	// background chooses the window that the batch works in behind the one in
+	// front; move_window and stroke work in both cases.
+	// session is always alone in its batch, see desktop_session.go.
+	"session":     {"type": true},
+	"background":  {"type": true, "app": true, "title": true, "window_id": true},
+	"stroke":      {"type": true, "points": true, "space": true, "scope_id": true, "settle": true, "verify": true},
+	"move_window": {"type": true, "display": true, "at": true, "size": true, "scope_id": true, "settle": true, "verify": true},
 }
 
 // v2TypeList names every contract-2 action type for error messages, so the
@@ -93,7 +105,7 @@ func v2TypeList() string {
 // reliably treat as a drag. Shorter drags are still sent but are flagged.
 const minDragDistance = 24
 
-var v2Mutating = map[string]bool{"activate": true, "open": true, "key": true, "type": true, "click": true, "move": true, "scroll": true, "drag": true, "invoke": true}
+var v2Mutating = map[string]bool{"activate": true, "open": true, "key": true, "type": true, "click": true, "move": true, "scroll": true, "drag": true, "invoke": true, "press": true, "stroke": true, "move_window": true}
 
 func v2String(m map[string]any, key string, def string, allowed ...string) (string, error) {
 	raw, ok := m[key]
@@ -172,7 +184,7 @@ func parseRegion(raw any) (image.Rectangle, error) {
 func parseObserve(m map[string]any) (observeSpec, error) {
 	spec := observeSpec{}
 	var err error
-	if spec.Mode, err = v2String(m, "mode", "window", "none", "thumb", "region", "window", "full", "delta"); err != nil {
+	if spec.Mode, err = v2String(m, "mode", "window", "none", "controls", "thumb", "region", "window", "full", "delta"); err != nil {
 		return spec, err
 	}
 	defEdge := v2DefaultMaxEdge
@@ -182,7 +194,7 @@ func parseObserve(m map[string]any) (observeSpec, error) {
 	if spec.MaxEdge, err = v2Int(m, "max_edge", defEdge, 128, 4096); err != nil {
 		return spec, err
 	}
-	if spec.Format, err = v2String(m, "format", "webp", "webp", "jpeg", "png", "auto"); err != nil {
+	if spec.Format, err = v2String(m, "format", v2DefaultFormat, "webp", "jpeg", "png", "auto"); err != nil {
 		return spec, err
 	}
 	if spec.Auto, err = parseDesktopAutoPolicy(m, spec.Format); err != nil {
@@ -242,6 +254,9 @@ func parseCondition(raw any, wait bool) (string, any, error) {
 				return "", nil, errors.New("image_hash_differs requires a 16-character hexadecimal observation hash")
 			}
 			return k, strings.ToLower(hash), nil
+		case "text_visible":
+			text, err := parseNamedText(v, k)
+			return k, text, err
 		case "text_in_region":
 			if !wait {
 				return "", nil, errors.New("text_in_region is only valid for wait_for")
@@ -340,6 +355,14 @@ func validateV2Action(a map[string]any) error {
 			return fmt.Errorf("verify: %w", err)
 		}
 	}
+	if kind != "activate" {
+		if raw, present := a["scope_id"]; present {
+			scope, ok := raw.(string)
+			if !ok || len(scope) != 32 {
+				return errors.New("scope_id must be a 32-character observed identity")
+			}
+		}
+	}
 	switch kind {
 	case "activate":
 		app, _ := a["app"].(string)
@@ -375,7 +398,7 @@ func validateV2Action(a map[string]any) error {
 		}
 	case "key":
 		keys, _ := a["keys"].(string)
-		if _, err := computer.ParseKeyChord(keys); err != nil {
+		if _, err := parseKeys(keys); err != nil {
 			return err
 		}
 		if _, err := v2Int(a, "repeat", 1, 1, 100); err != nil {
@@ -400,8 +423,31 @@ func validateV2Action(a map[string]any) error {
 		if _, err := v2String(a, "commit", "none", "none", "enter", "tab"); err != nil {
 			return err
 		}
-	case "click", "move", "scroll":
-		if _, err := desktopPoint(a); err != nil {
+	case "click", "move", "scroll", "press":
+		if kind == "press" && !namedClick(a) {
+			return errors.New("press needs text or control, the number from a list of controls")
+		}
+		if namedClick(a) {
+			places := []string{"x", "y", "space"}
+			if _, numbered := a["control"]; numbered {
+				if _, err := v2Int(a, "control", 0, 1, listedControls); err != nil {
+					return err
+				}
+				places = append(places, "text")
+			} else if _, err := parseNamedText(a["text"], "text"); err != nil {
+				return err
+			}
+			for _, place := range places {
+				if _, both := a[place]; both {
+					return errors.New(kind + " takes either text, or control, or x and y")
+				}
+			}
+			if _, err := v2Int(a, "timeout_ms", 5000, 100, 30_000); err != nil {
+				return err
+			}
+		} else if _, waits := a["timeout_ms"]; waits {
+			return errors.New("timeout_ms of a click needs text or control")
+		} else if _, err := desktopPoint(a); err != nil {
 			return err
 		}
 		if _, err := v2String(a, "space", "screen", "screen", "image"); err != nil {
@@ -445,6 +491,25 @@ func validateV2Action(a map[string]any) error {
 			return err
 		}
 		if _, err := v2Int(a, "hold_ms", 50, 0, 500); err != nil {
+			return err
+		}
+	case "session":
+		return errors.New("session has to be the only step of its call")
+	case "background":
+		return validateBackground(a)
+	case "move_window":
+		return validateMoveWindow(a)
+	case "stroke":
+		points, ok := a["points"].([]any)
+		if !ok || len(points) < 2 || len(points) > 64 {
+			return errors.New("points takes 2-64 places like [[100, 200], [300, 220]]")
+		}
+		for _, p := range points {
+			if _, err := parsePair(p, "each of the points"); err != nil {
+				return err
+			}
+		}
+		if _, err := v2String(a, "space", "screen", "screen", "image"); err != nil {
 			return err
 		}
 	case "invoke":
@@ -494,16 +559,23 @@ func parseClickModifiers(a map[string]any) (computer.Modifier, error) {
 	return mods, nil
 }
 
+const v2TypingMS = 4 // for one character
+
 // v2ImpliedBatchTimeout widens the default batch deadline so that the batch's
 // own wait_for timeouts fit, plus a margin for input and settle. A caller who
 // asked a wait_for for 25 s without a batch timeout_ms otherwise hit the 10 s
 // default and got DEADLINE_EXCEEDED with an unknown outcome. Bounded by the
-// same 30 s maximum an explicit timeout_ms accepts.
+// same 30 s maximum an explicit timeout_ms accepts. Long text adds the time that
+// the slowest editor seen needs for it (Notepad of Windows 11).
 func v2ImpliedBatchTimeout(actions []any, defaultMS int) int {
-	waits := 0
+	waits, typing := 0, 0
 	for _, item := range actions {
 		a, ok := item.(map[string]any)
-		if !ok || a["type"] != "wait_for" {
+		if ok && a["type"] == "type" {
+			text, _ := a["text"].(string)
+			typing += utf8.RuneCountInString(text) * v2TypingMS
+		}
+		if !ok || a["type"] != "wait_for" && !namedClick(a) {
 			continue
 		}
 		ms, err := v2Int(a, "timeout_ms", 5000, 100, 30_000)
@@ -515,6 +587,7 @@ func v2ImpliedBatchTimeout(actions []any, defaultMS int) int {
 	if implied := waits + 3000; waits > 0 && implied > defaultMS {
 		defaultMS = implied
 	}
+	defaultMS += typing
 	if defaultMS > 30_000 {
 		defaultMS = 30_000
 	}
@@ -522,7 +595,7 @@ func v2ImpliedBatchTimeout(actions []any, defaultMS int) int {
 }
 
 func parseDesktopUseV2(v *visionRuntime, args map[string]any) (v2Options, []map[string]any, error) {
-	opts := v2Options{timeout: 10 * time.Second, settle: defaultSettle, observe: observeSpec{Mode: "window", MaxEdge: v2DefaultMaxEdge, Format: "webp"}}
+	opts := v2Options{timeout: 10 * time.Second, settle: defaultSettle, observe: observeSpec{Mode: "window", MaxEdge: v2DefaultMaxEdge, Format: v2DefaultFormat}}
 	for k := range args {
 		switch k {
 		case "contract", "actions", "timeout_ms", "settle", "observe", "expected_scope", "expected_window", "expected_epoch":
@@ -551,7 +624,8 @@ func parseDesktopUseV2(v *visionRuntime, args map[string]any) (v2Options, []map[
 			return opts, nil, errors.New("observe must be an object")
 		}
 		for k := range m {
-			if k != "mode" && k != "max_edge" && k != "format" && k != "region" {
+			// The final observation takes what an observe action takes.
+			if k == "type" || k == "scope_id" || !v2Fields["observe"][k] {
 				return opts, nil, fmt.Errorf("unexpected observe field %q", k)
 			}
 		}
@@ -576,6 +650,9 @@ func parseDesktopUseV2(v *visionRuntime, args map[string]any) (v2Options, []map[
 		}
 		opts.expectedEpoch = &epoch
 	}
+	if _, ok := v.backend.(computer.ControlFinder); !ok && needsControls(opts.observe) {
+		return opts, nil, fmt.Errorf("%w: controls cannot be listed on this desktop; observe with mode window", computer.ErrUnavailable)
+	}
 	actions := make([]map[string]any, 0, len(raw))
 	for i, item := range raw {
 		a, ok := item.(map[string]any)
@@ -587,7 +664,7 @@ func parseDesktopUseV2(v *visionRuntime, args map[string]any) (v2Options, []map[
 		}
 		kind := a["type"].(string)
 		if kind == "key" {
-			if _, ok := v.backend.(computer.Keyer); !ok {
+			if _, ok := v.inputBackend().(computer.Keyer); !ok {
 				return opts, nil, fmt.Errorf("action %d: %w: named keys are unavailable on this desktop", i+1, computer.ErrUnavailable)
 			}
 		}
@@ -596,12 +673,17 @@ func parseDesktopUseV2(v *visionRuntime, args map[string]any) (v2Options, []map[
 				return opts, nil, fmt.Errorf("action %d: %w: activation is unavailable on this desktop", i+1, computer.ErrUnavailable)
 			}
 		}
-		if kind == "drag" {
-			if _, ok := v.backend.(computer.Drawer); !ok {
+		if observed, _ := parseObserve(a); namedClick(a) || kind == "observe" && needsControls(observed) {
+			if _, ok := v.backend.(computer.ControlFinder); !ok {
+				return opts, nil, fmt.Errorf("action %d: %w: controls cannot be found by their text on this desktop; look at a picture and click x and y", i+1, computer.ErrUnavailable)
+			}
+		}
+		if kind == "drag" || kind == "stroke" {
+			if _, ok := v.inputBackend().(computer.Drawer); !ok {
 				return opts, nil, fmt.Errorf("action %d: %w: dragging is unavailable on this desktop", i+1, computer.ErrUnavailable)
 			}
 		}
 		actions = append(actions, a)
 	}
-	return opts, actions, nil
+	return opts, actions, validateBackgroundBatch(actions)
 }

@@ -8,17 +8,13 @@ import (
 	"dotway.dev/desktop/internal/agentctl"
 )
 
-func TestShouldStartEnrollmentForCachedAuthRequired(t *testing.T) {
-	status := agentctl.Status{Enrolled: true, Lifecycle: agentctl.Lifecycle{State: "auth_required"}}
-	if !shouldStartEnrollment(status) {
-		t.Fatal("cached local enrollment must re-enter enrollment when the Gateway requires authorization")
-	}
-}
-
-func TestShouldNotStartEnrollmentForReadyProfile(t *testing.T) {
-	status := agentctl.Status{Enrolled: true, Lifecycle: agentctl.Lifecycle{State: "ready"}}
-	if shouldStartEnrollment(status) {
-		t.Fatal("ready enrolled profile must not start a new enrollment")
+// The core also checks a connection that works. That is no reason to show
+// "Connecting" to a person whose computer is connected.
+func TestSnapshotStaysConnectedWhileTheCoreChecks(t *testing.T) {
+	result := AppSnapshot{State: "Connected", SwitchOn: true, ServiceRunning: true}
+	applyConnectionIntent(&result, agentctl.ConnectionIntentState{Pending: true, Wanted: true})
+	if result.State != "Connected" || !result.SwitchOn {
+		t.Fatalf("%+v", result)
 	}
 }
 
@@ -166,5 +162,17 @@ func TestFreshEnrollmentPresentationDoesNotChangeOtherStates(t *testing.T) {
 		if !reflect.DeepEqual(result, original) {
 			t.Fatalf("non-fresh state changed: got %+v, want %+v", result, original)
 		}
+	}
+}
+
+func TestT009PendingConnectPreservesRunningAgentPhase(t *testing.T) {
+	result := AppSnapshot{
+		State: "Connecting", Detail: "The Agent is authenticated and waiting for routed MCP tools proof.",
+		Enrolled: true, SwitchOn: true, ServiceRunning: true,
+	}
+	applyConnectionIntent(&result, agentctl.ConnectionIntentState{Pending: true, Wanted: true})
+	if result.State != "Connecting" || result.Detail != "The Agent is authenticated and waiting for routed MCP tools proof." ||
+		!result.SwitchOn || !result.ConnectionPending {
+		t.Fatalf("pending intent hid the live Agent phase: %+v", result)
 	}
 }

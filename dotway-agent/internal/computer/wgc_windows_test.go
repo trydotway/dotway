@@ -39,13 +39,8 @@ func TestNativeWGCRuntimeAvailabilityDiagnostic(t *testing.T) {
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	status, _, _ := wgcRoInitialize.Call(wgcROInitMultithreaded)
-	roInitialized := !dxgiFailed(status)
-	if dxgiFailed(status) && uint32(status) != wgcRPCChangedMode {
-		t.Fatal(wgcHRESULT("RoInitialize", status))
-	}
-	if roInitialized {
-		defer wgcRoUninitialize.Call()
+	if err := wgcKeepRuntime(); err != nil {
+		t.Fatal(err)
 	}
 
 	itemFactory, err := wgcActivationFactory("Windows.Graphics.Capture.GraphicsCaptureItem", &wgcCaptureItemInteropIID)

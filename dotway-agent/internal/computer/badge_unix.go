@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,14 +19,17 @@ type badgeDisplay interface {
 	badgeForeground(context.Context) (Window, error)
 }
 type badgeUpdate struct {
-	mode ControlMode
-	ack  chan error
+	mode  ControlMode
+	title *string
+	ack   chan error
 }
 type nativeBadge struct {
+	vietnamese          *atomic.Bool
 	desktop             badgeDisplay
 	target              Window
 	displays            []Display
 	changes             chan badgeUpdate
+	taskTitle           string
 	stop, quit, done    chan struct{}
 	stopOnce, closeOnce sync.Once
 }
@@ -62,7 +66,7 @@ func beginBadge(ctx context.Context, d badgeDisplay, req ControlIndicatorRequest
 	if e != nil {
 		return nil, e
 	}
-	l := &nativeBadge{desktop: d, target: w, displays: ds, changes: make(chan badgeUpdate), stop: make(chan struct{}), quit: make(chan struct{}), done: make(chan struct{})}
+	l := &nativeBadge{desktop: d, target: w, displays: ds, changes: make(chan badgeUpdate), taskTitle: req.TaskTitle, vietnamese: req.Vietnamese, stop: make(chan struct{}), quit: make(chan struct{}), done: make(chan struct{})}
 	ready := make(chan error, 1)
 	go func() {
 		defer close(l.done)
@@ -118,11 +122,11 @@ func (l *nativeBadge) check(ctx context.Context, follow bool) bool {
 }
 func (l *nativeBadge) PresentationCurrent(ctx context.Context) bool { return l.check(ctx, false) }
 func (l *nativeBadge) Follow(ctx context.Context) bool              { return l.check(ctx, true) }
-func (l *nativeBadge) Present(ctx context.Context, mode ControlMode) error {
-	if mode != ControlStandby && mode != ControlControlling && mode != ControlObserving {
+func (l *nativeBadge) sendUpdate(ctx context.Context, mode ControlMode, title *string) error {
+	if mode != "" && mode != ControlStandby && mode != ControlControlling && mode != ControlObserving {
 		return ErrUnavailable
 	}
-	u := badgeUpdate{mode, make(chan error, 1)}
+	u := badgeUpdate{mode: mode, title: title, ack: make(chan error, 1)}
 	t := time.NewTimer(time.Second)
 	defer t.Stop()
 	select {
@@ -150,4 +154,13 @@ func (l *nativeBadge) Present(ctx context.Context, mode ControlMode) error {
 	}
 }
 
+func (l *nativeBadge) Present(ctx context.Context, mode ControlMode) error {
+	return l.sendUpdate(ctx, mode, nil)
+}
+
+func (l *nativeBadge) UpdateTask(ctx context.Context, title string) error {
+	return l.sendUpdate(ctx, "", &title)
+}
+
 var _ StandbyIndicator = (*nativeBadge)(nil)
+var _ TaskAwareLease = (*nativeBadge)(nil)

@@ -31,9 +31,13 @@ func (o rendererOrigin) spawnedBy(owner Window) bool {
 // system must show that the window's own process created this renderer from the
 // same executable, for the same user, directly inside this window. Executable
 // names give no approval. Every other cross-process child stays opaque black.
+//
+// The renderer may have fewer rights than the window, never more: Chromium
+// takes the administrator's rights away from its GPU process, so an elevated
+// browser never has an elevated renderer.
 func independentlyApprovedRenderer(parent, child Window, class string, origin rendererOrigin, allow func(Window) bool) bool {
 	if allow == nil || class != chromiumRendererClass ||
-		!parent.Controllable || !child.Controllable || parent.Elevated || child.Elevated ||
+		!parent.Controllable || !child.Controllable || child.Elevated && !parent.Elevated ||
 		child.PID <= 0 || parent.PID == child.PID ||
 		parent.ScopeID == "" || child.ScopeID != parent.ScopeID ||
 		parent.WindowID == "" || child.WindowID == "" ||

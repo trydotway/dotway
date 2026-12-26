@@ -90,6 +90,9 @@ func (p msiPaths) plan(old msiValues) (msiValues, error) {
 				case key == "--state-dir" && strings.EqualFold(value, old.state) && old.state != "":
 				case key == "--server" && value == prodOrigin:
 				case key == "--portal" && value == "https://trydotway.com":
+				case key == "--agent" && (p.legacy(value, "dotway-agent.exe") || strings.EqualFold(value, target)):
+					// Early builds wrote the path of their own Agent here.
+					args[i] = target
 				default:
 					return old, errors.New("unsupported Desktop startup override")
 				}

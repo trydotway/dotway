@@ -71,9 +71,8 @@ func TestDefaultDesktopUsesRegisteredProfileWithoutCreatingState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	origin, err := controller.connectionServer(t.Context())
-	if err != nil || origin != fixture["server_url"] {
-		t.Fatalf("origin without pairing = %q, %v", origin, err)
+	if controller.cfg.ServerURL != fixture["server_url"] {
+		t.Fatalf("origin without pairing = %q", controller.cfg.ServerURL)
 	}
 }
 
@@ -103,7 +102,7 @@ func TestFreshDesktopDoesNotGuessLegacyProfile(t *testing.T) {
 }
 
 func TestRegisteredProfileRejectsInvalidMetadata(t *testing.T) {
-	for _, name := range []string{"missing-schema", "missing-installed", "other-binary", "relative-state", "userinfo", "origin-path", "origin-query", "uninstalled-with-data"} {
+	for _, name := range []string{"missing-schema", "missing-installed", "relative-state", "userinfo", "origin-path", "origin-query", "uninstalled-with-data"} {
 		t.Run(name, func(t *testing.T) {
 			cfg, fixture := profileFixture(t)
 			switch name {
@@ -111,8 +110,6 @@ func TestRegisteredProfileRejectsInvalidMetadata(t *testing.T) {
 				delete(fixture, "schema")
 			case "missing-installed":
 				delete(fixture, "installed")
-			case "other-binary":
-				fixture["binary_path"] = filepath.Join(t.TempDir(), "other-core")
 			case "relative-state":
 				fixture["state_dir"] = "relative"
 			case "userinfo":
@@ -145,5 +142,19 @@ func TestRegisteredProfileFailureAndCancellationDoNotFallBack(t *testing.T) {
 	defer cancel()
 	if _, err := ResolveRegisteredProfile(ctx, cfg); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("context error lost: %v", err)
+	}
+}
+
+// Spec 013: there is one Agent per user. The App follows the registration
+// whichever program it names, and asks the core it brings for every change.
+func TestDesktopFollowsEveryRegistration(t *testing.T) {
+	cfg, fixture := profileFixture(t)
+	for _, dir := range []string{filepath.Join(t.TempDir(), ".dotway", "runtime", "2.0.0-0123456789ab"), filepath.Join(t.TempDir(), "Dotway")} {
+		fixture["binary_path"] = filepath.Join(dir, "dotway-agent")
+		setProfileFixture(t, fixture)
+		got, err := ResolveRegisteredProfile(t.Context(), cfg)
+		if err != nil || got.AgentPath != cfg.AgentPath || got.StateDir != fixture["state_dir"] || got.ServerURL != fixture["server_url"] {
+			t.Fatalf("%s: %#v %v", dir, got, err)
+		}
 	}
 }

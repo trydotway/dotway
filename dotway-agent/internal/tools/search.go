@@ -75,6 +75,10 @@ var searches = struct {
 
 var searchCounter atomic.Uint64
 
+// Most searches end well within this time. Waiting for them saves the caller a
+// second call over the network, which costs far more.
+const searchFirstAnswer = 1200 * time.Millisecond
+
 func registerSearch(r *engine.Registry) {
 	_ = r.Register("start_search", startSearch)
 	_ = r.Register("get_more_search_results", getMoreSearchResults)
@@ -200,7 +204,7 @@ func startSearch(ctx context.Context, args map[string]any) (any, error) {
 	case <-ctx.Done():
 		s.Cancel()
 		return nil, ctx.Err()
-	case <-time.After(2 * time.Millisecond):
+	case <-time.After(searchFirstAnswer):
 	}
 
 	status, results, errText := s.snapshot()

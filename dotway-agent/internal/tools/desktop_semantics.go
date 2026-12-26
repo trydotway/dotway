@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -165,7 +166,17 @@ func (v *visionRuntime) desktopFindElements(ctx context.Context, args map[string
 		return nil, err
 	}
 	v.semantic = batch
-	return desktopResult("Semantic elements observed", map[string]any{"elements": rows, "state_epoch": v.epoch}), nil
+	return semanticResult(map[string]any{"elements": rows, "state_epoch": v.epoch})
+}
+
+// semanticResult puts the data in the text block too. Some clients, Claude among
+// them, show the model only that block.
+func semanticResult(data map[string]any) (any, error) {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	return desktopResult(string(raw), data), nil
 }
 
 var errStaleSemantic = errors.New("STALE_ELEMENT: find the element again in the current application")
@@ -280,7 +291,7 @@ func (v *visionRuntime) desktopReadValue(ctx context.Context, args map[string]an
 	if err != nil {
 		return nil, err
 	}
-	return desktopResult("Semantic value read", map[string]any{"value": value, "state_epoch": v.epoch}), nil
+	return semanticResult(map[string]any{"value": value, "state_epoch": v.epoch})
 }
 
 type semanticTextCondition struct {

@@ -13,8 +13,9 @@ import (
 )
 
 // ResolveRegisteredProfile selects the current user's registered background
-// profile only for a default Desktop launch. Explicit profiles stay isolated;
-// this does not change Core defaults, copy identity, or modify registration.
+// profile only for a default Desktop launch, whichever program is registered:
+// there is one Agent per user, and App and command line both control it.
+// Explicit profiles stay isolated; nothing is changed here.
 func ResolveRegisteredProfile(ctx context.Context, cfg Config) (Config, error) {
 	controller, err := New(cfg)
 	if err != nil {
@@ -49,13 +50,6 @@ func ResolveRegisteredProfile(ctx context.Context, cfg Config) (Config, error) {
 	if !filepath.IsAbs(registration.BinaryPath) || !filepath.IsAbs(registration.StateDir) ||
 		strings.ContainsAny(registration.StateDir+registration.BinaryPath+registration.ServerURL, "\x00\r\n") {
 		return Config{}, errors.New("invalid background profile paths")
-	}
-	matchingBinary := filepath.Clean(registration.BinaryPath) == filepath.Clean(cfg.AgentPath)
-	if runtime.GOOS == "windows" {
-		matchingBinary = strings.EqualFold(filepath.Clean(registration.BinaryPath), filepath.Clean(cfg.AgentPath))
-	}
-	if !matchingBinary {
-		return Config{}, errors.New("background registration belongs to another Core installation; use an explicit profile")
 	}
 	u, err := url.Parse(registration.ServerURL)
 	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") ||

@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<title>Cờ vua hai người</title>
+<!-- A local game of chess for two at one board. It knows the rules, sends
+     nothing anywhere and has no function for programs: a player clicks a piece
+     and then a square, like a person does. -->
+<style>
+  :root { --cell: min(11vh, 11vw, 84px); }
+  body { margin: 0; font: 16px/1.4 "Segoe UI", system-ui, sans-serif; background: #f4f1ea; color: #222; }
+  main { display: flex; gap: 28px; padding: 24px; align-items: flex-start; }
+  #board { display: grid; grid-template-columns: repeat(8, var(--cell)); grid-template-rows: repeat(8, var(--cell)); outline: 6px solid #5b4636; }
+  #board button { all: unset; box-sizing: border-box; display: grid; place-items: center; font: calc(var(--cell) * .8)/1 "Segoe UI Symbol", "DejaVu Sans", serif; cursor: pointer; user-select: none; }
+  #board .l { background: #f0d9b5; } #board .d { background: #b58863; }
+  #board .last { background: #dfcf6d; } #board .picked { background: #86a666; }
+  #board .w { color: #fff; -webkit-text-stroke: calc(var(--cell) * .022) #111; } #board .b { color: #161616; }
+  aside { max-width: 300px; } h1 { font-size: 20px; margin: 0 0 8px; } #turn { font-size: 18px; font-weight: 600; }
+  #moves { white-space: pre-wrap; margin: 12px 0; } #new { padding: 6px 14px; }
+</style>
+<main>
+  <div id="board" role="grid" aria-label="Bàn cờ"></div>
+  <aside>
+    <h1>Cờ vua hai người</h1>
+    <div id="turn" role="status"></div>
+    <div id="note"></div>
+    <div id="moves"></div>
+    <button id="new">Ván mới</button>
+  </aside>
+</main>
+<script>
+'use strict';
+const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
+const GLYPH = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
+const NAME = { k: 'vua', q: 'hậu', r: 'xe', b: 'tượng', n: 'mã', p: 'tốt' };
+const STRAIGHT = [[1, 0], [-1, 0], [0, 1], [0, -1]], DIAGONAL = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
+const JUMPS = [[1, 2], [2, 1], [-1, 2], [-2, 1], [1, -2], [2, -1], [-1, -2], [-2, -1]];
+let game, picked = null, last = null, log = [];
+
+const white = (c) => c === c.toUpperCase();
+const at = (f, r) => (f >= 0 && f < 8 && r >= 0 && r < 8 ? r * 8 + f : -1);
+const name = (s) => 'abcdefgh'[s & 7] + ((s >> 3) + 1);
+
+function fresh() {
+  const board = Array(64).fill('');
+  START.split('/').forEach((row, i) => { let f = 0; for (const c of row) { if (+c) f += +c; else board[(7 - i) * 8 + f++] = c; } });
+  return { board, w: true, castle: { K: true, Q: true, k: true, q: true }, ep: -1, quiet: 0, seen: {} };
+}
+function attacked(g, s, byWhite) {
+  const f = s & 7, r = s >> 3;
+  const is = (t, kinds) => t >= 0 && g.board[t] && white(g.board[t]) === byWhite && kinds.includes(g.board[t].toLowerCase());
+  if (JUMPS.some(([x, y]) => is(at(f + x, r + y), 'n'))) return true;
+  for (const [ways, kinds] of [[STRAIGHT, 'rq'], [DIAGONAL, 'bq']]) for (const [x, y] of ways) for (let n = 1; ; n++) {
+    const t = at(f + x * n, r + y * n);
+    if (t < 0) break;
+    if (is(t, kinds) || (n === 1 && is(t, 'k'))) return true;
+    if (g.board[t]) break;
+  }
+  const from = byWhite ? -1 : 1;
+  return is(at(f - 1, r + from), 'p') || is(at(f + 1, r + from), 'p');
+}
+const king = (g, w) => g.board.indexOf(w ? 'K' : 'k');
+function after(g, from, to, promote) {
+  const n = { board: g.board.slice(), w: !g.w, castle: { ...g.castle }, ep: -1, quiet: g.quiet + 1, seen: g.seen };
+  const piece = g.board[from], kind = piece.toLowerCase();
+  if (kind === 'p' || g.board[to]) n.quiet = 0;
+  if (kind === 'p') { if (to === g.ep) n.board[(from >> 3) * 8 + (to & 7)] = ''; if (Math.abs(to - from) === 16) n.ep = (from + to) / 2; }
+  if (kind === 'k' && Math.abs((to & 7) - (from & 7)) === 2) { const [a, b] = to > from ? [from + 3, from + 1] : [from - 4, from - 1]; n.board[b] = g.board[a]; n.board[a] = ''; }
+  n.board[to] = piece; n.board[from] = '';
+  if (kind === 'p' && (to >> 3) % 7 === 0) n.board[to] = g.w ? promote.toUpperCase() : promote;
+  for (const [right, a, b] of [['K', 4, 7], ['Q', 4, 0], ['k', 60, 63], ['q', 60, 56]]) if ([a, b].includes(from) || [a, b].includes(to)) n.castle[right] = false;
+  return n;
+}
+function moves(g, from) {
+  const piece = g.board[from], out = [];
+  if (!piece || white(piece) !== g.w) return out;
+  const f = from & 7, r = from >> 3, kind = piece.toLowerCase();
+  const own = (t) => g.board[t] && white(g.board[t]) === g.w;
+  const add = (t) => { if (t >= 0 && !own(t)) { const n = after(g, from, t, 'q'); if (!attacked(n, king(n, g.w), !g.w)) out.push(t); } };
+  if (kind === 'p') {
+    const up = g.w ? 1 : -1, one = at(f, r + up);
+    if (one >= 0 && !g.board[one]) { add(one); const two = at(f, r + 2 * up); if (r === (g.w ? 1 : 6) && !g.board[two]) add(two); }
+    for (const x of [-1, 1]) { const t = at(f + x, r + up); if (t >= 0 && (g.board[t] || t === g.ep)) add(t); }
+  } else if (kind === 'n') JUMPS.forEach(([x, y]) => add(at(f + x, r + y)));
+  else if (kind === 'k') {
+    [...STRAIGHT, ...DIAGONAL].forEach(([x, y]) => add(at(f + x, r + y)));
+    const [short, long, rook] = g.w ? ['K', 'Q', 'R'] : ['k', 'q', 'r'];
+    if (f === 4 && !attacked(g, from, !g.w)) {
+      if (g.castle[short] && g.board[from + 3] === rook && !g.board[from + 1] && !g.board[from + 2] && !attacked(g, from + 1, !g.w)) add(from + 2);
+      if (g.castle[long] && g.board[from - 4] === rook && !g.board[from - 1] && !g.board[from - 2] && !g.board[from - 3] && !attacked(g, from - 1, !g.w)) add(from - 2);
+    }
+  } else for (const [x, y] of { r: STRAIGHT, b: DIAGONAL, q: [...STRAIGHT, ...DIAGONAL] }[kind]) for (let n = 1; ; n++) {
+    const t = at(f + x * n, r + y * n);
+    if (t < 0 || own(t)) break;
+    add(t);
+    if (g.board[t]) break;
+  }
+  return out;
+}
+const any = (g) => g.board.some((_, s) => moves(g, s).length);
+const key = (g) => g.board.map((c) => c || '.').join('') + g.w + JSON.stringify(g.castle) + g.ep;
+
+function verdict() {
+  const side = game.w ? 'Trắng' : 'Đen', other = game.w ? 'Đen' : 'Trắng', check = attacked(game, king(game, game.w), !game.w);
+  if (!any(game)) return check ? `Chiếu hết: ${other} thắng` : 'Hòa: hết nước đi';
+  if (game.quiet >= 100) return 'Hòa: 50 nước không ăn quân';
+  if (game.seen[key(game)] >= 3) return 'Hòa: lặp lại ba lần';
+  return `Lượt ${side}${check ? ', đang bị chiếu' : ''}`;
+}
+function draw() {
+  const box = document.getElementById('board');
+  if (!box.children.length) for (let i = 0; i < 64; i++) { const b = document.createElement('button'); b.dataset.s = (7 - (i >> 3)) * 8 + (i & 7); b.onclick = () => click(+b.dataset.s); box.append(b); }
+  for (const b of box.children) {
+    const s = +b.dataset.s, c = game.board[s];
+    b.textContent = c ? GLYPH[c.toLowerCase()] : '';
+    b.className = [((s & 7) + (s >> 3)) % 2 ? 'l' : 'd', c && (white(c) ? 'w' : 'b'), last?.includes(s) && 'last', picked === s && 'picked'].filter(Boolean).join(' ');
+    b.setAttribute('aria-label', name(s) + (c ? ` ${NAME[c.toLowerCase()]} ${white(c) ? 'trắng' : 'đen'}` : ' trống'));
+  }
+  document.getElementById('turn').textContent = verdict();
+  document.getElementById('moves').textContent = log.map((m, i) => (i % 2 ? '' : `${i / 2 + 1}. `) + m).join(' ');
+}
+function click(s) {
+  const over = !/^Lượt/.test(verdict()), note = document.getElementById('note');
+  note.textContent = '';
+  if (over) return;
+  const c = game.board[s];
+  if (c && white(c) === game.w) picked = picked === s ? null : s;
+  else if (picked !== null) {
+    if (moves(game, picked).includes(s)) {
+      log.push(name(picked) + name(s));
+      game = after(game, picked, s, 'q');
+      game.seen = { ...game.seen, [key(game)]: (game.seen[key(game)] || 0) + 1 };
+      last = [picked, s];
+    } else note.textContent = 'Nước đi không hợp lệ';
+    picked = null;
+  }
+  draw();
+}
+function reset() { game = fresh(); game.seen = { [key(game)]: 1 }; picked = last = null; log = []; draw(); }
+document.getElementById('new').onclick = reset;
+reset();
+</script>
+</html>

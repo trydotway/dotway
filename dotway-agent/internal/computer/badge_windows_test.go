@@ -45,11 +45,26 @@ func TestWindowsBadgeHidden(t *testing.T) {
 	if v, _, _ := goldenVisible.Call(hwnd); v != 0 {
 		t.Fatal("fixture was visible")
 	}
+	getAttr := goldenDWM.NewProc("DwmGetWindowAttribute")
+	if getAttr.Find() == nil {
+		var backdrop uint32
+		if hr, _, _ := getAttr.Call(hwnd, goldenDWMWA_SYSTEMBACKDROP_TYPE, uintptr(unsafe.Pointer(&backdrop)), unsafe.Sizeof(backdrop)); int32(hr) >= 0 && backdrop > 1 {
+			t.Fatalf("system backdrop %d covers transparent logo window", backdrop)
+		}
+	}
 	var affinity uint32
 	if ok, _, e := goldenGetDisplayAffinity.Call(hwnd, uintptr(unsafe.Pointer(&affinity))); ok == 0 || affinity != 0 {
 		t.Fatalf("unexpected capture policy %d %v", affinity, e)
 	}
 	send := user32.NewProc("SendMessageW")
+	send.Call(hwnd, goldenWM_MOUSEMOVE, 0, 168|60<<16)
+	if s.stopVisual != stopHover || s.dragging {
+		t.Fatal("Stop hover did not stay local")
+	}
+	send.Call(hwnd, goldenWM_MOUSELEAVE, 0, 0)
+	if s.stopVisual != stopNormal {
+		t.Fatal("Stop hover persisted after leave")
+	}
 	send.Call(hwnd, goldenWM_LBUTTONDOWN, 1, 52|60<<16)
 	send.Call(hwnd, goldenWM_MOUSEMOVE, 1, 92|100<<16)
 	send.Call(hwnd, goldenWM_LBUTTONUP, 0, 52|60<<16)
@@ -64,7 +79,28 @@ func TestWindowsBadgeHidden(t *testing.T) {
 	default:
 		t.Fatal("Stop not fenced on mouse down")
 	}
+	send.Call(hwnd, goldenWM_MOUSELEAVE, 0, 0)
+	if s.stopVisual != stopPressed || s.dragging {
+		t.Fatal("lost pressed glyph before teardown")
+	}
 	if e := l.paintMode(ControlControlling); e == nil {
 		t.Fatal("reactivated after Stop")
+	}
+}
+
+func TestBadgeGlassInsideStraightPill(t *testing.T) {
+	for _, dpi := range []int{96, 120, 144, 168, 192, 240} {
+		g, ok := goldenLayoutFor(image.Rect(-1920, -200, 0, 880), dpi)
+		if !ok {
+			t.Fatal(dpi)
+		}
+		s := goldenWindowState{dpi: dpi}
+		px := func(n int) int { return goldenScale(n, dpi) }
+		safe := image.Rect(px(20), px(41), px(168), px(79))
+		for _, at := range []image.Point{g.chip.Min, g.clamp(image.Pt(-10000, -10000)), g.clamp(image.Pt(100, 100))} {
+			if r := s.glassBounds(at); r.Empty() || !r.In(safe.Add(at)) || !r.In(g.monitor) {
+				t.Fatalf("dpi=%d material outside pill %v", dpi, r)
+			}
+		}
 	}
 }

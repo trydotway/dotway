@@ -86,7 +86,7 @@ func validMutationFingerprint(value string) bool {
 func receiptEligibleTool(name string) bool {
 	switch name {
 	case "write_file", "edit_block", "create_directory", "move_file", "write_pdf", "set_config_value",
-		"desktop.click", "desktop.type", "desktop.use", "desktop.write_clipboard",
+		"desktop.click", "desktop.type", "desktop.use", "desktop.act", "desktop.write_clipboard",
 		"browser.session", "browser.navigate", "browser.click", "browser.fill", "browser.tabs",
 		"start_process", "interact_with_process", "force_terminate", "kill_process",
 		"start_search", "stop_search", "privileged_process", "system.reboot", "system.shutdown",

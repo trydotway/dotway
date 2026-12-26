@@ -79,145 +79,6 @@ func toRGBA(src image.Image) *image.RGBA {
 	return out
 }
 
-type areaTap struct {
-	index  int
-	weight float32
-}
-
-// areaTaps returns, for each destination sample, the source samples it covers
-// and their coverage weights (summing to 1).
-func areaTaps(src, dst int) [][]areaTap {
-	taps := make([][]areaTap, dst)
-	scale := float64(src) / float64(dst)
-	for d := 0; d < dst; d++ {
-		start, end := float64(d)*scale, float64(d+1)*scale
-		for s := int(start); s < src && float64(s) < end; s++ {
-			lo, hi := math.Max(start, float64(s)), math.Min(end, float64(s+1))
-			if hi > lo {
-				taps[d] = append(taps[d], areaTap{s, float32((hi - lo) / scale)})
-			}
-		}
-	}
-	return taps
-}
-
-// resizeArea downscales with exact area averaging, which keeps thin text strokes
-// legible instead of dropping or ANDing pixels.
-func resizeArea(src image.Image, dw, dh int) *image.RGBA {
-	in := toRGBA(src)
-	sw, sh := in.Rect.Dx(), in.Rect.Dy()
-	if dw >= sw && dh >= sh {
-		return in
-	}
-	if dw > 0 && dh > 0 && sw%dw == 0 && sh%dh == 0 {
-		return resizeAreaInteger(in, dw, dh, sw/dw, sh/dh)
-	}
-	return resizeAreaGeneric(in, dw, dh)
-}
-
-// resizeAreaInteger is the exact box-filter fast path for integer scale ratios
-// such as the W12 2560x1440 -> 1280x720 profile. It is mathematically the
-// same area average as resizeAreaGeneric but avoids per-destination tap slices
-// and float accumulation.
-func resizeAreaInteger(in *image.RGBA, dw, dh, scaleX, scaleY int) *image.RGBA {
-	if scaleX == 2 && scaleY == 2 {
-		return resizeArea2x(in, dw, dh)
-	}
-	out := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	denom := uint32(scaleX * scaleY)
-	round := denom / 2
-	for y := 0; y < dh; y++ {
-		sy0 := y * scaleY
-		for x := 0; x < dw; x++ {
-			sx0 := x * scaleX
-			var r, g, b uint32
-			for sy := 0; sy < scaleY; sy++ {
-				row := in.Pix[(sy0+sy)*in.Stride:]
-				for sx := 0; sx < scaleX; sx++ {
-					p := row[(sx0+sx)*4:]
-					r += uint32(p[0])
-					g += uint32(p[1])
-					b += uint32(p[2])
-				}
-			}
-			i := y*out.Stride + x*4
-			out.Pix[i] = uint8((r + round) / denom)
-			out.Pix[i+1] = uint8((g + round) / denom)
-			out.Pix[i+2] = uint8((b + round) / denom)
-			out.Pix[i+3] = 255
-		}
-	}
-	return out
-}
-
-func resizeArea2x(in *image.RGBA, dw, dh int) *image.RGBA {
-	out := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	for y := 0; y < dh; y++ {
-		row0 := in.Pix[(y*2)*in.Stride:]
-		row1 := in.Pix[(y*2+1)*in.Stride:]
-		dst := out.Pix[y*out.Stride:]
-		for x := 0; x < dw; x++ {
-			s := x * 8
-			d := x * 4
-			dst[d] = uint8((uint32(row0[s]) + uint32(row0[s+4]) + uint32(row1[s]) + uint32(row1[s+4]) + 2) / 4)
-			dst[d+1] = uint8((uint32(row0[s+1]) + uint32(row0[s+5]) + uint32(row1[s+1]) + uint32(row1[s+5]) + 2) / 4)
-			dst[d+2] = uint8((uint32(row0[s+2]) + uint32(row0[s+6]) + uint32(row1[s+2]) + uint32(row1[s+6]) + 2) / 4)
-			dst[d+3] = 255
-		}
-	}
-	return out
-}
-
-func resizeAreaGeneric(in *image.RGBA, dw, dh int) *image.RGBA {
-	sw, sh := in.Rect.Dx(), in.Rect.Dy()
-	xTaps, yTaps := areaTaps(sw, dw), areaTaps(sh, dh)
-	// A destination row only needs the source rows covered by its taps.
-	// Keep the most recent horizontal row for neighboring fractional taps.
-	horizontal := make([]float32, dw*3)
-	accum := make([]float32, dw*3)
-	out := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	lastRow := -1
-	for y, taps := range yTaps {
-		clear(accum)
-		for _, t := range taps {
-			if t.index != lastRow {
-				row := in.Pix[t.index*in.Stride:]
-				for x, xtaps := range xTaps {
-					var r, g, b float32
-					for _, xtap := range xtaps {
-						p := row[xtap.index*4:]
-						r += float32(p[0]) * xtap.weight
-						g += float32(p[1]) * xtap.weight
-						b += float32(p[2]) * xtap.weight
-					}
-					horizontal[x*3], horizontal[x*3+1], horizontal[x*3+2] = r, g, b
-				}
-				lastRow = t.index
-			}
-			for i, sample := range horizontal {
-				accum[i] += sample * t.weight
-			}
-		}
-		for x := range dw {
-			i := y*out.Stride + x*4
-			out.Pix[i], out.Pix[i+1], out.Pix[i+2], out.Pix[i+3] =
-				clampByte(accum[x*3]), clampByte(accum[x*3+1]), clampByte(accum[x*3+2]), 255
-		}
-	}
-	return out
-}
-
-func clampByte(v float32) uint8 {
-	switch {
-	case v <= 0:
-		return 0
-	case v >= 255:
-		return 255
-	default:
-		return uint8(v + 0.5)
-	}
-}
-
 func fingerprintDesktopImage(img image.Image) string {
 	rgba := toRGBA(img)
 	h := sha256.New()
@@ -438,28 +299,27 @@ func encodeDesktopImage(img image.Image, format string, quality int) ([]byte, st
 }
 
 func encodeDesktopImageContext(ctx context.Context, img image.Image, format string, quality int) ([]byte, string, error) {
-	var buf bytes.Buffer
+	var mime string
+	var encode func(*bytes.Buffer) error
 	switch format {
 	case "png":
-		if err := png.Encode(&buf, img); err != nil {
-			return nil, "", err
-		}
-		return buf.Bytes(), "image/png", nil
+		mime, encode = "image/png", func(buf *bytes.Buffer) error { return png.Encode(buf, img) }
 	case "jpeg":
-		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
-			return nil, "", err
-		}
-		return buf.Bytes(), "image/jpeg", nil
+		mime, encode = "image/jpeg", func(buf *bytes.Buffer) error { return jpeg.Encode(buf, img, &jpeg.Options{Quality: quality}) }
 	case "webp":
-		if err := webp.EncodeContext(ctx, &buf, img, &webp.Options{
-			Compression: webp.CompressionLossy, Quality: quality,
-		}); err != nil {
-			return nil, "", err
+		mime, encode = "image/webp", func(buf *bytes.Buffer) error {
+			return webp.EncodeContext(ctx, buf, img, &webp.Options{Compression: webp.CompressionLossy, Quality: quality})
 		}
-		return buf.Bytes(), "image/webp", nil
 	default:
 		return nil, "", errors.New("unsupported desktop image format")
 	}
+	buf := acquireEncodeBuffer()
+	defer releaseEncodeBuffer(buf)
+	if err := encode(buf); err != nil {
+		return nil, "", err
+	}
+	// The pooled buffer is cleared on return, so hand out a copy.
+	return bytes.Clone(buf.Bytes()), mime, nil
 }
 
 const thumbWidth, thumbHeight = 32, 18

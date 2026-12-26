@@ -30,6 +30,26 @@ func TestDesktopUseV2UnknownTypeListsEveryContract2Action(t *testing.T) {
 	}
 }
 
+func TestDesktopUseV2PerActionScopePin(t *testing.T) {
+	v, f, grants := newScopedFixture()
+	grants.granted[f.window.ScopeID] = true
+	if err := validateV2Action(map[string]any{"type": "type", "text": "x", "scope_id": f.window.ScopeID}); err != nil {
+		t.Fatalf("valid per-action scope rejected: %v", err)
+	}
+	if err := validateV2Action(map[string]any{"type": "type", "text": "x", "scope_id": "short"}); err == nil {
+		t.Fatal("short per-action scope accepted")
+	}
+	_, state, _ := runV2(t, v, v2Args(map[string]any{"type": "type", "text": "x", "scope_id": f.window.ScopeID}))
+	if state["status"] != "ready" || strings.Join(f.events, ",") != "type:x" {
+		t.Fatalf("matching action scope did not dispatch: events=%v state=%#v", f.events, state)
+	}
+	f.events = nil
+	_, state, receipts := runV2(t, v, v2Args(map[string]any{"type": "key", "keys": "enter", "scope_id": strings.Repeat("b", 32)}))
+	if state["code"] != "SCOPE_CHANGED" || receipts[0]["input_dispatched"] != false || len(f.events) != 0 {
+		t.Fatalf("mismatched action scope was not blocked before send: events=%v state=%#v receipt=%#v", f.events, state, receipts[0])
+	}
+}
+
 func TestDesktopUseV2BooleanConditionsExplainTheirForm(t *testing.T) {
 	for _, k := range []string{"window_change", "region_stable"} {
 		_, _, err := parseCondition(map[string]any{k: map[string]any{}}, true)
@@ -186,18 +206,21 @@ func TestDesktopUseV2MarksShortAndUnchangedDrag(t *testing.T) {
 }
 
 // A native taskbar foreground must not strand the caller outside its app.
-// Only a verified shell surface is eligible; target grants and explicit
+// Only a verified shell surface or an elevated program is eligible; target grants and explicit
 // caller pins still apply before any activation effect.
 func TestDesktopUseV2ActivateFromVerifiedShell(t *testing.T) {
 	for _, tc := range []struct {
-		name                   string
-		shell, granted, pinned bool
-		want                   string
+		name                             string
+		shell, elevated, granted, pinned bool
+		want                             string
 	}{
-		{"granted target", true, true, false, "ready"},
-		{"ungranted target", true, false, false, "SCOPE_DENIED"},
-		{"protected foreground", false, true, false, "UNCONTROLLABLE_WINDOW"},
-		{"pinned shell cannot redirect", true, true, true, "UNCONTROLLABLE_WINDOW"},
+		{"granted target", true, false, true, false, "ready"},
+		{"ungranted target", true, false, false, false, "SCOPE_DENIED"},
+		{"protected foreground", false, false, true, false, "UNCONTROLLABLE_WINDOW"},
+		{"pinned shell cannot redirect", true, false, true, true, "UNCONTROLLABLE_WINDOW"},
+		{"elevated foreground", false, true, true, false, "ready"},
+		{"ungranted target behind elevated", false, true, false, false, "SCOPE_DENIED"},
+		{"pinned elevated cannot redirect", false, true, true, true, "UNCONTROLLABLE_WINDOW"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v, f, grants := newScopedFixture()
@@ -205,7 +228,7 @@ func TestDesktopUseV2ActivateFromVerifiedShell(t *testing.T) {
 			f.activateWin = target
 			f.window = computer.Window{Title: "", Bounds: target.Bounds,
 				ScopeID: strings.Repeat("c", 32), WindowID: strings.Repeat("d", 32),
-				ShellSurface: tc.shell}
+				ShellSurface: tc.shell, Elevated: tc.elevated}
 			grants.granted[target.ScopeID] = tc.granted
 			args := v2Args(map[string]any{"type": "activate", "window_id": target.WindowID})
 			if tc.pinned {

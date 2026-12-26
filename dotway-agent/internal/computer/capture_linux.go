@@ -14,9 +14,28 @@ import (
 )
 
 func (x11) Capture(ctx context.Context, region *image.Rectangle) (image.Image, error) {
+	return (x11{}).capture(ctx, region, false)
+}
+
+func (x11) CaptureNative(ctx context.Context, region *image.Rectangle) (image.Image, error) {
+	return (x11{}).capture(ctx, region, true)
+}
+
+func (x11) capture(ctx context.Context, region *image.Rectangle, native bool) (image.Image, error) {
+	if protected, reason, known := linuxSessionProtection(ctx); known && protected {
+		if reason == "" {
+			reason = "Linux graphical session is locked or inactive"
+		}
+		return nil, fmt.Errorf("%w: %w: %s", ErrUnavailable, ErrProtectedSurface, reason)
+	}
 	if waylandSession() {
 		if region != nil {
-			return nil, fmt.Errorf("%w: Wayland portal region capture is not qualified; use authorized full-display ScreenCast only", ErrUnavailable)
+			return nil, fmt.Errorf("%w: Wayland portal region capture is not qualified; use the authorized full-display target only", ErrUnavailable)
+		}
+		// The consent portal route of Spec009 stays as it was. Only the native
+		// frames of the new display runtime wait for a qualified cohort.
+		if native && !waylandCaptureQualified {
+			return nil, fmt.Errorf("%w: Wayland ScreenCast/PipeWire capture is implemented but not native-qualified on this cohort", ErrUnavailable)
 		}
 		return captureWaylandScreenCast(ctx)
 	}
@@ -52,7 +71,7 @@ func (x11) Capture(ctx context.Context, region *image.Rectangle) (image.Image, e
 		for _, depth := range root.AllowedDepths {
 			for _, visual := range depth.Visuals {
 				if visual.VisualId == reply.visual {
-					return decodeXImage(ctx, rect, format, visual, x.setup.ImageByteOrder, reply.data)
+					return decodeXImage(ctx, rect, format, visual, x.setup.ImageByteOrder, reply.data, native)
 				}
 			}
 		}
@@ -60,7 +79,7 @@ func (x11) Capture(ctx context.Context, region *image.Rectangle) (image.Image, e
 	return nil, errors.New("unsupported X11 capture visual")
 }
 
-func decodeXImage(ctx context.Context, rect image.Rectangle, format xproto.Format, visual xproto.VisualInfo, order byte, data []byte) (image.Image, error) {
+func decodeXImage(ctx context.Context, rect image.Rectangle, format xproto.Format, visual xproto.VisualInfo, order byte, data []byte, native bool) (image.Image, error) {
 	bpp, pad := int(format.BitsPerPixel), int(format.ScanlinePad)
 	if visual.Class != xproto.VisualClassTrueColor || (bpp != 16 && bpp != 24 && bpp != 32) || (pad != 8 && pad != 16 && pad != 32) {
 		return nil, errors.New("unsupported X11 pixel format")
@@ -70,10 +89,25 @@ func decodeXImage(ctx context.Context, rect image.Rectangle, format xproto.Forma
 	if len(data) < stride*h {
 		return nil, errors.New("incomplete X11 screenshot")
 	}
-	outW, outH := CaptureSize(rect)
+	outW, outH := w, h
+	if !native {
+		outW, outH = CaptureSize(rect)
+	}
 	out := image.NewRGBA(image.Rect(0, 0, outW, outH))
 	red, green, blue := xChannel(visual.RedMask), xChannel(visual.GreenMask), xChannel(visual.BlueMask)
 	n := bpp / 8
+	if n == 4 && order == xproto.ImageOrderLSBFirst && outW == w && outH == h &&
+		visual.RedMask == 0xff0000 && visual.GreenMask == 0xff00 && visual.BlueMask == 0xff {
+		// Nearly every X server uses this layout. The generic path below
+		// gives the same bytes, about ten times slower.
+		for row := range h {
+			if row%64 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			copyBGRAOpaque(out.Pix[row*out.Stride:(row+1)*out.Stride], data[row*stride:row*stride+w*4])
+		}
+		return out, nil
+	}
 	for row := range outH {
 		if err := ctx.Err(); err != nil {
 			return nil, err

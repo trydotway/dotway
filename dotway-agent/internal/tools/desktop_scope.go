@@ -44,7 +44,7 @@ func (v *visionRuntime) checkScope(ctx context.Context, w computer.Window) error
 		return fmt.Errorf("%w: scoped Computer Use identity is unavailable on this desktop", computer.ErrUnavailable)
 	}
 	if !w.Controllable || w.ScopeID == "" {
-		return computer.ErrUncontrollableWindow
+		return computer.Refused(w)
 	}
 	if !v.scopes.Allows(w.ScopeID) {
 		return computer.ErrScopeDenied
@@ -155,6 +155,7 @@ func (v *visionRuntime) rawInputContext(ctx context.Context, point *image.Point)
 }
 
 func (v *visionRuntime) capturePixels(ctx context.Context, region *image.Rectangle, native bool) (image.Image, error) {
+	ctx = computer.WithToolObservation(ctx)
 	if fullDisplayCapture(ctx) {
 		if err := v.backend.CheckCaptureSession(ctx); err != nil {
 			return nil, err
@@ -195,6 +196,15 @@ func (v *visionRuntime) capturePixels(ctx context.Context, region *image.Rectang
 		}
 		return im, nil
 	}
+	if v.udr != nil {
+		capture, _ := v.udr.UDRFeatures()
+		if capture {
+			if native {
+				return v.udr.CaptureNative(ctx, region)
+			}
+			return v.udr.Capture(ctx, region)
+		}
+	}
 	if native {
 		if nc, ok := v.backend.(computer.NativeCapturer); ok {
 			return nc.CaptureNative(ctx, region)
@@ -211,6 +221,8 @@ func desktopScopeCode(err error, fallback string) string {
 		return "SCOPE_DENIED"
 	case errors.Is(err, computer.ErrUncontrollableWindow):
 		return "UNCONTROLLABLE_WINDOW"
+	case errors.Is(err, computer.ErrWorkWindow):
+		return "NOT_IN_BACKGROUND"
 	case errors.Is(err, errStaleSemantic):
 		return "STALE_ELEMENT"
 	case errors.Is(err, errOutsideScopedWindow), errors.Is(err, errOutsideDisplay):

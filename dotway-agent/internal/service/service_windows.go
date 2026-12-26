@@ -13,13 +13,17 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
-const (
-	windowsRunKeyPath    = `Software\Microsoft\Windows\CurrentVersion\Run`
+const windowsRunKeyPath = `Software\Microsoft\Windows\CurrentVersion\Run`
+
+// Variables only so that an acceptance build can register beside the Agent a
+// person uses on the same account. Releases never change them.
+var (
 	windowsConfigKeyPath = `Software\Dotway\Agent`
 	windowsRunValueName  = "Dotway Agent"
 )
@@ -38,6 +42,8 @@ func preflightInstall() error {
 	}
 	return key.Close()
 }
+
+func available() error { return preflightInstall() }
 
 func install(c Config) error {
 	if err := c.Validate(); err != nil {
@@ -193,8 +199,10 @@ func startRegistered(cfg Config) error {
 	command.Stderr = stderr
 	command.Stdin = nil
 	command.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP,
+		HideWindow: true,
+		// Without its own console the Agent would share the terminal that ran
+		// "dotway up": closing that window would end the Agent.
+		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW,
 	}
 	if err = command.Start(); err != nil {
 		return err
@@ -215,6 +223,7 @@ func stop() error {
 	if err != nil {
 		return err
 	}
+	stopGuard(cfg)
 	pid, err := readRunningPID()
 	if errors.Is(err, registry.ErrNotExist) {
 		return nil
@@ -288,7 +297,7 @@ func status() (Status, error) {
 	}
 	if pid, pidErr := readRunningPID(); pidErr == nil {
 		result.Running = processMatches(pid, cfg.BinaryPath)
-		if !result.Running {
+		if !result.Running && !guarded(cfg) { // the guard still needs the note
 			clearRunningPID(pid)
 		}
 	}
@@ -300,8 +309,15 @@ func status() (Status, error) {
 	return result, nil
 }
 
+// hideConsoleWindow hides only a console this process owns alone. A console
+// shared with a shell is the user's terminal.
 func hideConsoleWindow() {
 	kernel32 := windows.NewLazySystemDLL("kernel32.dll")
+	var attached [2]uint32
+	count, _, _ := kernel32.NewProc("GetConsoleProcessList").Call(uintptr(unsafe.Pointer(&attached[0])), uintptr(len(attached)))
+	if count != 1 {
+		return
+	}
 	user32 := windows.NewLazySystemDLL("user32.dll")
 	getConsoleWindow := kernel32.NewProc("GetConsoleWindow")
 	showWindow := user32.NewProc("ShowWindow")
@@ -314,8 +330,15 @@ func runManaged(run func(context.Context) error) error {
 	hideConsoleWindow()
 	pid := uint32(os.Getpid())
 	_ = writeRunningPID(pid)
-	defer clearRunningPID(pid)
+	writeNote("FailedPID", 0)
+	startGuard(pid)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	return run(ctx)
+	err := run(ctx)
+	if err != nil && ctx.Err() == nil {
+		writeNote("FailedPID", pid) // the guard starts it again
+		return err
+	}
+	clearRunningPID(pid)
+	return err
 }

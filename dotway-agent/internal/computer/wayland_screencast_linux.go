@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"reflect"
+	"strconv"
 	"sync"
 	"time"
 
@@ -20,6 +22,11 @@ const (
 	portalSessionIface = "org.freedesktop.portal.Session"
 
 	waylandSourceMonitor = uint32(1)
+	waylandCursorHidden  = uint32(1)
+
+	// Native Wayland routing stays fail-closed until T011-058/T011-060 record
+	// a real compositor/portal/PipeWire qualification cohort.
+	waylandCaptureQualified = false
 )
 
 type waylandPortalStreamTuple struct {
@@ -66,6 +73,115 @@ func parseWaylandPortalStreams(value any) ([]waylandScreenCastStream, error) {
 	default:
 		return nil, fmt.Errorf("unsupported streams type %T", value)
 	}
+}
+
+func waylandPortalPair(value any) (int, int, bool) {
+	rv := reflect.ValueOf(value)
+	if !rv.IsValid() {
+		return 0, 0, false
+	}
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return 0, 0, false
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct && rv.Kind() != reflect.Array && rv.Kind() != reflect.Slice {
+		return 0, 0, false
+	}
+	count := 0
+	if rv.Kind() == reflect.Struct {
+		count = rv.NumField()
+	} else {
+		count = rv.Len()
+	}
+	if count != 2 {
+		return 0, 0, false
+	}
+	read := func(v reflect.Value) (int, bool) {
+		switch v.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			return int(v.Int()), true
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			u := v.Uint()
+			if u > uint64(^uint(0)>>1) {
+				return 0, false
+			}
+			return int(u), true
+		default:
+			return 0, false
+		}
+	}
+	at := func(i int) reflect.Value {
+		if rv.Kind() == reflect.Struct {
+			return rv.Field(i)
+		}
+		return rv.Index(i)
+	}
+	x, ok := read(at(0))
+	if !ok {
+		return 0, 0, false
+	}
+	y, ok := read(at(1))
+	return x, y, ok
+}
+
+func waylandPortalStreamID(stream waylandScreenCastStream) (string, error) {
+	if raw, ok := stream.Properties["pipewire-serial"]; ok {
+		switch serial := raw.Value().(type) {
+		case uint64:
+			if serial != 0 {
+				return "pw:" + strconv.FormatUint(serial, 10), nil
+			}
+		case uint32:
+			if serial != 0 {
+				return "pw:" + strconv.FormatUint(uint64(serial), 10), nil
+			}
+		}
+	}
+	if raw, ok := stream.Properties["id"]; ok {
+		if id, ok := raw.Value().(string); ok && id != "" {
+			return "portal:" + id, nil
+		}
+	}
+	if stream.NodeID != 0 {
+		return "node:" + strconv.FormatUint(uint64(stream.NodeID), 10), nil
+	}
+	return "", fmt.Errorf("%w: portal ScreenCast stream has no usable target identity", ErrUnavailable)
+}
+
+func waylandPortalTarget(streams []waylandScreenCastStream) (PortalCaptureTarget, error) {
+	if len(streams) != 1 {
+		return PortalCaptureTarget{}, fmt.Errorf("%w: expected exactly one portal-granted monitor stream", ErrUnavailable)
+	}
+	stream := streams[0]
+	if raw, ok := stream.Properties["source_type"]; ok {
+		if source, ok := raw.Value().(uint32); !ok || source != waylandSourceMonitor {
+			return PortalCaptureTarget{}, fmt.Errorf("%w: portal selected an unsupported ScreenCast source type", ErrUnavailable)
+		}
+	}
+	sizeValue, ok := stream.Properties["size"]
+	if !ok {
+		return PortalCaptureTarget{}, fmt.Errorf("%w: portal ScreenCast stream omitted logical size", ErrUnavailable)
+	}
+	width, height, ok := waylandPortalPair(sizeValue.Value())
+	if !ok || width <= 0 || height <= 0 || int64(width)*int64(height) > MaxCapturePixels {
+		return PortalCaptureTarget{}, fmt.Errorf("%w: portal ScreenCast stream has invalid logical size", ErrUnavailable)
+	}
+	x, y := 0, 0
+	if posValue, ok := stream.Properties["position"]; ok {
+		if px, py, pairOK := waylandPortalPair(posValue.Value()); pairOK {
+			x, y = px, py
+		}
+	}
+	id, err := waylandPortalStreamID(stream)
+	if err != nil {
+		return PortalCaptureTarget{}, err
+	}
+	return PortalCaptureTarget{
+		ID: id, Kind: "display", Bounds: Bounds{X: x, Y: y, Width: width, Height: height},
+		SourceType: waylandSourceMonitor,
+	}, nil
 }
 
 type waylandPipeWireFrameSource interface {
@@ -215,6 +331,111 @@ func newWaylandScreenCastClient(conn *dbus.Conn) *waylandScreenCastClient {
 	return &waylandScreenCastClient{conn: conn, token: randomPortalToken}
 }
 
+type waylandPortalCaptureGrant struct {
+	conn   *dbus.Conn
+	grant  *waylandScreenCastGrant
+	source waylandPipeWireFrameSource
+	target PortalCaptureTarget
+	once   sync.Once
+}
+
+func (g *waylandPortalCaptureGrant) Target() PortalCaptureTarget {
+	if g == nil {
+		return PortalCaptureTarget{}
+	}
+	return g.target
+}
+
+func (g *waylandPortalCaptureGrant) Capture(ctx context.Context) (image.Image, error) {
+	if g == nil || g.grant == nil || g.source == nil {
+		return nil, fmt.Errorf("%w: Wayland portal capture grant unavailable", ErrUnavailable)
+	}
+	img, err := g.grant.Capture(ctx, g.source)
+	if err != nil {
+		return nil, err
+	}
+	if img == nil {
+		return nil, fmt.Errorf("%w: Wayland portal returned no frame", ErrUnavailable)
+	}
+	bounds := img.Bounds()
+	if bounds.Dx() != g.target.Bounds.Width || bounds.Dy() != g.target.Bounds.Height {
+		if rgba, ok := img.(*image.RGBA); ok {
+			clear(rgba.Pix)
+		}
+		return nil, fmt.Errorf("%w: Wayland stream pixel size differs from compositor logical size; mixed-scale cohort is not qualified", ErrUnavailable)
+	}
+	return img, nil
+}
+
+func (g *waylandPortalCaptureGrant) Close(ctx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	var closeErr error
+	g.once.Do(func() {
+		if g.grant != nil {
+			closeErr = g.grant.Close(ctx)
+		}
+		if g.conn != nil {
+			_ = g.conn.Close()
+		}
+	})
+	return closeErr
+}
+
+func openWaylandPortalCaptureWith(ctx context.Context, conn *dbus.Conn, source waylandPipeWireFrameSource) (PortalCaptureGrant, error) {
+	if conn == nil || source == nil {
+		return nil, fmt.Errorf("%w: Wayland ScreenCast capture dependency unavailable", ErrUnavailable)
+	}
+	client := newWaylandScreenCastClient(conn)
+	grant, err := client.OpenMonitor(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	target, err := waylandPortalTarget(grant.Streams)
+	if err != nil {
+		_ = grant.Close(ctx)
+		return nil, err
+	}
+	return &waylandPortalCaptureGrant{conn: conn, grant: grant, source: source, target: target}, nil
+}
+
+func (x11) OpenPortalCapture(ctx context.Context) (PortalCaptureGrant, error) {
+	if !waylandSession() {
+		return nil, fmt.Errorf("%w: portal capture is available only in a Wayland session", ErrUnavailable)
+	}
+	if !waylandCaptureQualified {
+		return nil, fmt.Errorf("%w: Wayland ScreenCast/PipeWire implementation is not native-qualified on this cohort", ErrUnavailable)
+	}
+	if !waylandPipeWireAvailable() {
+		return nil, fmt.Errorf("%w: Wayland PipeWire frame reader is not included in this build", ErrUnavailable)
+	}
+	if os.Geteuid() == 0 {
+		return nil, fmt.Errorf("%w: Wayland ScreenCast requires the active unprivileged desktop user", ErrUnavailable)
+	}
+	if protected, reason, known := linuxSessionProtection(ctx); known && protected {
+		if reason == "" {
+			reason = "Linux graphical session is locked or inactive"
+		}
+		return nil, fmt.Errorf("%w: %w: %s", ErrUnavailable, ErrProtectedSurface, reason)
+	}
+	conn, err := dbus.ConnectSessionBus()
+	if err != nil {
+		return nil, fmt.Errorf("%w: Wayland session D-Bus is unavailable", ErrUnavailable)
+	}
+	version, err := portalInterfaceVersion(ctx, conn, portalScreenCastIface)
+	if err != nil || version == 0 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("%w: xdg-desktop-portal ScreenCast is unavailable", ErrUnavailable)
+	}
+	grant, err := openWaylandPortalCaptureWith(ctx, conn, newWaylandPipeWireFrameSource())
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return grant, nil
+}
+
 func captureWaylandScreenCastWith(ctx context.Context, conn *dbus.Conn, source waylandPipeWireFrameSource) (image.Image, error) {
 	if conn == nil || source == nil {
 		return nil, fmt.Errorf("%w: Wayland ScreenCast capture dependency unavailable", ErrUnavailable)
@@ -282,6 +503,12 @@ func (c *waylandScreenCastClient) requestToken(prefix string) (string, error) {
 func (c *waylandScreenCastClient) request(
 	ctx context.Context, method string, args ...any,
 ) (map[string]dbus.Variant, error) {
+	return c.requestIface(ctx, portalScreenCastIface, method, args...)
+}
+
+func (c *waylandScreenCastClient) requestIface(
+	ctx context.Context, iface, method string, args ...any,
+) (map[string]dbus.Variant, error) {
 	if c == nil || c.conn == nil {
 		return nil, fmt.Errorf("%w: Wayland portal connection unavailable", ErrUnavailable)
 	}
@@ -305,22 +532,20 @@ func (c *waylandScreenCastClient) request(
 
 	var handle dbus.ObjectPath
 	call := c.conn.Object(portalDesktopName, portalDesktopPath).
-		CallWithContext(ctx, portalScreenCastIface+"."+method, 0, args...)
+		CallWithContext(ctx, iface+"."+method, 0, args...)
 	if err := call.Store(&handle); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		return nil, fmt.Errorf("%w: ScreenCast.%s: %v", ErrUnavailable, method, err)
+		return nil, fmt.Errorf("%w: %s.%s: %v", ErrUnavailable, iface, method, err)
 	}
 	if !handle.IsValid() {
-		return nil, fmt.Errorf("%w: ScreenCast.%s returned invalid request handle", ErrUnavailable, method)
+		return nil, fmt.Errorf("%w: %s.%s returned invalid request handle", ErrUnavailable, iface, method)
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			// Abort any portal UI/request still pending. Ignore Close errors;
-			// the caller receives the original cancellation reason.
 			_ = c.conn.Object(portalDesktopName, handle).
 				Call(portalRequestIface+".Close", dbus.FlagNoReplyExpected).Err
 			return nil, ctx.Err()
@@ -344,9 +569,9 @@ func (c *waylandScreenCastClient) request(
 			case 0:
 				return results, nil
 			case 1:
-				return nil, fmt.Errorf("%w: local user canceled ScreenCast.%s consent", ErrUnavailable, method)
+				return nil, fmt.Errorf("%w: local user canceled %s.%s consent", ErrUnavailable, iface, method)
 			default:
-				return nil, fmt.Errorf("%w: ScreenCast.%s portal interaction ended with response %d", ErrUnavailable, method, response)
+				return nil, fmt.Errorf("%w: %s.%s portal interaction ended with response %d", ErrUnavailable, iface, method, response)
 			}
 		}
 	}
@@ -402,11 +627,21 @@ func (c *waylandScreenCastClient) OpenMonitor(ctx context.Context, parentWindow 
 	if err != nil {
 		return fail(err)
 	}
-	if _, err := c.request(ctx, "SelectSources", session, map[string]dbus.Variant{
+	selectOptions := map[string]dbus.Variant{
 		"handle_token": dbus.MakeVariant(selectToken),
 		"types":        dbus.MakeVariant(waylandSourceMonitor),
 		"multiple":     dbus.MakeVariant(false),
-	}); err != nil {
+	}
+	if version, versionErr := portalInterfaceVersion(ctx, c.conn, portalScreenCastIface); versionErr == nil {
+		if version >= 2 {
+			selectOptions["cursor_mode"] = dbus.MakeVariant(waylandCursorHidden)
+		}
+		if version >= 4 {
+			// Explicitly opt out of restore tokens/persistent grants.
+			selectOptions["persist_mode"] = dbus.MakeVariant(uint32(0))
+		}
+	}
+	if _, err := c.request(ctx, "SelectSources", session, selectOptions); err != nil {
 		return fail(err)
 	}
 

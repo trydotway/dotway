@@ -143,6 +143,35 @@ func TestW12ImageProfileWebPResizeAndReadability(t *testing.T) {
 	}
 }
 
+// The default desktop_use picture has to pass the same gate as WebP 75.
+func TestDesktopUseDefaultPictureReadability(t *testing.T) {
+	target := resizeArea(w12UIFixture(), v2DefaultMaxEdge, 720)
+	raw, mime, err := encodeDesktopImage(target, v2DefaultFormat, 80)
+	if err != nil || mime != "image/jpeg" {
+		t.Fatalf("%s, %v", mime, err)
+	}
+	webp, _, err := encodeDesktopImage(target, "webp", 75)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	webpDecoded, err := xwebp.Decode(bytes.NewReader(webp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	textRect := image.Rect(35, 190, 1000, 390)
+	reference := edgeEnergy(target, textRect)
+	mae, edges := imageMAE(target, decoded), edgeEnergy(decoded, textRect)/reference
+	t.Logf("JPEG80 %d bytes, MAE %.2f, edges kept %.3f; WebP75 %d bytes, MAE %.2f, edges kept %.3f", len(raw), mae, edges,
+		len(webp), imageMAE(target, webpDecoded), edgeEnergy(webpDecoded, textRect)/reference)
+	if mae > 20 || edges < 0.80 {
+		t.Fatalf("the default picture is not readable: MAE %.2f, edges kept %.3f", mae, edges)
+	}
+}
+
 func BenchmarkW12ImagePipeline(b *testing.B) {
 	source := w12UIFixture()
 	target := resizeArea(source, 1280, 720)

@@ -1049,6 +1049,17 @@ exit 0
 const linuxAppArmorPrerm = `#!/bin/sh
 set -e
 case "${1:-}" in
+  remove)
+    # The background Agent of every signed-in user goes with the App, unless the
+    # "dotway" command is installed too. It never blocks the removal.
+    for session in /run/user/*; do
+      user=$(id -un "$(basename "$session")" 2>/dev/null) || continue
+      XDG_RUNTIME_DIR=$session DBUS_SESSION_BUS_ADDRESS=unix:path=$session/bus \
+        timeout 30 runuser -u "$user" --preserve-environment -- env HOME="$(getent passwd "$user" | cut -d: -f6)" /usr/lib/dotway/dotway-agent __app-removed >/dev/null 2>&1 || true
+    done
+    ;;
+esac
+case "${1:-}" in
   remove|deconfigure)
     if command -v apparmor_parser >/dev/null 2>&1 && [ -f /etc/apparmor.d/dotway-desktop ]; then
       apparmor_parser -R /etc/apparmor.d/dotway-desktop || true

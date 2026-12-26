@@ -1,9 +1,8 @@
 name: Release Dotway Desktop and Agent
 
+# Started by hand only. A release that the owner publishes creates its tag, and
+# must not start a second build of the same version.
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       release_ref:

@@ -18,7 +18,7 @@
                       WorkingDirectory="INSTALLFOLDER" Icon="Dotway.exe" />
           </File>
         </Component>
-        <Component Id="Core" Guid="*"><File Source="dotway-agent.exe" KeyPath="yes" /></Component>
+        <Component Id="Core" Guid="*"><File Id="DotwayAgent" Source="dotway-agent.exe" KeyPath="yes" /></Component>
         <Component Id="Payload" Guid="*"><File Source="payload.json" KeyPath="yes" /></Component>
         <Component Id="VersionFile" Guid="*"><File Source="VERSION" KeyPath="yes" /></Component>
         <Component Id="Notices" Guid="*"><File Source="THIRD_PARTY_NOTICES.txt" KeyPath="yes" /></Component>
@@ -49,6 +49,14 @@
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Dotway" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
     <CustomAction Id="LaunchDotway" FileRef="DotwayDesktop" ExeCommand="" Execute="immediate" Return="asyncNoWait" Impersonate="yes" />
+    <!-- The background Agent runs from the user's own folder. It must not keep
+         the computer connected after the App is gone. The core leaves it alone
+         when the "dotway" command is installed too; a failure never blocks the
+         removal, and an upgrade does not come here. -->
+    <CustomAction Id="StopAgent" FileRef="DotwayAgent" ExeCommand="__app-removed" Execute="deferred" Return="ignore" Impersonate="yes" />
+    <InstallExecuteSequence>
+      <Custom Action="StopAgent" Before="RemoveFiles" Condition="REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
     <UI>
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="NOT Installed" Order="99" />
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="NOT Installed" Order="99" />

@@ -49,7 +49,7 @@ func (quartzDesktop) CaptureScoped(ctx context.Context, region image.Rectangle, 
 	if err := q.checkScreenCapturePermission(); err != nil {
 		return nil, err
 	}
-	useSCK := screenCaptureKitAvailable()
+	useSCK := sckWindowCaptureEnabled() && screenCaptureKitAvailable()
 	if !useSCK && (q.captureWindows == nil || q.numberCreate == nil || q.arrayCreate == nil) {
 		return nil, fmt.Errorf("%w: this macOS version requires a ScreenCaptureKit scoped adapter", ErrUnavailable)
 	}

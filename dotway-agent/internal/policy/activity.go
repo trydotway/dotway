@@ -236,7 +236,7 @@ func codeSet(values ...string) map[string]bool {
 
 var (
 	exportIdentifierFields = codeSet("actor", "device_id", "correlation_id", "job_id", "session")
-	exportEvents           = codeSet("tool.call", "path.access", "command.execute", "process.start", "ssh.start", "config.update", "config.last_good", "config.recover", "agent.lifecycle", DesktopActionEvent, DesktopModeEvent)
+	exportEvents           = codeSet("tool.call", "path.access", "command.execute", "process.start", "ssh.start", "config.update", "config.last_good", "config.recover", "agent.lifecycle", DesktopActionEvent, DesktopModeEvent, TaskContextEvent)
 	exportOutcomes         = codeSet("success", "error", "allowed", "denied", "skipped", "stale", "restored", "refused", "conflict", "failed")
 	exportShells           = codeSet("bash", "sh", "dash", "ksh", "zsh", "fish", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "cmd", "cmd.exe")
 	exportLifecycleStates  = codeSet("not_enrolled", "logged_out", "stopped", "enrolled_offline", "offline", "connecting", "stopping", "reconnecting", "initializing_tools", "ready", "healthy", "degraded", "updating", "expected_reboot", "expected_shutdown", "auth_required", "revoked", "failed")
@@ -250,6 +250,9 @@ var (
 		"agent_stopped", "awaiting_approval", "explicit_stop", "explicit_logout", "explicit_unenroll",
 		"connection_intent_stopped", "enrollment_required", "gateway_revoked", "transport_disconnected", "remote_agent_disconnect",
 		"gateway_unavailable", "agent_starting", "identity_pairing_mismatch", "agent_start_failed",
+		"awaiting_routed_tools_proof", "routed_tools_verified", "legacy_transport_authenticated",
+		// task title retirement
+		"presentation_retired", "presentation_revoked", "call_cleanup", "call_finished", "computer_use_disabled", "agent_session_disconnected", "unused_title_expired",
 		// configuration recovery outcomes and plan reasons
 		"plan_required", "lock_failed", "writer_busy", "interrupted", "plan_mismatch", "quarantine_failed", "stage_failed", "commit_failed", "commit_unverified",
 		"config_loads", "newer_schema", "unreadable_config", "config_is_symlink", "no_last_good", "last_good_unverified", "last_good_stale", "invalid_config", "missing_config",
@@ -314,7 +317,7 @@ func (e *ActivityExporter) Export(rec ActivityRecord) ExportedActivity {
 			if kept = isString && desktopScopeModes[s]; kept {
 				fields[key] = s
 			}
-		case key == "duration_ms":
+		case key == "duration_ms" || rec.Event == TaskContextEvent && taskContextCounters[key]:
 			n, ok := value.(float64)
 			if kept = ok && n >= 0 && !math.IsInf(n, 0) && !math.IsNaN(n); kept {
 				fields[key] = math.Round(n)

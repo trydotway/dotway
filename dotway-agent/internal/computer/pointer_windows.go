@@ -12,6 +12,14 @@ func (winDesktop) Move(ctx context.Context, p image.Point) error {
 		return err
 	}
 	defer end()
+	if WorkWindow(ctx) != "" {
+		target, end, err := beginWork(ctx, p)
+		if err != nil {
+			return err
+		}
+		defer end()
+		return target.pointer(wmMouseMove, 0, p)
+	}
 	return moveWindows(ctx, p)
 }
 
@@ -35,6 +43,9 @@ func (winDesktop) Scroll(ctx context.Context, p image.Point, dx, dy int) error {
 		return err
 	}
 	defer end()
+	if WorkWindow(ctx) != "" {
+		return scrollWork(ctx, p, dx, dy)
+	}
 	if err := moveWindows(ctx, p); err != nil {
 		return err
 	}

@@ -222,7 +222,7 @@ func validatePairing(pair Pairing) error {
 }
 
 func clearAuthorization(stateDir string, resetIdentity bool, lifecycle, reason string) error {
-	for _, name := range []string{"pairing.json", "background-ready.json", pendingEnrollmentFile} {
+	for _, name := range []string{"pairing.json", "background-ready.json", pendingEnrollmentFile, badgeLocaleFile} {
 		if err := os.Remove(filepath.Join(stateDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}

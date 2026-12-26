@@ -11,7 +11,7 @@ func TestConnectStatusProbeHasShortDeadlineAndCanRetry(t *testing.T) {
 	backend := connectionFixture(true, true, false)
 	backend.hooks["status"] = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 	completed := make(chan ConnectionResult, 2)
-	manager := NewConnectionManager(backend, nil, func(result ConnectionResult) { completed <- result })
+	manager := NewConnectionManager(backend, func(result ConnectionResult) { completed <- result })
 	started := time.Now()
 	manager.Request(true)
 	select {

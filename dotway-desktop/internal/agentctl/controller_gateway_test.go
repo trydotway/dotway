@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -40,12 +42,19 @@ func gatewayArgsHelper(args []string) int {
 			return 96
 		}
 		return 0
-	case "enroll":
-		return 0
-	case "service":
-		if len(args) > 1 && (args[1] == "install" || args[1] == "start") {
+	case "up", "down":
+		for _, line := range strings.Split(os.Getenv("DOTWAY_AGENTCTL_EVENTS"), "\n") {
+			if delay, ok := strings.CutPrefix(line, "sleep "); ok {
+				wait, _ := time.ParseDuration(delay)
+				time.Sleep(wait)
+				continue
+			}
+			fmt.Println(line)
+		}
+		if strings.Contains(os.Getenv("DOTWAY_AGENTCTL_EVENTS"), `"ok":true`) {
 			return 0
 		}
+		return 1
 	}
 	return 99
 }
@@ -102,74 +111,94 @@ func readGatewayArgs(t *testing.T, path string) [][]string {
 	return calls
 }
 
-func TestControllerGatewayArguments(t *testing.T) {
-	cases := []struct {
-		name          string
-		explicit      string
-		gateway       string
-		wantServer    string
-		statusFailure bool
-	}{
-		{"inherit-paired-uat", "", "https://mcp-uat.trydotway.com", "https://mcp-uat.trydotway.com", false},
-		{"explicit-override", "https://override.example.test", "https://mcp-uat.trydotway.com", "https://override.example.test", false},
-		{"fresh-profile-default", "", "", "", false},
-		{"status-failure-stops-action", "", "https://mcp-uat.trydotway.com", "", true},
+func TestCoreCommands(t *testing.T) {
+	inPlace := InPlace
+	t.Cleanup(func() { InPlace = inPlace })
+	for _, explicit := range []string{"", "https://override.example.test"} {
+		for _, place := range []bool{false, true} {
+			InPlace = place
+			controller, logPath := gatewayControllerFixture(t, explicit, "https://mcp-uat.trydotway.com", false)
+			t.Setenv("DOTWAY_AGENTCTL_EVENTS", strings.Join([]string{
+				`{"event":"step","id":"sign_in","state":"running"}`,
+				`{"event":"verification","code":"JA3J-U2UZ","url":"https://trydotway.com/portal/verify"}`,
+				`{"event":"something-new","id":7}`, `not json`,
+				`{"event":"step","id":"sign_in","state":"done"}`,
+				`{"event":"result","ok":true,"state":"connected"}`,
+			}, "\n"))
+			var waiting []bool
+			signedIn, err := controller.Up(t.Context(), func(on bool) { waiting = append(waiting, on) })
+			if err != nil || !signedIn || !reflect.DeepEqual(waiting, []bool{true, false}) {
+				t.Fatalf("signedIn=%v waiting=%v err=%v", signedIn, waiting, err)
+			}
+			if err = controller.Down(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			profile := []string{"--state-dir", controller.cfg.StateDir}
+			if explicit != "" {
+				profile = append(profile, "--server", explicit)
+			}
+			owner := "--take-over"
+			if place {
+				owner = "--in-place"
+			}
+			want := [][]string{
+				append([]string{"up", "--json", "--open", "--yes", owner}, profile...),
+				append([]string{"down", "--json"}, profile...),
+			}
+			if calls := readGatewayArgs(t, logPath); !reflect.DeepEqual(calls, want) {
+				t.Errorf("argv=%v; want %v", calls, want)
+			}
+			for _, name := range []string{"pairing.json", "identity.json"} {
+				content, err := os.ReadFile(filepath.Join(controller.cfg.StateDir, name))
+				if err != nil || string(content) != "fixture-"+name {
+					t.Errorf("the App changed %s: %v", name, err)
+				}
+			}
+		}
 	}
-	for _, action := range []string{"enroll", "repair"} {
-		t.Run(action, func(t *testing.T) {
-			for _, tc := range cases {
-				t.Run(tc.name, func(t *testing.T) {
-					controller, logPath := gatewayControllerFixture(t, tc.explicit, tc.gateway, tc.statusFailure)
-					var err error
-					if action == "enroll" {
-						err = controller.Enroll(t.Context(), nil)
-					} else {
-						err = controller.RepairBackground(t.Context())
-					}
-					if tc.statusFailure != (err != nil) {
-						t.Errorf("action error=%v; expect status-failure=%v", err, tc.statusFailure)
-					}
-					calls := readGatewayArgs(t, logPath)
-					if tc.statusFailure {
-						if len(calls) != 1 || calls[0][0] != "status" {
-							t.Errorf("failed origin resolution performed an action: %v", calls)
-						}
-					} else {
-						mutation := []string{"enroll", "--state-dir", controller.cfg.StateDir}
-						if action == "repair" {
-							mutation = []string{"service", "install", "--state-dir", controller.cfg.StateDir}
-						}
-						if tc.wantServer != "" {
-							mutation = append(mutation, "--server", tc.wantServer)
-						}
-						if action == "enroll" {
-							mutation = append(mutation, "--approval-timeout", "10m")
-						}
-						expected := [][]string{}
-						if tc.explicit == "" {
-							expected = append(expected, []string{"status", "--state-dir", controller.cfg.StateDir})
-						}
-						expected = append(expected, mutation)
-						if action == "repair" {
-							expected = append(expected,
-								[]string{"status", "--state-dir", controller.cfg.StateDir},
-								[]string{"service", "start", "--state-dir", controller.cfg.StateDir},
-							)
-						}
-						if !reflect.DeepEqual(calls, expected) {
-							t.Errorf("argv=%v; want %v", calls, expected)
-						}
-					}
-					if controller.cfg.ServerURL != tc.explicit {
-						t.Error("resolving profile origin mutated shared Config.ServerURL")
-					}
-					for _, name := range []string{"pairing.json", "identity.json"} {
-						content, err := os.ReadFile(filepath.Join(controller.cfg.StateDir, name))
-						if err != nil || string(content) != "fixture-"+name {
-							t.Errorf("gateway resolution changed %s: %v", name, err)
-						}
-					}
-				})
+}
+
+func TestCoreFailuresKeepTheirCode(t *testing.T) {
+	for code, want := range map[string]string{
+		"sign_in_timeout": "The approval was not given in time. Turn the switch on to try again.",
+		"connect_timeout": "Dotway runs but cannot reach the Gateway. Check the network.",
+		"busy":            "Another Dotway command is still running. Try again in a moment.",
+		"some_new_code":   "Agent action failed. Check Diagnostics or OS permissions.",
+	} {
+		controller, _ := gatewayControllerFixture(t, "", "", false)
+		t.Setenv("DOTWAY_AGENTCTL_EVENTS", `{"event":"result","ok":false,"code":"`+code+`","message":"token=secret"}`)
+		_, err := controller.Up(t.Context(), nil)
+		var core *CoreError
+		if !errors.As(err, &core) || core.Code != code || ActionErrorMessage(err) != want || strings.Contains(err.Error(), "secret") {
+			t.Errorf("%s: %v %q", code, err, ActionErrorMessage(err))
+		}
+	}
+	controller, _ := gatewayControllerFixture(t, "", "", false)
+	t.Setenv("DOTWAY_AGENTCTL_EVENTS", "nothing useful")
+	if err := controller.Down(t.Context()); err == nil {
+		t.Error("a core without a result passed for a success")
+	}
+}
+
+// Switching off while the core waits for an approval ends at once; while it
+// replaces the Agent, that step is finished first.
+func TestCoreStopRequest(t *testing.T) {
+	for name, tc := range map[string]struct {
+		events   string
+		min, max time.Duration
+	}{
+		"approval":  {`{"event":"step","id":"sign_in","state":"running"}` + "\nsleep 20s", 0, 3 * time.Second},
+		"replacing": {`{"event":"step","id":"stop","state":"running"}` + "\nsleep 900ms\n" + `{"event":"step","id":"start","state":"done"}` + "\nsleep 20s", 700 * time.Millisecond, 5 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			controller, _ := gatewayControllerFixture(t, "", "", false)
+			t.Setenv("DOTWAY_AGENTCTL_EVENTS", tc.events)
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			_, err := controller.Up(ctx, nil)
+			if took := time.Since(started); !errors.Is(err, context.DeadlineExceeded) || took < tc.min || took > tc.max {
+				t.Fatalf("after %s: %v", took, err)
 			}
 		})
 	}
@@ -187,21 +216,5 @@ func TestControllerCommandPreservesContextError(t *testing.T) {
 	stop()
 	if _, err := controller.Status(canceled); !errors.Is(err, context.Canceled) {
 		t.Fatalf("status cancellation lost context error: %v", err)
-	}
-}
-
-func TestControllerGatewayProbeIsBounded(t *testing.T) {
-	controller, logPath := gatewayControllerFixture(t, "", "https://mcp-uat.trydotway.com", false)
-	t.Setenv("DOTWAY_AGENTCTL_STATUS_SLEEP", "1")
-	started := time.Now()
-	if err := controller.Enroll(t.Context(), nil); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("gateway status probe did not preserve its deadline: %v", err)
-	}
-	if elapsed := time.Since(started); elapsed > 6*time.Second {
-		t.Fatalf("gateway probe inherited enrollment timeout: %v", elapsed)
-	}
-	calls := readGatewayArgs(t, logPath)
-	if len(calls) != 1 || calls[0][0] != "status" {
-		t.Fatalf("gateway timeout started enrollment: %v", calls)
 	}
 }

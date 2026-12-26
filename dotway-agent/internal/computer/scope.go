@@ -12,7 +12,7 @@ import (
 
 var (
 	ErrInputNotSent         = errors.New("native input was blocked before dispatch")
-	ErrScopeDenied          = errors.New("SCOPE_DENIED: the target is outside the Computer Use scope (Dotway itself, system and administrator windows stay protected)")
+	ErrScopeDenied          = errors.New("SCOPE_DENIED: the target is outside the Computer Use scope (Dotway itself and other programs outside of it stay protected)")
 	ErrUncontrollableWindow = errors.New("UNCONTROLLABLE_WINDOW: the secure, elevated or unidentified window cannot be controlled")
 )
 
@@ -35,6 +35,19 @@ type CaptureFeatureReporter interface {
 	CaptureFeatures(context.Context) (captureBackend, damageSignal string)
 }
 
+// DisplayCaptureBackendReporter reports the display/region pixel-acquisition
+// backend that CaptureNative will prefer in the current authorized session.
+// It must not acquire pixels, request consent or spawn an external process.
+type DisplayCaptureBackendReporter interface {
+	DisplayCaptureBackend(context.Context) string
+}
+
+// NativeCaptureCloser releases process-local native capture sessions/caches.
+// The capture worker calls this on topology/session reset and shutdown.
+type NativeCaptureCloser interface {
+	CloseNativeCapture()
+}
+
 // ConsentStatusReporter exposes local OS consent prerequisites without
 // requesting, granting or changing consent. It is advisory capability state.
 type ConsentStatusReporter interface {
@@ -42,11 +55,41 @@ type ConsentStatusReporter interface {
 }
 
 type ConsentStatus struct {
-	Platform            string
-	State               string
-	ScreenCapturePortal bool
-	InputPortal         bool
-	Reason              string
+	Platform             string
+	State                string
+	Desktop              string
+	PortalService        string
+	ScreenCastVersion    uint32
+	RemoteDesktopVersion uint32
+	QualifiedTargetKinds []string
+	ScreenCapturePortal  bool
+	InputPortal          bool
+	Reason               string
+}
+
+// PortalCaptureTarget is a sanitized, session-local target selected through a
+// compositor-authorized portal. ID is private to the worker/backend and must
+// never be exposed as a public permission-bearing OS handle.
+type PortalCaptureTarget struct {
+	ID         string
+	Kind       string
+	Bounds     Bounds
+	SourceType uint32
+}
+
+// PortalCaptureGrant owns a compositor-authorized target/session without
+// polling or acquiring pixels in the background. Capture returns exactly one
+// frame per call; Close must revoke local ownership and release portal/Fd state.
+type PortalCaptureGrant interface {
+	Target() PortalCaptureTarget
+	Capture(context.Context) (image.Image, error)
+	Close(context.Context) error
+}
+
+// PortalCapturer is implemented only by backends that can obtain an explicit
+// user-authorized portal target. Opening a grant may show the OS consent UI.
+type PortalCapturer interface {
+	OpenPortalCapture(context.Context) (PortalCaptureGrant, error)
 }
 
 // DamageWatch is a bounded native change-notification session kept only for
@@ -74,6 +117,15 @@ type DamageWaiter interface {
 type ScopedApps interface {
 	ActivateScoped(context.Context, AppTarget, func(Window) error) (Window, error)
 	OpenScoped(context.Context, string, func(string) bool) (string, error)
+}
+
+// PackagedApps opens an application that the system installs as a package, like
+// Notepad, Paint and Calculator on Windows. There is no executable to start; its
+// window is known by the app ID the system gave its process. With launch false
+// only an open window counts. The bool tells whether the application was
+// launched, also when an error follows.
+type PackagedApps interface {
+	OpenPackaged(ctx context.Context, app string, launch bool, authorize func(Window) error) (Window, bool, error)
 }
 
 // WindowLister enumerates visible top-level application windows, topmost

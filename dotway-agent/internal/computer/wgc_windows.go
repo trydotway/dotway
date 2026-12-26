@@ -19,9 +19,6 @@ import (
 const (
 	wgcQualified = false
 
-	wgcROInitMultithreaded = 1
-	wgcRPCChangedMode      = uint32(0x80010106)
-
 	wgcPixelFormatBGRA8 = 87
 
 	wgcItemGetSize         = 7
@@ -53,8 +50,7 @@ const (
 
 var (
 	wgcCombase                = windows.NewLazySystemDLL("combase.dll")
-	wgcRoInitialize           = wgcCombase.NewProc("RoInitialize")
-	wgcRoUninitialize         = wgcCombase.NewProc("RoUninitialize")
+	wgcCoIncrementMTAUsage    = wgcCombase.NewProc("CoIncrementMTAUsage")
 	wgcWindowsCreateString    = wgcCombase.NewProc("WindowsCreateString")
 	wgcWindowsDeleteString    = wgcCombase.NewProc("WindowsDeleteString")
 	wgcRoGetActivationFactory = wgcCombase.NewProc("RoGetActivationFactory")
@@ -101,14 +97,26 @@ func wgcEnabled() bool {
 }
 
 func wgcRuntimeAvailable() bool {
-	return wgcRoInitialize.Find() == nil &&
-		wgcRoUninitialize.Find() == nil &&
+	return wgcCoIncrementMTAUsage.Find() == nil &&
 		wgcWindowsCreateString.Find() == nil &&
 		wgcWindowsDeleteString.Find() == nil &&
 		wgcRoGetActivationFactory.Find() == nil &&
 		wgcCreateDirect3DDevice.Find() == nil &&
 		d3d11CreateDevice.Find() == nil
 }
+
+// wgcKeepRuntime keeps the process-wide multithreaded apartment alive. The
+// free-threaded frame pool finishes on Windows threads after Close returns; if
+// the last RoUninitialize unloads the runtime first, those threads crash the
+// process with an access violation.
+var wgcKeepRuntime = sync.OnceValue(func() error {
+	var cookie uintptr
+	status, _, _ := wgcCoIncrementMTAUsage.Call(uintptr(unsafe.Pointer(&cookie)))
+	if dxgiFailed(status) {
+		return wgcHRESULT("CoIncrementMTAUsage", status)
+	}
+	return nil
+})
 
 func wgcHRESULT(operation string, status uintptr) error {
 	return fmt.Errorf("%w: %s returned HRESULT 0x%08x", ErrUnavailable, operation, uint32(status))
@@ -218,14 +226,9 @@ func captureWGCWindow(ctx context.Context, hwnd uintptr, rect, clipped image.Rec
 func runWGCWorker(requests <-chan wgcCaptureRequest) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	status, _, _ := wgcRoInitialize.Call(wgcROInitMultithreaded)
-	var initErr error
-	if dxgiFailed(status) {
-		initErr = wgcHRESULT("RoInitialize dedicated WGC worker", status)
-	}
-	if initErr == nil {
-		defer wgcRoUninitialize.Call()
-	}
+	// The process keeps one multithreaded apartment alive. Tearing it down
+	// while capture threads run crashed the process.
+	initErr := wgcKeepRuntime()
 	for req := range requests {
 		if initErr != nil {
 			req.reply <- wgcCaptureReply{err: initErr}

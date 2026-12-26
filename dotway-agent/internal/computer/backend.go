@@ -82,8 +82,11 @@ type Window struct {
 	RootOwnerID  string `json:"-"`
 	Controllable bool   `json:"-"`
 	Elevated     bool   `json:"-"`
-	// ShellSurface identifies verified OS desktop chrome; it is never controllable.
+	// ShellSurface identifies verified OS desktop chrome: the taskbar and the
+	// desktop with its icons.
 	ShellSurface bool `json:"-"`
+	// Refusal is why a window is not controllable, one of the Refused values.
+	Refusal string `json:"-"`
 }
 
 // ScopeIdentity derives an Agent-process scoped application identity from

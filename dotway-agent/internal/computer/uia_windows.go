@@ -92,7 +92,7 @@ func focusWindowsUIA(ctx context.Context, hwnd uintptr, expected Window, authori
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if hwnd == 0 || !expected.Controllable || expected.Elevated || expected.WindowID == "" ||
+	if hwnd == 0 || !expected.Controllable || expected.WindowID == "" ||
 		expected.ScopeID == "" || expected.RootOwnerID == "" || expected.ProcessName == "" || expected.PID <= 0 {
 		return ErrScopeDenied
 	}
@@ -162,7 +162,11 @@ func openUIATree(ctx context.Context, expected Window, authorize func() error) (
 	if err != nil {
 		return nil, root, nil, err
 	}
-	hwnd, _, _ := foregroundWindow.Call()
+	hwnd, err := workHandle(ctx)
+	if err != nil {
+		end()
+		return nil, root, nil, err
+	}
 	tree := &uiaTree{expected: expected, hwnd: hwnd, authorize: authorize}
 	if _, err := tree.window(ctx); err != nil {
 		end()
@@ -232,15 +236,16 @@ func openUIATree(ctx context.Context, expected Window, authorize func() error) (
 	return tree, root, cleanup, nil
 }
 
+const uiaCallTimeoutMS = 200
+
 func configureUIA(ctx context.Context, client *uiaObject) error {
-	const callTimeoutMS = 200
 	if err := client.call(ctx, uiaPutAutoSetFocus, 0); err != nil {
 		return err
 	}
-	if err := client.call(ctx, uiaPutConnectionTimeout, callTimeoutMS); err != nil {
+	if err := client.call(ctx, uiaPutConnectionTimeout, uiaCallTimeoutMS); err != nil {
 		return err
 	}
-	return client.call(ctx, uiaPutTransactionTimeout, callTimeoutMS)
+	return client.call(ctx, uiaPutTransactionTimeout, uiaCallTimeoutMS)
 }
 
 func (t *uiaTree) window(ctx context.Context) (Window, error) {
@@ -259,7 +264,10 @@ func (t *uiaTree) window(ctx context.Context) (Window, error) {
 	if err != nil {
 		return Window{}, err
 	}
-	current, _, _ := foregroundWindow.Call()
+	current, err := workHandle(ctx)
+	if err != nil {
+		return Window{}, err
+	}
 	if current != t.hwnd || !SameSemanticWindow(t.expected, actual) {
 		return Window{}, ErrScopeDenied
 	}
@@ -465,6 +473,8 @@ func uiaRole(controlType int32) string {
 	switch controlType {
 	case 50000:
 		return "button"
+	case 50002:
+		return "check_box"
 	case 50003:
 		return "combo_box"
 	case 50004:
@@ -477,6 +487,10 @@ func uiaRole(controlType int32) string {
 		return "list"
 	case 50011:
 		return "menu_item"
+	case 50013:
+		return "radio_button"
+	case 50019:
+		return "tab_item"
 	case 50020:
 		return "text"
 	case 50028:

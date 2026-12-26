@@ -1,45 +1,62 @@
-# dotway npm bootstrap
+```text
+██████╗  ██████╗ ████████╗██╗    ██╗ █████╗ ██╗   ██╗
+██╔══██╗██╔═══██╗╚══██╔══╝██║    ██║██╔══██╗╚██╗ ██╔╝
+██║  ██║██║   ██║   ██║   ██║ █╗ ██║███████║ ╚████╔╝
+██║  ██║██║   ██║   ██║   ██║███╗██║██╔══██║  ╚██╔╝
+██████╔╝╚██████╔╝   ██║   ╚███╔███╔╝██║  ██║   ██║
+╚═════╝  ╚═════╝    ╚═╝    ╚══╝╚══╝ ╚═╝  ╚═╝   ╚═╝
+```
 
-`npx dotway` is an optional one-shot installer for the native Dotway Agent. **Node.js/npm is not a Dotway runtime dependency.**
+Dotway lets the AI agents you choose work on your own computer: read and edit files, run commands, and see and control the screen.
 
-## Trust model
+## Start
 
-The bootstrap does not download Dotway private source, does not install Go, and does not compile Dotway on the user's machine. Each npm release pins the exact public GitHub Release asset URL, byte size and SHA-256 for every supported OS/architecture.
+```sh
+npm install -g dotway
+dotway up
+```
 
-Normal install flow:
+`dotway up` opens the sign-in page, sets up a background Agent for your user account and connects it. It keeps running after you close the window and starts again when you sign in to the computer. On a Linux desktop without a browser it downloads Firefox for your user account. On a server without a screen it prints a link that you can open on your phone or computer.
 
-1. detect OS/architecture;
-2. select the pinned native artifact from `manifest/native-release.json`;
-3. download only over HTTPS from the allowlisted GitHub release hosts;
-4. enforce bounded redirects, public DNS resolution, exact byte size and SHA-256;
-5. inspect the archive path before extraction;
-6. atomically replace/repair the native Agent;
-7. run the native `version` self-check;
-8. preserve the existing enrollment identity/state;
-9. optionally configure native OS autostart;
-10. Node/npm exits; subsequent Dotway execution is native Go only.
+Run `dotway up` again at any time. It updates Dotway, or says that you have the newest version.
 
-The manifest is fail-closed. A package cannot install until its exact public release artifacts are built, attested, reviewed and pinned.
+Dotway runs on Windows, macOS and Linux, on x64 and arm64. You need Node.js 18 or newer to install it. The Agent itself is a native program and does not use Node.js.
 
 ## Commands
 
-```text
-npx dotway
-npx dotway install [--no-autostart] [--yes]
-npx dotway enroll --server https://mcp.trydotway.com
-npx dotway status
-npx dotway diagnostics
-npx dotway uninstall
+| Command | What it does |
+|---|---|
+| `dotway up` | Sign in if needed, update, run in the background and connect |
+| `dotway down` | Turn off and stay off. The sign-in is kept |
+| `dotway status` | Show the current state. Add `--json` for scripts |
+| `dotway computer-use on` / `off` | Allow or block seeing and controlling the screen |
+| `dotway activity` | Show what AI agents did on this computer |
+| `dotway doctor` | Find problems and how to fix them |
+| `dotway logs` | Show the Agent log |
+| `dotway update` | Install the newest version |
+| `dotway logout` | Sign this computer out |
+| `dotway uninstall` | Remove the background Agent |
+| `dotway run` | Stay in this window, for containers and other places without a service manager |
+
+`dotway help` lists everything. The command line speaks English and Vietnamese. Set `DOTWAY_LANG=en` or `DOTWAY_LANG=vi` to choose.
+
+## Good to know
+
+- **You approve every computer.** A computer connects only after you confirm its code in the Dotway Portal, and you can revoke it there at any time.
+- **Approving a computer gives broad access.** The AI agents you connect act with the rights of your user account: they can read and change your files, run commands, and see and control the screen. Approve only computers and agents you trust.
+- **You can block the screen.** Computer Use is on after you approve a computer. `dotway computer-use off` turns it off at once. Only you can turn it on again, in the Portal: a command on the computer cannot.
+- **Limit what agents can reach.** Use `dotway config` to set allowed folders and blocked commands.
+- **Updates go back by themselves.** If a new version does not connect, `dotway update` starts the previous one again.
+- **No install scripts and no dependencies.** npm installs one native program for your system from a `@trydotway/cli-…` package.
+- **The App is optional.** If the Dotway App already runs the Agent on this computer, the command line controls that Agent and does not replace it.
+
+## Remove
+
+```sh
+dotway uninstall --purge
+npm uninstall -g dotway
 ```
 
-For UAT the Portal supplies `--server https://mcp-uat.trydotway.com`.
+`--purge` also signs the computer out and deletes its Dotway identity.
 
-## Build from source instead
-
-Developers who want to modify Dotway should clone the public source repository and build GoCore directly. The npm bootstrap intentionally does not provide a hidden build-from-private-source path.
-
-## Publishing
-
-The package must be published through npm Trusted Publishing/OIDC from the public GitHub repository. Long-lived npm publish tokens are not an approved release path.
-
-RC packages use the `next` dist-tag. Only an accepted stable release may be promoted to `latest`.
+[trydotway.com](https://trydotway.com)

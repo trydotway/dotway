@@ -123,8 +123,8 @@ func makeXBadge(a *xClient, m image.Rectangle) (*xBadge, error) {
 	}
 	return &xBadge{id: id, gc: gc, g: g, brush: b, at: q.Min}, nil
 }
-func (b *xBadge) paint(a *xClient, mode ControlMode, start, waiting time.Time, reduced bool) error {
-	im := b.brush.paint(mode, time.Since(start), badgeElapsed(waiting), false, reduced)
+func (b *xBadge) paint(a *xClient, mode ControlMode, taskTitle string, start, waiting time.Time, reduced bool) error {
+	im := b.brush.paintTask(mode, time.Since(start), badgeElapsed(waiting), taskTitle, false, reduced)
 	w, h := im.Rect.Dx(), im.Rect.Dy()
 	rows := make([]x.Rectangle, 0, 2*h)
 	for y := 0; y < h; y++ {
@@ -223,14 +223,16 @@ func runXBadge(l *nativeBadge, mode ControlMode, ready chan<- error) error {
 		if e != nil {
 			return e
 		}
+		b.brush.vietnamese = l.vietnamese
 		list[b.id] = b
 	}
 	start := time.Now()
 	var waiting time.Time
+	taskTitle := l.taskTitle
 
 	paint := func() error {
 		for _, b := range list {
-			if e := b.paint(a, mode, start, waiting, reduced); e != nil {
+			if e := b.paint(a, mode, taskTitle, start, waiting, reduced); e != nil {
 				return e
 			}
 			v, e := x.GetWindowAttributes(a.conn, b.id).Reply()
@@ -257,10 +259,15 @@ func runXBadge(l *nativeBadge, mode ControlMode, ready chan<- error) error {
 				u.ack <- err
 				return err
 			}
-			mode = u.mode
-			waiting = time.Time{}
-			if mode == ControlStandby {
-				waiting = time.Now()
+			if u.mode != "" {
+				mode = u.mode
+				waiting = time.Time{}
+				if mode == ControlStandby {
+					waiting = time.Now()
+				}
+			}
+			if u.title != nil {
+				taskTitle = *u.title
 			}
 			err := paint()
 			u.ack <- err

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func userUnitPath() (string, error) {
@@ -60,9 +61,22 @@ func renderSystemd(c Config) []byte {
 }
 
 func systemctl(args ...string) error {
-	command := exec.Command("systemctl", append([]string{"--user"}, args...)...)
-	command.Stdout, command.Stderr = os.Stdout, os.Stderr
+	command := userSystemctl(context.Background(), args...)
+	command.Stdout, command.Stderr = Output, Errors
 	return command.Run()
+}
+
+// userSystemctl also works in a session without XDG_RUNTIME_DIR, such as
+// "su" or some SSH setups, as long as the user's manager is running.
+func userSystemctl(ctx context.Context, args ...string) *exec.Cmd {
+	command := exec.CommandContext(ctx, "systemctl", append([]string{"--user"}, args...)...)
+	if os.Getenv("XDG_RUNTIME_DIR") == "" {
+		dir := "/run/user/" + strconv.Itoa(os.Getuid())
+		if info, err := os.Stat(filepath.Join(dir, "systemd")); err == nil && info.IsDir() {
+			command.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+dir)
+		}
+	}
+	return command
 }
 
 type notifyContextFunc func(context.Context, ...os.Signal) (context.Context, context.CancelFunc)
@@ -78,6 +92,15 @@ func runManaged(run func(context.Context) error) error {
 }
 
 func preflightInstall() error { return nil }
+
+func available() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := userSystemctl(ctx, "show", "--property=Version").Run(); err != nil {
+		return errors.New("this session has no systemd user service manager")
+	}
+	return nil
+}
 
 func install(c Config) error {
 	path, err := userUnitPath()
@@ -103,7 +126,7 @@ func stop() error {
 	err := systemctl("stop", Name+".service")
 	if status, ok := err.(*exec.ExitError); ok && (status.ExitCode() == 4 || status.ExitCode() == 5) {
 		// Confirm that a missing-unit exit is an idempotent Stop.
-		out, checkErr := exec.Command("systemctl", "--user", "show", Name+".service", "--property=LoadState", "--value").Output()
+		out, checkErr := userSystemctl(context.Background(), "show", Name+".service", "--property=LoadState", "--value").Output()
 		if checkErr == nil && strings.TrimSpace(string(out)) == "not-found" {
 			return os.ErrNotExist
 		}
@@ -130,7 +153,7 @@ func status() (Status, error) {
 	}
 	_, statErr := os.Stat(path)
 	installed := statErr == nil
-	enabled := exec.Command("systemctl", "--user", "is-enabled", "--quiet", Name+".service").Run() == nil
-	running := exec.Command("systemctl", "--user", "is-active", "--quiet", Name+".service").Run() == nil
+	enabled := userSystemctl(context.Background(), "is-enabled", "--quiet", Name+".service").Run() == nil
+	running := userSystemctl(context.Background(), "is-active", "--quiet", Name+".service").Run() == nil
 	return Status{Installed: installed, Enabled: enabled, Running: running, Manager: "systemd-user"}, nil
 }

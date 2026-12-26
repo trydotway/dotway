@@ -22,6 +22,8 @@
 		<string>2.0.0</string>
 		<key>LSMinimumSystemVersion</key>
 		<string>13.0</string>
+		<key>NSScreenCaptureUsageDescription</key>
+		<string>Dotway can share approved on-screen content only when you explicitly enable Computer Use. You can stop sharing at any time.</string>
 		<key>NSHighResolutionCapable</key>
 		<true/>
 		<key>NSHumanReadableCopyright</key>

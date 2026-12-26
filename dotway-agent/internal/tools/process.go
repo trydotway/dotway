@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -71,7 +72,25 @@ var procSessions = struct {
 	starting int
 }{m: map[int]*processSession{}}
 var ansiRE = regexp.MustCompile("\x1b(?:\\[[0-?]*[ -/]*[@-~]|[=>]|[()][0-9A-Za-z])")
-var promptRE = regexp.MustCompile(`(?m)(?:^|[\r\n])(?:>>> ?|\.\.\. ?|[^\r\n]{0,160}(?:[$#>] ?|=> ?|sqlite> ?|mysql> ?|psql> ?))$`)
+
+// A prompt is what stands at the very end of the output, with no line break
+// after it. A finished line that ends in ">" or "$" is only text.
+var promptRE = regexp.MustCompile(`(?:^|[\r\n])(?:>>> ?|\.\.\. ?|[^\r\n]{0,160}[$#>] ?)\z`)
+
+// Questions that a program asks before it goes on.
+var questionRE = regexp.MustCompile(`(?i)(?:(?:password|passphrase|passcode)[^\r\n]{0,120}: ?|[\[(](?:y/n|yes/no)[^\r\n]{0,24}[\])] ?[:?]? ?|press (?:return|enter|any key)[^\r\n]{0,60})\z`)
+
+// startQuiet is how long the output has to rest before something that looks
+// like a prompt counts as one. A pipe may stop for a moment in the middle of a
+// line; a question to the user stays.
+const (
+	startQuiet    = 120 * time.Millisecond
+	interactQuiet = 5 * time.Millisecond
+)
+
+// Nobody can turn the pages of a pager here: "git log" or "systemctl status"
+// would wait for a key until the call ends.
+var noPager = []string{"PAGER=cat", "GIT_PAGER=cat"}
 
 func registerProcess(r *engine.Registry) {
 	_ = r.Register("start_process", startProcess)
@@ -231,7 +250,7 @@ func startProcess(ctx context.Context, args map[string]any) (any, error) {
 	var backend sessionBackend
 	var pid int
 	if runtime.GOOS == "windows" {
-		pipe, pipeErr := startPipeBackend(name, shellArgs, policy.ChildEnv(os.Environ()))
+		pipe, pipeErr := startPipeBackend(name, shellArgs, append(policy.ChildEnv(os.Environ()), noPager...))
 		if pipeErr != nil {
 			return nil, pipeErr
 		}
@@ -251,7 +270,7 @@ func startProcess(ctx context.Context, args map[string]any) (any, error) {
 			return nil, streamErr
 		}
 		cmd := pt.Command(name, shellArgs...)
-		cmd.Env = policy.ChildEnv(os.Environ())
+		cmd.Env = append(policy.ChildEnv(os.Environ()), noPager...)
 		if ptyErr = cmd.Start(); ptyErr != nil {
 			_ = stream.Close()
 			_ = pt.Close()
@@ -265,18 +284,25 @@ func startProcess(ctx context.Context, args map[string]any) (any, error) {
 	s := attachSession(pid, backend, name, interactiveShellCommand(command))
 	mgr.Audit("process.start", "allowed", map[string]any{"pid": s.PID, "shell": name})
 	timeout := time.Duration(min(max(intArg(args, "timeout_ms", 8000), 0), 30000)) * time.Millisecond
-	if err = waitSession(ctx, s, 0, timeout, false); err != nil {
-		_ = s.terminate()
+	// Wait until the command ends, asks for something or the time is up. Its
+	// first output says nothing about whether it is done.
+	if err = waitPrompt(ctx, s, 0, timeout, startQuiet); err != nil {
+		// A call that somebody cancelled takes its command along. When only the
+		// connection broke, the command goes on and list_sessions finds it.
+		if !connectionLost(ctx) {
+			_ = s.terminate()
+		}
 		return nil, err
-	}
-	if timeout > 0 {
-		_ = waitSession(ctx, s, 0, min(timeout, 50*time.Millisecond), true)
 	}
 	s.readMu.Lock()
 	page := s.Output.page(s.Cursor, 0, readLineLimit())
 	s.Cursor = page.NextByte
 	s.readMu.Unlock()
 	return processResult(s, page, true), nil
+}
+func connectionLost(ctx context.Context) bool {
+	done := engine.ExecutionMetaFromContext(ctx).SessionDone
+	return done != nil && signalled(done)
 }
 func normalizePTY(text string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
@@ -285,9 +311,24 @@ func looksBlocked(text string) bool {
 	if len(text) > 2048 {
 		text = text[len(text)-2048:]
 	}
-	return promptRE.MatchString(ansiRE.ReplaceAllString(normalizePTY(text), ""))
+	text = ansiRE.ReplaceAllString(normalizePTY(text), "")
+	return promptRE.MatchString(text) || questionRE.MatchString(text)
 }
+
+// waitSession returns with the first new output, or with prompt=true as
+// waitPrompt does.
 func waitSession(ctx context.Context, s *processSession, before int64, timeout time.Duration, prompt bool) error {
+	if prompt {
+		return waitPrompt(ctx, s, before, timeout, interactQuiet)
+	}
+	return waitOutput(ctx, s, before, timeout, false, 0)
+}
+
+// waitPrompt returns when the process ends or its output rests on a prompt.
+func waitPrompt(ctx context.Context, s *processSession, before int64, timeout, rest time.Duration) error {
+	return waitOutput(ctx, s, before, timeout, true, rest)
+}
+func waitOutput(ctx context.Context, s *processSession, before int64, timeout time.Duration, prompt bool, rest time.Duration) error {
 	if timeout <= 0 {
 		return ctx.Err()
 	}
@@ -301,7 +342,7 @@ func waitSession(ctx context.Context, s *processSession, before int64, timeout t
 				return nil
 			}
 			if looksBlocked(tail) {
-				quiet := time.NewTimer(5 * time.Millisecond)
+				quiet := time.NewTimer(rest)
 				select {
 				case <-ctx.Done():
 					quiet.Stop()
@@ -354,16 +395,58 @@ func readProcessOutput(ctx context.Context, args map[string]any) (any, error) {
 	page := s.Output.page(s.Cursor, offset, length)
 	if offset == 0 {
 		timeout := time.Duration(min(max(intArg(args, "timeout_ms", 0), 0), 30000)) * time.Millisecond
-		if page.Text == "" && timeout > 0 {
-			var err error
-			page, err = waitProcessPage(ctx, s, length, timeout)
-			if err != nil {
-				return nil, err
+		if timeout > 0 {
+			deadline := time.Now().Add(timeout)
+			if page.Text == "" {
+				var err error
+				if page, err = waitProcessPage(ctx, s, length, timeout); err != nil {
+					return nil, err
+				}
+			}
+			if page.Text != "" {
+				if err := waitBurst(ctx, s, length, deadline); err != nil {
+					return nil, err
+				}
+				page = s.Output.page(s.Cursor, 0, length)
 			}
 		}
 		s.Cursor = page.NextByte
 	}
 	return processResult(s, page, false), nil
+}
+
+// burstRest is how long the output has to pause before what came so far is
+// returned. A build that prints a line now and then is read in a few calls
+// instead of one call for each line.
+const burstRest = 1200 * time.Millisecond
+
+// waitBurst returns when the process ends, asks something, pauses, has filled
+// the page or the time is up.
+func waitBurst(ctx context.Context, s *processSession, length int, deadline time.Time) error {
+	for {
+		notify := s.Output.notification()
+		rest := burstRest
+		if looksBlocked(s.Output.tailAfter(s.Cursor)) {
+			rest = startQuiet
+		}
+		left := time.Until(deadline)
+		if left <= 0 || s.Output.page(s.Cursor, 0, length).RemainingLines > 0 {
+			return nil
+		}
+		timer := time.NewTimer(min(rest, left))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-s.Done:
+			timer.Stop()
+			return nil
+		case <-timer.C:
+			return nil
+		case <-notify:
+			timer.Stop()
+		}
+	}
 }
 
 // Wait for a readable page, since new pipe bytes can end in a partial UTF-8 rune.
@@ -398,27 +481,53 @@ func processResult(s *processSession, page outputPage, initial bool) any {
 	} else if looksBlocked(tail) {
 		state = "waiting for input"
 	}
+	// Every word here is paid for by the model on each command. A finished
+	// command needs its output and exit code; the PID and the position in the
+	// output matter only while there is something left to read.
 	var b strings.Builder
-	if initial {
-		fmt.Fprintf(&b, "Process started with PID %d (shell: %s)\nInitial output:", s.PID, s.Shell)
-	} else {
-		fmt.Fprintf(&b, "[Reading %d lines from line %d (total: %d lines, %d remaining)]", page.ReturnedLines, page.StartLine, page.TotalLines, page.RemainingLines)
+	complete := finished && page.RemainingLines == 0 && !page.Evicted
+	switch {
+	case complete:
+	case initial:
+		fmt.Fprintf(&b, "Process started with PID %d (shell: %s)\nInitial output:\n", s.PID, s.Shell)
+	default:
+		fmt.Fprintf(&b, "[Reading %d lines from line %d (total: %d lines, %d remaining)]\n", page.ReturnedLines, page.StartLine, page.TotalLines, page.RemainingLines)
 	}
-	if page.Text != "" {
-		b.WriteByte('\n')
-		b.WriteString(strings.TrimSuffix(normalizePTY(page.Text), "\n"))
+	if text := strings.TrimSuffix(normalizePTY(page.Text), "\n"); text != "" {
+		b.WriteString(text)
+		b.WriteString("\n\n")
 	}
-	fmt.Fprintf(&b, "\n\nProcess %d is %s", s.PID, state)
+	fmt.Fprintf(&b, "Process %d is %s", s.PID, state)
+	code, ending := exitStatus(exitErr)
+	if finished {
+		fmt.Fprintf(&b, " (%s)", ending)
+	}
 	structured := map[string]any{
 		"session_pid": s.PID, "output_contract_version": "013.1", "output_encoding": "utf8_text", "session_retained": true, "process_state": state,
 		"initial_output_truncated": page.Evicted || page.RemainingLines > 0 || page.Fragment,
 		"continuation":             map[string]any{"tool": "read_process_output", "arguments": map[string]any{"pid": s.PID, "offset": 0}},
 		"output_retention":         map[string]any{"unit": "lines", "retained_from_line": page.EvictedLines, "evicted_lines": page.EvictedLines, "total_lines": page.TotalLines, "returned_lines": page.ReturnedLines, "remaining_lines": page.RemainingLines, "supports_absolute_offset": true, "supports_tail_offset": true, "next_byte_offset": page.NextByte, "line_fragment": page.Fragment, "output_evicted": page.Evicted},
 	}
+	if finished && code >= 0 {
+		structured["exit_code"] = code
+	}
 	if exitErr != nil {
 		structured["exit_error"] = policy.Redact(exitErr.Error())
 	}
 	return map[string]any{"content": []any{map[string]any{"type": "text", "text": b.String()}}, "structuredContent": structured}
+}
+
+// exitStatus returns the exit code, or -1 when a signal or an error of the
+// system ended the process, and the words for it.
+func exitStatus(err error) (int, string) {
+	if err == nil {
+		return 0, "exit 0"
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() >= 0 {
+		return exit.ExitCode(), fmt.Sprintf("exit %d", exit.ExitCode())
+	}
+	return -1, policy.Redact(err.Error())
 }
 func interactWithProcess(ctx context.Context, args map[string]any) (any, error) {
 	s := getSession(intArg(args, "pid", 0))

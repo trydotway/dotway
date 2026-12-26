@@ -421,7 +421,7 @@ func TestPlanLimitKeepsTheAgentAndTheApproval(t *testing.T) {
 	if !g.host.running || g.host.signIns != before {
 		t.Fatalf("running %v, asked for a new approval %v", g.host.running, g.host.signIns != before)
 	}
-	g.host.behaviour[cliNew] = connects // the owner has upgraded
+	g.host.behaviour[cliNew] = connects // the owner has restored it
 	if _, err = g.up(t, UpOptions{}); err != nil || g.host.signIns != before {
 		t.Fatalf("%v, asked for a new approval %v", err, g.host.signIns != before)
 	}

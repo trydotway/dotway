@@ -95,10 +95,10 @@ Builds are reproducible. The notes of a release name its source commit. For 2.0.
 cd dotway-agent
 B=dotway.dev/agent/internal/buildinfo
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOAMD64=v1 GOWORK=off GOFLAGS= go build -mod=readonly -trimpath -buildvcs=false \
-  -ldflags "-s -w -X $B.Version=2.0.0-rc.30 -X $B.Revision=8b19fd5782a3bf21426d7bf1614e55acb7935d3a -X $B.BuiltAt=2026-12-26T20:06:33Z" \
+  -ldflags "-s -w -X $B.Version=2.0.0-rc.30 -X $B.Revision=ebbd43e044717a6b7910bbd829aa1552958cacd9 -X $B.BuiltAt=2026-12-26T20:19:43Z" \
   -o dotway.exe ./cmd/dotway-agent
 sha256sum dotway.exe
-# acb672d86f86d0a2576aa369bd1c7f3071b0b2e7624c02b887eb431842533162
+# 500cb2eddad80f1d8154b38cbc8a8bbb557c5d4cb25e26c6040db4b2501c73e0
 ```
 
 `Revision` is the commit of the internal repository the release was built from.

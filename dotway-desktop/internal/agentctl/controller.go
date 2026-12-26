@@ -84,7 +84,7 @@ func (s Status) AgentPID() (int, bool) {
 // does not cover. The Agent keeps asking and connects by itself.
 const (
 	PausedByPlan = "Paused by your plan"
-	pausedDetail = "Free covers one computer. Upgrade or restore this computer under Plan & Billing in the Portal. It connects by itself after that."
+	pausedDetail = "Free covers one computer. In the Portal under Plan & Billing, upgrade if needed and press Restore. This computer then connects by itself."
 )
 
 func (s Status) Presentation() (string, string) {

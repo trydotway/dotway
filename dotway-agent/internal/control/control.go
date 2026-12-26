@@ -294,7 +294,7 @@ func (c *Controller) Up(ctx context.Context, profile Profile, options UpOptions)
 	}
 
 	// A paused Agent asks once a minute. Whoever runs this command may just have
-	// upgraded, so it asks now.
+	// restored the computer in the Portal, so it asks now.
 	restart := replace || options.Repair || before.Suspended()
 	since, err := c.activate(profile, target, register, restart, before.Service.Running)
 	if err == nil {

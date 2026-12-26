@@ -483,7 +483,7 @@ func (c *cli) explain(err error) {
 // planHelp says what to do about a computer that the plan does not cover.
 func (c *cli) planHelp(server string) {
 	c.term.Println(tr("Your plan does not cover this computer now. Free covers one computer."))
-	c.term.Println(trf("Upgrade, or restore this computer: %s", portalLink(server, "plan-billing")))
+	c.term.Println(trf("To use it again, upgrade if needed and press Restore here: %s", portalLink(server, "plan-billing")))
 	c.term.Println(tr("Dotway keeps running and connects by itself after that."))
 }
 

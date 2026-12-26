@@ -34,8 +34,9 @@ func FailureLifecycle(err error) (string, string) {
 	}
 }
 
-// suspendedRetry is how often a computer paused by the plan asks again. After an
-// upgrade it is back within this time, and nobody has to go to it.
+// suspendedRetry is how often a computer paused by the plan asks again. Once the
+// owner restores it in the Portal it is back within this time, and nobody has to
+// go to it.
 var suspendedRetry = time.Minute
 
 // WaitUntilApproved keeps transient failures inside one process. Background

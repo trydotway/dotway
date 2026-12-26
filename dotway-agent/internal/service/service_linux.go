@@ -87,7 +87,7 @@ func runManagedWithNotify(run func(context.Context) error, notify notifyContextF
 	return run(ctx)
 }
 
-func runManaged(run func(context.Context) error) error {
+func runManaged(_ string, run func(context.Context) error) error {
 	return runManagedWithNotify(run, signal.NotifyContext)
 }
 

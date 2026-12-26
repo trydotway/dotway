@@ -437,7 +437,7 @@ func (v *visionRuntime) guard(handler engine.Handler, name string, needsGrant bo
 		}
 		// FR-045: the owner's local shell-surface policy applies to every
 		// scoped capture made for this call (default masked).
-		ctx = computer.WithShellSurfaces(ctx, computerUseShowShell())
+		ctx = computer.WithShellSurfaces(computer.WithAgentIdentity(ctx, agentOf(ctx)), computerUseShowShell())
 		return v.withControlIndicator(ctx, name, args, handler)
 	}
 }
@@ -740,6 +740,7 @@ const (
 )
 
 func (v *visionRuntime) stopAllWatches() {
+	computer.HideAgentPointers()
 	v.dropActView()
 	v.watchMu.Lock()
 	defer v.watchMu.Unlock()

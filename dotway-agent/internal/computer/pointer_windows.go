@@ -18,6 +18,7 @@ func (winDesktop) Move(ctx context.Context, p image.Point) error {
 			return err
 		}
 		defer end()
+		showPointer(ctx, target.root, p, pointerMoves)
 		return target.pointer(wmMouseMove, 0, p)
 	}
 	return moveWindows(ctx, p)
@@ -34,6 +35,7 @@ func moveWindows(ctx context.Context, p image.Point) error {
 	if ok == 0 {
 		return winError("SetCursorPos", err)
 	}
+	showPointer(ctx, 0, p, pointerMoves)
 	return nil
 }
 

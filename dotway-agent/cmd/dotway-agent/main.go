@@ -548,8 +548,8 @@ func serviceRun(args []string) error {
 	if err := set.Parse(args); err != nil {
 		return err
 	}
-	return platformservice.RunManaged(func(ctx context.Context) error {
-		stateDir, resolveErr := remote.ResolveStateDir(options.stateDir)
+	stateDir, resolveErr := remote.ResolveStateDir(options.stateDir)
+	return platformservice.RunManaged(stateDir, func(ctx context.Context) error {
 		if resolveErr != nil {
 			return resolveErr
 		}

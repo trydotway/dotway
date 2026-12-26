@@ -19,7 +19,7 @@ func toolBadgeBounds(screen image.Rectangle) (map[uintptr]image.Rectangle, error
 	bounds := make(map[uintptr]image.Rectangle)
 	goldenStates.Range(func(k, v any) bool {
 		state := v.(*goldenWindowState)
-		if state.lease == nil {
+		if state.lease == nil && !state.pointer {
 			return true
 		} // the passive glass lies inside its primary
 		hwnd := k.(uintptr)
@@ -45,15 +45,21 @@ func toolBadgeBounds(screen image.Rectangle) (map[uintptr]image.Rectangle, error
 func replaceBadgePixels(ctx context.Context, img *image.RGBA, screen image.Rectangle, windowsBefore map[uintptr]image.Rectangle) error {
 	// Render only the intersecting rectangle using the same bounded compositor
 	// as scoped observations. Never unmask protected or uncontrollable content.
+	// One picture for all of them, because every one asks the same programs to
+	// draw themselves again. Only the patches of it are used.
+	var all image.Rectangle
 	for _, r := range windowsBefore {
-		patch, err := (winDesktop{}).CaptureScoped(WithCaptureReport(ctx, &CaptureReport{}), r, func(w Window) bool { return w.Controllable })
-		if err != nil {
-			return err
-		}
+		all = all.Union(r)
+	}
+	behind, err := (winDesktop{}).CaptureScoped(WithCaptureReport(ctx, &CaptureReport{}), all, func(w Window) bool { return w.Controllable })
+	if err != nil {
+		return err
+	}
+	for _, r := range windowsBefore {
 		rel := r.Sub(screen.Min)
 		w, h := img.Rect.Dx(), img.Rect.Dy()
 		dst := image.Rect(rel.Min.X*w/screen.Dx(), rel.Min.Y*h/screen.Dy(), (rel.Max.X*w+screen.Dx()-1)/screen.Dx(), (rel.Max.Y*h+screen.Dy()-1)/screen.Dy())
-		xd.BiLinear.Scale(img, dst, patch, patch.Bounds(), draw.Src, nil)
+		xd.BiLinear.Scale(img, dst, behind, r.Sub(all.Min).Add(behind.Bounds().Min), draw.Src, nil)
 	}
 	after, err := toolBadgeBounds(screen)
 	if err != nil || !maps.Equal(windowsBefore, after) {

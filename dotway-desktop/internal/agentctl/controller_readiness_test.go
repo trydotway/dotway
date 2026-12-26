@@ -89,7 +89,7 @@ func TestConnectionStartsAfterStaleReadyProcessProbe(t *testing.T) {
 	})
 	backend := connectionFixture(true, true, false)
 	backend.status = status
-	manager := NewConnectionManager(backend, nil, nil)
+	manager := NewConnectionManager(backend, nil)
 	manager.Request(true)
 	waitSettled(t, manager)
 	checkConnection(t, backend, true)

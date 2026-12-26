@@ -100,7 +100,7 @@ func TestPreferenceUpdatesComposeAndPersist(t *testing.T) {
 
 func TestStartupDefaultsAndLegacyMigration(t *testing.T) {
 	p := defaultPreferences()
-	if !p.LaunchAtLogin || p.ShowWindowOnStartup || !p.CheckUpdatesAutomatically {
+	if !p.LaunchAtLogin || p.ShowWindowOnStartup || p.CheckUpdatesAutomatically != !microsoftStoreEdition {
 		t.Fatalf("unexpected startup defaults: %+v", p)
 	}
 	path := filepath.Join(t.TempDir(), "preferences.json")

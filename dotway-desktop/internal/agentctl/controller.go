@@ -1,7 +1,6 @@
 package agentctl
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -12,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -31,8 +29,9 @@ type ServiceStatus struct {
 }
 
 type Lifecycle struct {
-	State     string    `json:"state"`
-	UpdatedAt time.Time `json:"updated_at,omitempty"`
+	State     string         `json:"state"`
+	UpdatedAt time.Time      `json:"updated_at,omitempty"`
+	Details   map[string]any `json:"details,omitempty"`
 }
 
 type Status struct {
@@ -42,6 +41,25 @@ type Status struct {
 	AgentRunning     bool          `json:"-"`
 	Lifecycle        Lifecycle     `json:"lifecycle,omitempty"`
 	Service          ServiceStatus `json:"service,omitempty"`
+	Version          string        `json:"version,omitempty"`    // of the core this App brings
+	ManagedBy        string        `json:"managed_by,omitempty"` // "cli", "app" or "none"
+}
+
+// RunningVersion is what the connected Agent reported about itself.
+func (s Status) RunningVersion() string {
+	version, _ := s.Lifecycle.Details["agent_version"].(string)
+	return version
+}
+
+// NeedsCore says that the Agent is not the one the core would run: an App of
+// an earlier version registered its own, or another version runs. The core
+// decides which version is newer and never goes back.
+func (s Status) NeedsCore() bool {
+	if InPlace {
+		return false
+	}
+	running := s.RunningVersion()
+	return s.ManagedBy == "app" || running != "" && s.Version != "" && running != s.Version
 }
 
 // AgentPID returns the PID reported by the managed Agent service. The Desktop
@@ -88,9 +106,14 @@ func (s Status) Presentation() (string, string) {
 			return "Reconnecting", "The running Agent is reconnecting to the Gateway."
 		}
 		return "Offline", "Device is enrolled, but the Agent is not running."
-	case "connecting", "initializing_tools":
+	case "connecting":
 		if running {
-			return "Connecting", "The Agent is running and establishing its Gateway session."
+			return "Connecting", "The Agent is establishing its authenticated Gateway session."
+		}
+		return "Offline", "Device is enrolled, but the Agent is not running."
+	case "initializing_tools":
+		if running {
+			return "Connecting", "The Agent is authenticated and waiting for routed MCP tools proof."
 		}
 		return "Offline", "Device is enrolled, but the Agent is not running."
 	case "enrolled_offline", "offline":
@@ -149,41 +172,31 @@ func (s Status) Connected() bool {
 	return s.Enrolled && s.Lifecycle.State == "ready" && (s.AgentRunning || s.Service.Running)
 }
 
-var (
-	ErrBackgroundAgentNotInstalled = errors.New("background Agent is not installed")
-	errBackgroundStartAfterInstall = errors.New("background Agent registration installed, but start failed")
-	errConnectionTimeout           = errors.New("Dotway Agent did not reach Connected state")
-	errConnectionRejected          = errors.New("Dotway Agent requires a new enrollment")
-)
-
-func serviceActionPreflight(status Status) error {
-	if strings.HasPrefix(status.Service.Manager, "windows-") && !status.Service.Installed {
-		return ErrBackgroundAgentNotInstalled
-	}
-	return nil
-}
-
+// ActionErrorMessage says what a person can do about a failure.
 func ActionErrorMessage(err error) string {
-	if errors.Is(err, ErrBackgroundAgentNotInstalled) {
-		return "Background Agent is not registered. Use Repair background integration, then connect again."
-	}
-	if errors.Is(err, errBackgroundStartAfterInstall) {
-		return "Autostart registration was applied, but the Agent could not start. Check Diagnostics or OS permissions."
-	}
-	if errors.Is(err, errConnectionTimeout) {
-		return "The Agent started but did not reach Connected state. Check the Gateway and Diagnostics."
-	}
-	if errors.Is(err, errConnectionRejected) {
-		return "This profile is no longer authorized. Connect again and approve a new enrollment."
+	var core *CoreError
+	if errors.As(err, &core) {
+		switch core.Code {
+		case "sign_in_timeout":
+			return "The approval was not given in time. Turn the switch on to try again."
+		case "sign_in_failed":
+			return "The sign-in did not finish. Check the network and try again."
+		case "rejected":
+			return "This computer needs a new approval. Turn the switch on to sign in."
+		case "connect_timeout":
+			return "Dotway runs but cannot reach the Gateway. Check the network."
+		case "service_unavailable", "start_failed":
+			return "The background Agent could not start. Open Diagnostics for the reason."
+		case "busy":
+			return "Another Dotway command is still running. Try again in a moment."
+		case "managed_elsewhere":
+			return "This computer is signed in to another Dotway server. Log out first."
+		}
 	}
 	return "Agent action failed. Check Diagnostics or OS permissions."
 }
 
-type Controller struct {
-	cfg       Config
-	enrollMu  sync.Mutex
-	enrolling bool
-}
+type Controller struct{ cfg Config }
 
 func New(cfg Config) (*Controller, error) {
 	path := strings.TrimSpace(cfg.AgentPath)
@@ -255,204 +268,6 @@ func (c *Controller) Status(ctx context.Context) (Status, error) {
 	// status/diagnostics command or another profile, not this connection.
 	result.AgentRunning = result.Service.Running
 	return result, nil
-}
-
-// Preserve a paired profile's origin when Desktop was launched without flags.
-// Resolve per action from read-only Core status; never rewrite shared config or
-// pairing, and never silently fall back to another Gateway after a probe error.
-func (c *Controller) connectionServer(ctx context.Context) (string, error) {
-	if c.cfg.ServerURL != "" {
-		return c.cfg.ServerURL, nil
-	}
-	probe, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	status, err := c.Status(probe)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(status.Gateway), nil
-}
-
-func (c *Controller) serviceArgs(action string) []string {
-	args := []string{"service", action}
-	if c.cfg.StateDir != "" {
-		args = append(args, "--state-dir", c.cfg.StateDir)
-	}
-	if c.cfg.ServerURL != "" && action == "install" {
-		args = append(args, "--server", c.cfg.ServerURL)
-	}
-	return args
-}
-
-func (c *Controller) Start(ctx context.Context) error {
-	if status, err := c.Status(ctx); err == nil {
-		if err = serviceActionPreflight(status); err != nil {
-			return err
-		}
-	}
-	_, err := c.command(ctx, c.serviceArgs("start")...)
-	return err
-}
-
-func (c *Controller) Stop(ctx context.Context) error {
-	_, err := c.command(ctx, c.serviceArgs("stop")...)
-	return err
-}
-
-func (c *Controller) RepairBackground(ctx context.Context) error {
-	serverURL, err := c.connectionServer(ctx)
-	if err != nil {
-		return err
-	}
-	args := c.serviceArgs("install")
-	if c.cfg.ServerURL == "" && serverURL != "" {
-		args = append(args, "--server", serverURL)
-	}
-	if _, err := c.command(ctx, args...); err != nil {
-		return err
-	}
-	if err := c.Start(ctx); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return errBackgroundStartAfterInstall
-	}
-	return nil
-}
-
-func (c *Controller) RemoveBackground(ctx context.Context) error {
-	_, err := c.command(ctx, c.serviceArgs("uninstall")...)
-	return err
-}
-
-func (c *Controller) Enroll(ctx context.Context, openVerification func(string) error) error {
-	c.enrollMu.Lock()
-	if c.enrolling {
-		c.enrollMu.Unlock()
-		return errors.New("enrollment is already in progress")
-	}
-	c.enrolling = true
-	c.enrollMu.Unlock()
-	defer func() {
-		c.enrollMu.Lock()
-		c.enrolling = false
-		c.enrollMu.Unlock()
-	}()
-
-	serverURL, err := c.connectionServer(ctx)
-	if err != nil {
-		return err
-	}
-	args := []string{"enroll"}
-	if c.cfg.StateDir != "" {
-		args = append(args, "--state-dir", c.cfg.StateDir)
-	}
-	if serverURL != "" {
-		args = append(args, "--server", serverURL)
-	}
-	args = append(args, "--approval-timeout", "10m")
-
-	cmd := exec.CommandContext(ctx, c.cfg.AgentPath, args...)
-	configureDesktopProcess(cmd)
-	cmd.Env = os.Environ()
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return errors.New("cannot start enrollment")
-	}
-	cmd.Stderr = io.Discard
-	if err = cmd.Start(); err != nil {
-		return errors.New("cannot start enrollment")
-	}
-
-	opened := false
-	scanner := bufio.NewScanner(stdout)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "Open: ") && !opened {
-			opened = true
-			if openVerification != nil {
-				if openErr := openVerification(strings.TrimSpace(strings.TrimPrefix(line, "Open: "))); openErr != nil {
-					_ = cmd.Process.Kill()
-					_ = cmd.Wait()
-					return errors.New("cannot open verification page")
-				}
-			}
-		}
-	}
-	if err = scanner.Err(); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return errors.New("enrollment output unavailable")
-	}
-	if err = cmd.Wait(); err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return errors.New("enrollment approval timed out")
-		}
-		return errors.New("enrollment did not complete")
-	}
-	return nil
-}
-
-func (c *Controller) Connect(ctx context.Context, openVerification func(string) error) error {
-	status, err := c.Status(ctx)
-	if err != nil {
-		return err
-	}
-	if status.Connected() {
-		return nil
-	}
-	if status.NeedsEnrollment() {
-		if err = c.Enroll(ctx, openVerification); err != nil {
-			return err
-		}
-		status, err = c.Status(ctx)
-		if err != nil {
-			return err
-		}
-	}
-	if !status.Service.Installed {
-		if err = c.RepairBackground(ctx); err != nil {
-			return err
-		}
-	} else if !status.SwitchOn() {
-		if err = c.Start(ctx); err != nil {
-			return err
-		}
-	}
-	return c.waitForConnected(ctx)
-}
-
-func (c *Controller) waitForConnected(parent context.Context) error {
-	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		status, err := c.Status(ctx)
-		if err == nil {
-			if status.Connected() {
-				return nil
-			}
-			switch status.Lifecycle.State {
-			case "logged_out", "not_enrolled", "auth_required", "revoked":
-				return errConnectionRejected
-			case "failed", "degraded":
-				return errors.New("Dotway Agent reported a degraded state")
-			}
-		}
-		select {
-		case <-ctx.Done():
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return errConnectionTimeout
-			}
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
-func (c *Controller) Disconnect(ctx context.Context) error {
-	return c.Stop(ctx)
 }
 
 func (c *Controller) ComputerUseStatus(ctx context.Context) (bool, error) {

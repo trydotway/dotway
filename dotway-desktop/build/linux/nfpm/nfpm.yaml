@@ -1,0 +1,49 @@
+name: dotway-desktop
+arch: ${GOARCH}
+platform: linux
+version: ${DOTWAY_PACKAGE_VERSION}
+section: utils
+priority: optional
+maintainer: Dotway
+description: Dotway Desktop and native Go Core Agent.
+vendor: Dotway
+license: Apache-2.0
+release: "1"
+
+contents:
+  - src: ./bin/dotway
+    dst: /usr/lib/dotway/dotway
+  - src: ${DOTWAY_AGENT_BINARY}
+    expand: true
+    dst: /usr/lib/dotway/dotway-agent
+  - src: ./build/appicon.png
+    dst: /usr/share/pixmaps/dotway.png
+  - src: ./build/linux/dotway.desktop
+    dst: /usr/share/applications/dotway.desktop
+  - src: ../third_party/THIRD_PARTY_NOTICES.txt
+    dst: /usr/share/doc/dotway-desktop/THIRD_PARTY_NOTICES.txt
+  - src: ../third_party/CORE_THIRD_PARTY_NOTICES.txt
+    dst: /usr/share/doc/dotway-desktop/CORE_THIRD_PARTY_NOTICES.txt
+  - src: ${DOTWAY_WAILS_LICENSE}
+    expand: true
+    dst: /usr/share/doc/dotway-desktop/WAILS-LICENSE.txt
+  - src: ${DOTWAY_DESKTOP_SBOM}
+    expand: true
+    dst: /usr/share/doc/dotway-desktop/linux.spdx.json
+
+# The installed Core is a separate executable. No maintainer scripts start it.
+depends:
+  - dbus-user-session
+  - libgtk-4-1
+  - libwebkitgtk-6.0-4
+overrides:
+  rpm:
+    depends:
+      - dbus
+      - gtk4
+      - webkitgtk6.0
+  archlinux:
+    depends:
+      - dbus
+      - gtk4
+      - webkitgtk-6.0

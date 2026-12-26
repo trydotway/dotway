@@ -489,6 +489,32 @@ func installerAgentRunValue(raw string) string {
 	return ""
 }
 
+func installerAgentExecutable(path string) bool {
+	clean := strings.ReplaceAll(path, "/", "\\")
+	if !absoluteDesktopStatePath(clean) {
+		return false
+	}
+	last := strings.LastIndex(clean, "\\")
+	if last < 0 {
+		return false
+	}
+	base := strings.ToLower(clean[last+1:])
+	return strings.HasPrefix(base, "dotway-agent") && strings.HasSuffix(base, ".exe")
+}
+
+func sameProfileQAAgent(path, stateDir string) bool {
+	path = strings.ReplaceAll(path, "/", "\\")
+	stateDir = strings.ReplaceAll(stateDir, "/", "\\")
+	marker := "\\AppData\\Roaming\\Dotway\\ProdAgent"
+	if !installerAgentExecutable(path) || len(stateDir) <= len(marker) ||
+		!strings.EqualFold(stateDir[len(stateDir)-len(marker):], marker) {
+		return false
+	}
+	userRoot := stateDir[:len(stateDir)-len(marker)]
+	qaRoot := userRoot + "\\AppData\\Local\\Dotway-QA\\"
+	return len(path) > len(qaRoot) && strings.EqualFold(path[:len(qaRoot)], qaRoot)
+}
+
 func migrateAgentRegistration(desktop, command string, cfg installerAgentRegistration,
 	set func(key, name, value string) error) error {
 	legacy, ok := legacyDesktopExecutable(desktop)
@@ -502,23 +528,30 @@ func migrateAgentRegistration(desktop, command string, cfg installerAgentRegistr
 	old, current := sibling(legacy), sibling(desktop)
 	args, err := splitDesktopWindowsCommand(command)
 	if err != nil || len(args) != 6 || args[1] != "service-run" || args[2] != "--state-dir" ||
-		!sameDesktopExecutable(args[3], cfg.StateDir) || args[4] != "--server" || args[5] != cfg.ServerURL {
+		!sameDesktopExecutable(args[3], cfg.StateDir) || args[4] != "--server" || args[5] != cfg.ServerURL ||
+		!installerAgentExecutable(args[0]) || !installerAgentExecutable(cfg.BinaryPath) {
 		return nil
 	}
-	for _, path := range []string{cfg.BinaryPath, args[0]} {
-		if !sameDesktopExecutable(path, old) && !sameDesktopExecutable(path, current) {
+	runKnown := sameDesktopExecutable(args[0], old) || sameDesktopExecutable(args[0], current)
+	cfgKnown := sameDesktopExecutable(cfg.BinaryPath, old) || sameDesktopExecutable(cfg.BinaryPath, current)
+	// A same-profile QA or engineering binary may have registered itself before
+	// the verified MSI repair. Migrate it only when both registry records name the
+	// exact same Dotway Agent executable. Never reconcile two unrelated custom paths.
+	if !runKnown || !cfgKnown {
+		if !sameDesktopExecutable(args[0], cfg.BinaryPath) || !sameProfileQAAgent(args[0], cfg.StateDir) {
 			return nil
 		}
 	}
-	// A partially completed repair is safe to retry. Never enable a missing
-	// startup entry, start a process or write RunningPID from the installer.
-	if sameDesktopExecutable(args[0], old) {
+	// A partially completed repair is safe to retry. Never start a process or
+	// write RunningPID from the installer; only make the verified sibling the
+	// next-login registration and service identity.
+	if !sameDesktopExecutable(args[0], current) {
 		newCommand := desktopAutostartCommand(current, "service-run", "--state-dir", cfg.StateDir, "--server", cfg.ServerURL)
 		if err := set(desktopAutostartRegistryKey, agentRunName, newCommand); err != nil {
 			return fmt.Errorf("migrate Agent startup: %w", err)
 		}
 	}
-	if sameDesktopExecutable(cfg.BinaryPath, old) {
+	if !sameDesktopExecutable(cfg.BinaryPath, current) {
 		if err := set(agentConfigKey, "BinaryPath", current); err != nil {
 			return fmt.Errorf("migrate Agent registration: %w", err)
 		}
@@ -543,9 +576,8 @@ func reconcileInstallerAgent(target string) error {
 	desktop := filepath.Join(target, "dotway.exe")
 	exe := filepath.Join(target, "dotway-agent.exe")
 	argv, parseErr := splitDesktopWindowsCommand(command)
-	legacy, ok := legacyDesktopExecutable(desktop)
-	if !ok || parseErr != nil || len(argv) != 6 ||
-		(!sameDesktopExecutable(argv[0], exe) && !sameDesktopExecutable(argv[0], filepath.Join(filepath.Dir(legacy), "dotway-agent.exe"))) {
+	_, ok := legacyDesktopExecutable(desktop)
+	if !ok || parseErr != nil || len(argv) != 6 || !installerAgentExecutable(argv[0]) {
 		return nil
 	}
 	out, err := exec.Command(exe, "service", "config").Output()

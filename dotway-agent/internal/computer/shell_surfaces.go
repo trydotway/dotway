@@ -7,9 +7,9 @@ import (
 
 // Shell surfaces are the desktop shell's own chrome: the Windows taskbar and
 // the wallpaper/desktop-icon host, X11 dock/panel and desktop windows, and the
-// macOS Dock with its desktop picture. FR-045 keeps them masked unless the
-// device owner chose to show them in scoped captures. Showing them never
-// makes them input targets: they stay uncontrollable either way.
+// macOS Dock with its desktop picture. On Linux and macOS, FR-045 keeps them
+// masked unless the device owner chose to show them in scoped captures, and
+// they take no input. On Windows they are windows of the owner like others.
 type shellSurfacesKey struct{}
 
 // Shell surface policy values reported by desktop.capabilities.
@@ -44,7 +44,20 @@ var windowsShellClasses = map[string]bool{
 // window that merely borrows a class name is not revealed.
 func windowsShellSurface(class string, w Window, explorerScopeID string) bool {
 	return windowsShellClasses[class] && explorerScopeID != "" && w.ScopeID == explorerScopeID &&
-		w.PID > 0 && !w.Elevated
+		w.PID > 0 && (!w.Elevated || w.Controllable)
+}
+
+// windowsProtectedName identifies Windows-owned authentication and secure
+// consent surfaces. They are never valid application scopes, even when Windows
+// happens to expose them on the interactive Default desktop (LockApp does this
+// on current Windows 11 builds). Treating one as an ordinary window made RC8
+// return an all-black protected frame as a successful observation.
+func windowsProtectedName(name string) bool {
+	switch strings.ToLower(name) {
+	case "lockapp.exe", "logonui.exe", "winlogon.exe", "credentialuibroker.exe", "consent.exe":
+		return true
+	}
+	return false
 }
 
 // x11ShellSurface accepts a window whose _NET_WM_WINDOW_TYPE is DOCK or

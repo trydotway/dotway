@@ -26,7 +26,7 @@ type semanticTreeNode interface {
 
 func validateSemanticQuery(q SemanticQuery) error {
 	if q.Limit < 1 || q.Limit > SemanticMaxResults || q.MaxDepth < 1 || q.MaxDepth > SemanticMaxDepth ||
-		(q.Role == "" && q.Name == "" && q.AutomationID == "") {
+		(q.Role == "" && len(q.Roles) == 0 && q.Name == "" && q.AutomationID == "") {
 		return errors.New("invalid semantic query bounds or selectors")
 	}
 	for _, selector := range []string{q.Role, q.Name, q.AutomationID} {

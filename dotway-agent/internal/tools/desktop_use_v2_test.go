@@ -272,7 +272,7 @@ func TestDesktopUseV2ImageSpaceClickAndStaleFrame(t *testing.T) {
 	}
 }
 
-func TestDesktopUseV2ObserveReturnsWebPWithGeometry(t *testing.T) {
+func TestDesktopUseV2ObserveReturnsJPEGWithGeometry(t *testing.T) {
 	f := newV2Fixture()
 	v := &visionRuntime{backend: f}
 	args := map[string]any{"contract": 2, "actions": []any{map[string]any{"type": "verify", "condition": map[string]any{"window_in_scope": true}}},
@@ -281,12 +281,70 @@ func TestDesktopUseV2ObserveReturnsWebPWithGeometry(t *testing.T) {
 	content := response["content"].([]any)
 	img := content[0].(map[string]any)
 	cs, _ := state["coordinate_space"].(map[string]any)
-	if img["mimeType"] != "image/webp" || state["image_width"] != 300 || state["image_height"] != 200 || cs == nil || cs["scale_x"] != 2.0 ||
+	if img["mimeType"] != "image/jpeg" || state["image_width"] != 300 || state["image_height"] != 200 || cs == nil || cs["scale_x"] != 2.0 ||
 		receipts[0]["phase"] != phaseVerified {
 		t.Fatalf("observation=%#v", state)
 	}
 	if _, _, r := runV2(t, v, v2Args(map[string]any{"type": "verify", "condition": map[string]any{"title_contains": "excel"}})); r[0]["phase"] != phaseVerified {
 		t.Fatalf("title verify=%#v", r[0])
+	}
+}
+
+// OD-014-02: desktop_use answers in JPEG 80 at 1280 px unless the caller asks
+// for something else. The screen_capture tools keep WebP 75.
+func TestDesktopUseV2PictureDefaults(t *testing.T) {
+	for _, observe := range []map[string]any{{}, {"mode": "full"}, {"mode": "delta"}} {
+		spec, err := parseObserve(observe)
+		if err != nil || spec.Format != "jpeg" || spec.MaxEdge != 1280 {
+			t.Fatalf("%v: %+v, %v", observe, spec, err)
+		}
+	}
+	if spec, err := parseObserve(map[string]any{"mode": "thumb"}); err != nil || spec.Format != "jpeg" || spec.MaxEdge != 320 {
+		t.Fatalf("thumb: %+v, %v", spec, err)
+	}
+	if opts, err := parseScreenCaptureOptions(nil); err != nil || opts.format != "webp" || opts.quality != 75 || opts.maxEdge != 1280 {
+		t.Fatalf("screen_capture: %+v, %v", opts, err)
+	}
+	v := &visionRuntime{backend: newV2Fixture()}
+	check := map[string]any{"type": "verify", "condition": map[string]any{"window_in_scope": true}}
+	for format, want := range map[string]string{"": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "png": "image/png"} {
+		args := map[string]any{"contract": 2, "actions": []any{check}}
+		look := map[string]any{"contract": 2, "actions": []any{map[string]any{"type": "observe"}}, "observe": map[string]any{"mode": "none"}}
+		if format != "" {
+			args["observe"] = map[string]any{"format": format}
+			look["actions"].([]any)[0].(map[string]any)["format"] = format
+		}
+		for name, call := range map[string]map[string]any{"final picture": args, "observe step": look} {
+			response, state, _ := runV2(t, v, call)
+			content, _ := response["content"].([]any)
+			if len(content) == 0 || content[0].(map[string]any)["mimeType"] != want {
+				t.Errorf("%s with format %q is not %s: %v", name, format, want, state)
+			}
+		}
+	}
+}
+
+// stable_ms 0 waits min_ms and looks at no pixels, but still stops when another
+// application takes the front.
+func TestDesktopUseV2FixedWait(t *testing.T) {
+	f := newV2Fixture()
+	v := &visionRuntime{backend: f}
+	pace := map[string]any{"min_ms": 40, "stable_ms": 0, "timeout_ms": 40}
+	move := func(keys string) map[string]any { return map[string]any{"type": "key", "keys": keys, "settle": pace} }
+	started := time.Now()
+	_, state, receipts := runV2(t, v, v2Args(move("left"), move("up"), move("left")))
+	took := time.Since(started)
+	if state["status"] != "ready" || f.keys != 3 || f.captures != 0 || took < 120*time.Millisecond {
+		t.Fatalf("keys %d, captures %d, %v: %v", f.keys, f.captures, took, state)
+	}
+	for _, rec := range receipts {
+		if rec["phase"] != phaseDispatched || rec["waited_ms"] != int64(40) || rec["settle"] != nil {
+			t.Fatalf("receipt %v", rec)
+		}
+	}
+	f.keys, f.onKey = 0, func() { f.window.ScopeID = "dddddddddddddddddddddddddddddddd" }
+	if _, state, _ := runV2(t, v, v2Args(move("left"), move("up"))); state["status"] != "stopped" || f.keys != 1 {
+		t.Fatalf("after a focus change: keys %d, %v", f.keys, state)
 	}
 }
 

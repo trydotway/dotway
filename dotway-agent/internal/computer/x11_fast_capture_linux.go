@@ -137,6 +137,23 @@ func (x11) CaptureFeatures(ctx context.Context) (captureBackend, damageSignal st
 	return captureBackend, damageSignal
 }
 
+// DisplayCaptureBackend mirrors the actual X11 acquisition preference without
+// reading pixels: MIT-SHM/XShm first, then same-session XGetImage. Wayland is
+// reported separately because its authorized capture route is portal/PipeWire.
+func (x11) DisplayCaptureBackend(ctx context.Context) string {
+	if ctx.Err() != nil {
+		return "none"
+	}
+	if waylandSession() {
+		if waylandCaptureQualified {
+			return "wayland_screencast_pipewire"
+		}
+		return "wayland_portal_unqualified"
+	}
+	backend, _ := (x11{}).CaptureFeatures(ctx)
+	return backend
+}
+
 // WaitForDamage uses XDamage only as an early wake signal. A timeout is not
 // treated as proof that pixels are stable; the settle engine still captures
 // and compares its scoped thumbnail after this returns.

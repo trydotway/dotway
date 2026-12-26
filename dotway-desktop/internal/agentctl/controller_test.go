@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -28,9 +26,6 @@ func TestMain(m *testing.M) {
 			case "stderr-failure":
 				fmt.Fprintln(os.Stderr, "secret-token-should-not-surface")
 				os.Exit(1)
-			case "missing-windows-service":
-				fmt.Fprintln(os.Stdout, `{"enrolled":true,"service":{"manager":"windows-service","installed":false}}`)
-				os.Exit(0)
 			}
 		}
 		os.Exit(99)
@@ -91,28 +86,6 @@ func TestControllerStatusDoesNotExposeStderr(t *testing.T) {
 	}
 }
 
-func TestServiceArgsMakeInstallExplicit(t *testing.T) {
-	t.Parallel()
-	agentPath := filepath.Join(t.TempDir(), "dotway-agent")
-	stateDir := t.TempDir()
-	c, err := New(Config{
-		AgentPath: agentPath,
-		StateDir:  stateDir,
-		ServerURL: "https://gateway.example.test",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantInstall := strings.Join([]string{"service", "install", "--state-dir", stateDir, "--server", "https://gateway.example.test"}, " ")
-	if got := strings.Join(c.serviceArgs("install"), " "); got != wantInstall {
-		t.Fatalf("install args = %q want %q", got, wantInstall)
-	}
-	wantStart := strings.Join([]string{"service", "start", "--state-dir", stateDir}, " ")
-	if got := strings.Join(c.serviceArgs("start"), " "); got != wantStart {
-		t.Fatalf("start args = %q want %q", got, wantStart)
-	}
-}
-
 func TestNewRejectsRelativeStateDir(t *testing.T) {
 	t.Parallel()
 	_, err := New(Config{AgentPath: "/tmp/dotway-agent", StateDir: "relative"})
@@ -121,39 +94,10 @@ func TestNewRejectsRelativeStateDir(t *testing.T) {
 	}
 }
 
-func TestWindowsServiceActionPreflightRequiresInstall(t *testing.T) {
-	t.Parallel()
-	status := Status{Service: ServiceStatus{Manager: "windows-service", Installed: false}}
-	if err := serviceActionPreflight(status); !errors.Is(err, ErrBackgroundAgentNotInstalled) {
-		t.Fatalf("expected background-agent-not-installed error, got %v", err)
-	}
-}
-
 func TestActionErrorMessageIsSafeAndActionable(t *testing.T) {
 	t.Parallel()
-	got := ActionErrorMessage(ErrBackgroundAgentNotInstalled)
-	want := "Background Agent is not registered. Use Repair background integration, then connect again."
-	if got != want {
-		t.Fatalf("got %q want %q", got, want)
-	}
 	if got := ActionErrorMessage(errors.New("token=super-secret raw failure")); got != "Agent action failed. Check Diagnostics or OS permissions." {
 		t.Fatalf("generic error leaked details: %q", got)
-	}
-}
-
-func TestControllerStartRefusesMissingWindowsService(t *testing.T) {
-	t.Setenv("DOTWAY_AGENTCTL_HELPER", "1")
-	t.Setenv("DOTWAY_AGENTCTL_HELPER_MODE", "missing-windows-service")
-	agent, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	controller, err := New(Config{AgentPath: agent})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := controller.Start(t.Context()); !errors.Is(err, ErrBackgroundAgentNotInstalled) {
-		t.Fatalf("expected missing-service preflight, got %v", err)
 	}
 }
 
@@ -185,5 +129,16 @@ func TestStatusConnectionSemantics(t *testing.T) {
 				t.Fatalf("Connected()=%v want %v", got, tc.connected)
 			}
 		})
+	}
+}
+
+func TestT009InitializingToolsPresentationIsActionable(t *testing.T) {
+	status := Status{
+		Enrolled: true, AgentRunning: true,
+		Lifecycle: Lifecycle{State: "initializing_tools"},
+	}
+	state, detail := status.Presentation()
+	if state != "Connecting" || detail != "The Agent is authenticated and waiting for routed MCP tools proof." {
+		t.Fatalf("initializing-tools presentation state=%q detail=%q", state, detail)
 	}
 }

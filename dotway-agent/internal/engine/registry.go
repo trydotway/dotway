@@ -123,12 +123,16 @@ func (r *Registry) Call(ctx context.Context, name string, args map[string]any) (
 			"tool":        name,
 			"duration_ms": rec.DurationMS,
 		})
-		if name == "desktop.use" && err == nil {
+		if (name == "desktop.use" || name == "desktop.act") && err == nil {
 			auditDesktopResult(mgr, result)
 		}
 	}
 	return result, err
 }
+
+// desktopActAuditKinds maps the action names of desktop.act to audit kinds.
+var desktopActAuditKinds = map[string]string{"double_click": "click", "right_click": "click", "click_control": "click",
+	"press": "key", "wait": "wait_for", "zoom": "observe"}
 
 func auditDesktopResult(manager *policy.Manager, result any) {
 	native, _ := result.(map[string]any)
@@ -137,6 +141,9 @@ func auditDesktopResult(manager *policy.Manager, result any) {
 	receipts, _ := structured["receipts"].([]map[string]any)
 	for _, receipt := range receipts {
 		action, _ := receipt["type"].(string)
+		if kind, ok := desktopActAuditKinds[action]; ok {
+			action = kind
+		}
 		phase, _ := receipt["phase"].(string)
 		scopeID, _ := receipt["scope_id"].(string)
 		effect, _ := receipt["effect_dispatched"].(bool)

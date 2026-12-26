@@ -5,6 +5,7 @@ package contracts
 func ComputerExtensions() []Tool {
 	textField := map[string]any{"text": map[string]any{"type": "string", "maxLength": 65536}}
 	return []Tool{
+		DesktopActTool(),
 		desktopTool("desktop.use", "Run 1-8 guarded desktop actions, then return per-action dispatch receipts and a final window screenshot. Stops on focus drift or failure; failed input may have an unknown outcome. No automatic replay. contract 2 adds activate, key, move, scroll, drag, invoke, wait_for, verify and list_windows, per-action application-scope checks, settle after input, image-space coordinates and receipt phases; only blocked_before_send is retryable.", map[string]any{
 			"actions": map[string]any{"type": "array", "minItems": 1, "maxItems": 16, "description": "Contract 1 allows 8 and contract 2 allows 16 ordered operations. Contract 2 types: activate (exactly one of app, window_id or scope_id), open (app, optional expect_title), key (keys), type (text), click, move and scroll (x, y, optional space), drag (from, to, optional steps and hold_ms; keep endpoints at least 24 screen pixels apart, shorter drags are flagged short_drag), invoke (element_ref), wait_for (condition, timeout_ms), observe (mode), verify (condition) and list_windows (visible top-level windows with window_id, title and pid, to activate an exact window). Contract 1 only: wait (expect_title) and draw (2-64 [x,y] points); in contract 2 use wait_for with {\"title_contains\": \"...\"}. space image maps x/y through the latest observation of the same window taken at the start of this batch or inside it; after other changes add an observe or use space screen.", "items": map[string]any{"type": "object", "properties": map[string]any{
 				"type":         map[string]any{"type": "string", "enum": []string{"open", "wait", "click", "type", "draw", "observe", "activate", "key", "move", "scroll", "drag", "wait_for", "verify", "invoke", "list_windows"}},
@@ -39,7 +40,7 @@ func ComputerExtensions() []Tool {
 				"max_edge":           map[string]any{"type": "integer", "minimum": 128, "maximum": 4096},
 				"format":             map[string]any{"type": "string", "enum": []string{"jpeg", "png"}},
 				"region":             map[string]any{"type": "object", "description": "x, y, width, height for observe mode region."},
-				"settle":             map[string]any{"type": "object", "description": "min_ms, stable_ms, timeout_ms (0 disables)."},
+				"settle":             map[string]any{"type": "object", "description": "min_ms, stable_ms, timeout_ms (0 disables). stable_ms 0 only waits min_ms, for games and endless animation."},
 				"verify":             map[string]any{"type": "object", "description": "Condition checked after settle; verify_failed stops the batch."},
 			}, "required": []string{"type"}, "additionalProperties": false}},
 			"contract":       map[string]any{"type": "integer", "minimum": 1, "maximum": 2, "default": 1, "description": "2 enables scope-checked keys, settle, verify, image-space coordinates and truthful receipt phases."},

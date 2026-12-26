@@ -93,7 +93,16 @@ func findSemanticFixture(t *testing.T, ctx context.Context, v *visionRuntime) st
 	if len(elements) != 1 {
 		t.Fatalf("foreign element was exposed: %+v", elements)
 	}
-	return elements[0]["element_ref"].(string)
+	ref := elements[0]["element_ref"].(string)
+	if text := semanticText(result); !strings.Contains(text, ref) || !strings.Contains(text, "Name Box") {
+		t.Fatalf("the text block does not carry the elements: %s", text)
+	}
+	return ref
+}
+
+func semanticText(result any) string {
+	raw, _ := json.Marshal(result.(map[string]any)["content"])
+	return string(raw)
 }
 
 func TestDesktopSemanticRoleCanonicalization(t *testing.T) {
@@ -123,7 +132,7 @@ func TestDesktopSemanticReferencesBindActorEpochAndScope(t *testing.T) {
 		t.Fatalf("foreign actor read: %v / %d", err, f.readCount)
 	}
 	if result, err := v.desktopReadValue(a, map[string]any{"element_ref": ref}); err != nil ||
-		result.(map[string]any)["structuredContent"].(map[string]any)["value"] != "A1" {
+		result.(map[string]any)["structuredContent"].(map[string]any)["value"] != "A1" || !strings.Contains(semanticText(result), "A1") {
 		t.Fatalf("same-actor read: %v / %v", result, err)
 	}
 	v.invalidateFrame()

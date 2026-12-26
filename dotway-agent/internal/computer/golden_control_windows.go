@@ -25,6 +25,7 @@ var (
 	badgeDC                    = goldenGDI32.NewProc("CreateCompatibleDC")
 	badgeFreeDC                = goldenGDI32.NewProc("DeleteDC")
 	badgeDIB                   = goldenGDI32.NewProc("CreateDIBSection")
+	badgeSetCursor             = user32.NewProc("SetCursor")
 	badgeCapture               = user32.NewProc("SetCapture")
 	badgeRelease               = user32.NewProc("ReleaseCapture")
 	goldenVisible              = user32.NewProc("IsWindowVisible")
@@ -91,15 +92,14 @@ const (
 	goldenHTCLIENT      = 1
 	goldenMA_NOACTIVATE = 3
 
-	goldenWM_LBUTTONDOWN                 = 0x0201
-	goldenWM_MOUSEMOVE                   = 0x0200
-	goldenWM_MOUSELEAVE                  = 0x02A3
-	goldenSPI_GETCLIENTAREAANIMATION     = 0x1042
-	goldenTME_LEAVE                      = 0x00000002
-	goldenDWMWA_WINDOW_CORNER_PREFERENCE = 33
-	goldenDWMWA_SYSTEMBACKDROP_TYPE      = 38
-	goldenDWMWCP_ROUND                   = 2
-	goldenDWMSBT_TRANSIENTWINDOW         = 3
+	goldenWM_LBUTTONDOWN             = 0x0201
+	goldenWM_MOUSEMOVE               = 0x0200
+	goldenWM_MOUSELEAVE              = 0x02A3
+	goldenSPI_GETCLIENTAREAANIMATION = 0x1042
+	goldenTME_LEAVE                  = 0x00000002
+
+	goldenDWMWA_SYSTEMBACKDROP_TYPE = 38
+	goldenDWMSBT_TRANSIENTWINDOW    = 3
 
 	goldenHotkeyID     = 0xD079
 	goldenMOD_ALT      = 0x0001
@@ -185,19 +185,24 @@ type goldenWindowState struct {
 	anchor        image.Point
 	stopVisual    stopVisual
 	trackingMouse bool
+	glass         uintptr
 }
 type goldenPresentation struct {
-	mode ControlMode
-	ack  chan error
+	mode  ControlMode
+	title *string
+	ack   chan error
 }
 
 type windowsGoldenLease struct {
-	target   Window
-	displays []Display
-	updates  chan goldenPresentation
-	mode     computerModeAlias
-	stop     chan struct{}
-	done     chan struct{}
+	vietnamese *atomic.Bool
+	target     Window
+	work       string // the window worked in behind the one in front, or ""
+	displays   []Display
+	updates    chan goldenPresentation
+	mode       computerModeAlias
+	taskTitle  string
+	stop       chan struct{}
+	done       chan struct{}
 
 	stopOnce  sync.Once
 	closeOnce sync.Once
@@ -249,12 +254,38 @@ func goldenSetStopVisual(hwnd uintptr, state *goldenWindowState, visual stopVisu
 
 var goldenWndProc = windows.NewCallback(func(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	raw, ok := goldenStates.Load(hwnd)
+	if ok && raw.(*goldenWindowState).lease == nil {
+		// Passive material is owned and destroyed exclusively by its badge.
+		switch msg {
+		case 0x10: // WM_CLOSE
+			return 0
+		case goldenWM_NCHITTEST:
+			return ^uintptr(0) // HTTRANSPARENT
+		case goldenWM_MOUSEACTIVATE:
+			return goldenMA_NOACTIVATE
+		}
+		ok = false
+	}
 	if !ok {
 		result, _, _ := goldenDefWindowProc.Call(hwnd, uintptr(msg), wParam, lParam)
 		return result
 	}
 	state := raw.(*goldenWindowState)
 	switch msg {
+	case 0x0020: // WM_SETCURSOR
+		if state.stopVisual != stopNormal && !state.dragging {
+			if hand, _, _ := goldenLoadCursor.Call(0, 32649); hand != 0 {
+				badgeSetCursor.Call(hand)
+				return 1
+			}
+		}
+	case 0x001a, 0x031e: // WM_SETTINGCHANGE, WM_DWMCOMPOSITIONCHANGED
+		if state.glass != 0 {
+			state.dropGlass()
+			if err := state.lease.drawBadge(hwnd, state); err != nil {
+				state.lease.stopNow()
+			}
+		}
 	case goldenWM_ERASEBKGND:
 		return 1
 	case goldenWM_MOUSEACTIVATE:
@@ -265,8 +296,8 @@ var goldenWndProc = windows.NewCallback(func(hwnd uintptr, msg uint32, wParam, l
 	case goldenWM_LBUTTONDOWN:
 		pt := image.Pt(int(int16(lParam)), int(int16(lParam>>16)))
 		if pt.In(state.layout.stop) {
-			goldenSetStopVisual(hwnd, state, stopPressed)
 			state.lease.stopNow()
+			goldenSetStopVisual(hwnd, state, stopPressed)
 		} else if state.layout.contains(pt) {
 			state.dragging = true
 			state.anchor = pt
@@ -276,7 +307,7 @@ var goldenWndProc = windows.NewCallback(func(hwnd uintptr, msg uint32, wParam, l
 	case goldenWM_MOUSEMOVE:
 		pt := image.Pt(int(int16(lParam)), int(int16(lParam>>16)))
 		goldenTrackLeave(hwnd, state)
-		if !state.dragging {
+		if !state.dragging && !state.lease.stopped.Load() {
 			if pt.In(state.layout.stop) {
 				goldenSetStopVisual(hwnd, state, stopHover)
 			} else {
@@ -286,11 +317,12 @@ var goldenWndProc = windows.NewCallback(func(hwnd uintptr, msg uint32, wParam, l
 		if state.dragging && wParam&1 != 0 {
 			p := state.layout.clamp(goldenBounds(hwnd).Min.Add(pt.Sub(state.anchor)))
 			goldenSetWindowPos.Call(hwnd, goldenHWND_TOPMOST, uintptr(p.X), uintptr(p.Y), 0, 0, 1|goldenSWP_NOACTIVATE)
+			state.moveGlass(hwnd)
 		}
 		return 0
 	case goldenWM_MOUSELEAVE:
 		state.trackingMouse = false
-		if !state.dragging {
+		if !state.dragging && !state.lease.stopped.Load() {
 			goldenSetStopVisual(hwnd, state, stopNormal)
 		}
 		return 0
@@ -307,7 +339,7 @@ var goldenWndProc = windows.NewCallback(func(hwnd uintptr, msg uint32, wParam, l
 		return 0
 	case goldenWM_TIMER:
 		l := state.lease
-		if badgeAnimating(l.started, l.waiting, l.reducedMotion) || l.stopped.Load() {
+		if badgeAnimating(l.started, l.waiting, l.reducedMotion) || l.stopped.Load() || state.brush.english() != state.brush.lastEnglish {
 			if err := l.drawBadge(hwnd, state); err != nil {
 				l.stopNow()
 			}
@@ -354,7 +386,13 @@ func (l *windowsGoldenLease) Close() error {
 // flags are set. Scoped Agent captures use the exact registration instead.
 func (l *windowsGoldenLease) drawBadge(hwnd uintptr, s *goldenWindowState) error {
 	age := time.Since(l.started)
-	im := s.brush.paint(l.mode, age, badgeElapsed(l.waiting), l.stopped.Load(), l.reducedMotion, s.stopVisual)
+	if s.glass != 0 && l.mode == ControlStandby && !l.reducedMotion && badgeElapsed(l.waiting) >= IndicatorStandby-quietFade {
+		s.dropGlass()
+	}
+	im := s.brush.paintTask(l.mode, age, badgeElapsed(l.waiting), l.taskTitle, l.stopped.Load(), l.reducedMotion, s.stopVisual)
+	if s.glass != 0 {
+		s.tintGlassEnds(im)
+	}
 	w, h := im.Rect.Dx(), im.Rect.Dy()
 	dc, _, _ := badgeDC.Call(0)
 	if dc == 0 {
@@ -413,6 +451,24 @@ func goldenForeground(ctx context.Context) (Window, error) {
 	return describeWindowsWindow(hwnd, false)
 }
 
+// goldenTarget is the window the badge stands for: the work window, on whatever
+// display it is, or the one in front.
+func goldenTarget(ctx context.Context, work string) (Window, error) {
+	if work == "" {
+		return goldenForeground(ctx)
+	}
+	end, err := beginWindows(ctx)
+	if err != nil {
+		return Window{}, err
+	}
+	defer end()
+	hwnd, err := windowsHandleOf(work)
+	if err != nil {
+		return Window{}, err
+	}
+	return describeWindowsWindow(hwnd, false)
+}
+
 func selectedGoldenDisplays(ctx context.Context, desktop winDesktop, window Window) ([]Display, error) {
 	displays, err := desktop.Displays(ctx)
 	if err != nil || len(displays) == 0 {
@@ -447,7 +503,7 @@ func (desktop winDesktop) BeginControl(ctx context.Context, request ControlIndic
 	if err := desktop.CheckCaptureSession(ctx); err != nil {
 		return nil, err
 	}
-	target, err := goldenForeground(ctx)
+	target, err := goldenTarget(ctx, WorkWindow(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -456,8 +512,8 @@ func (desktop winDesktop) BeginControl(ctx context.Context, request ControlIndic
 		return nil, err
 	}
 	lease := &windowsGoldenLease{
-		target: target, displays: displays, updates: make(chan goldenPresentation, 1),
-		mode: request.Mode, stop: make(chan struct{}), done: make(chan struct{}), started: time.Now(),
+		target: target, work: WorkWindow(ctx), displays: displays, updates: make(chan goldenPresentation, 1),
+		mode: request.Mode, vietnamese: request.Vietnamese, taskTitle: request.TaskTitle, stop: make(chan struct{}), done: make(chan struct{}), started: time.Now(),
 	}
 	ready := make(chan error, 1)
 	go lease.run(ctx, displays, ready)
@@ -527,7 +583,7 @@ func (l *windowsGoldenLease) run(ctx context.Context, displays []Display, ready 
 		if message.HWND == 0 && message.Message == goldenRefresh {
 			select {
 			case update := <-l.updates:
-				update.ack <- l.paintMode(update.mode)
+				update.ack <- l.paintPresentation(update)
 			default:
 			}
 			continue
@@ -559,6 +615,7 @@ func (l *windowsGoldenLease) createWindows(displays []Display) error {
 			return err
 		}
 		pid := windows.GetCurrentProcessId()
+		brush.vietnamese = l.vietnamese
 		state := &goldenWindowState{layout: g, brush: brush, dpi: int(dpi), lease: l,
 			registration: goldenRegistration{hwnd: hwnd, pid: int(pid), windowID: windowHandleID(hwnd, pid, uintptr(l.threadID.Load()))}}
 		goldenStates.Store(hwnd, state)
@@ -583,6 +640,14 @@ func (l *windowsGoldenLease) createWindows(displays []Display) error {
 		}
 		if found == 0 || visible == 0 || windows.UTF16ToString(info.device[:]) != display.ID || info.monitor.image() != m || goldenBounds(hwnd) != b {
 			return ErrUnavailable
+		}
+		if badgeCanUseAcrylic() {
+			state.attachGlass(hwnd)
+			if state.glass != 0 {
+				if err := l.drawBadge(hwnd, state); err != nil {
+					return err
+				}
+			}
 		}
 		if id, _, _ := goldenSetTimer.Call(hwnd, 1, 16, 0); id == 0 {
 			return ErrUnavailable
@@ -610,22 +675,6 @@ func goldenBounds(hwnd uintptr) image.Rectangle {
 	return r.image()
 }
 
-func goldenEnableGlass(hwnd uintptr) {
-	if goldenDWMSetWindowAttribute.Find() != nil {
-		return
-	}
-	corner := uint32(goldenDWMWCP_ROUND)
-	_, _, _ = goldenDWMSetWindowAttribute.Call(
-		hwnd, goldenDWMWA_WINDOW_CORNER_PREFERENCE,
-		uintptr(unsafe.Pointer(&corner)), unsafe.Sizeof(corner),
-	)
-	backdrop := uint32(goldenDWMSBT_TRANSIENTWINDOW)
-	_, _, _ = goldenDWMSetWindowAttribute.Call(
-		hwnd, goldenDWMWA_SYSTEMBACKDROP_TYPE,
-		uintptr(unsafe.Pointer(&backdrop)), unsafe.Sizeof(backdrop),
-	)
-}
-
 func (l *windowsGoldenLease) newPopup(bounds image.Rectangle) (uintptr, error) {
 	x, y, width, height := bounds.Min.X, bounds.Min.Y, bounds.Dx(), bounds.Dy()
 	exStyle := uintptr(goldenWS_EX_TOPMOST | goldenWS_EX_TOOLWINDOW | goldenWS_EX_NOACTIVATE | goldenWS_EX_LAYERED)
@@ -637,7 +686,6 @@ func (l *windowsGoldenLease) newPopup(bounds image.Rectangle) (uintptr, error) {
 	if hwnd == 0 {
 		return 0, fmt.Errorf("create Golden Control window: %w", callErr)
 	}
-	goldenEnableGlass(hwnd)
 	l.windows = append(l.windows, hwnd)
 	awareness, _, _ := goldenGetAwareness.Call(hwnd)
 	if equal, _, _ := goldenEqualAwareness.Call(awareness, ^uintptr(3)); equal == 0 { // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
@@ -660,6 +708,9 @@ func (l *windowsGoldenLease) cleanup() {
 		goldenKillTimer.Call(hwnd, 1)
 	}
 	for i := len(windowsList) - 1; i >= 0; i-- {
+		if raw, ok := goldenStates.Load(windowsList[i]); ok {
+			raw.(*goldenWindowState).dropGlass()
+		}
 		goldenStates.Delete(windowsList[i])
 		goldenDestroyWindow.Call(windowsList[i])
 	}
@@ -709,7 +760,7 @@ func (l *windowsGoldenLease) foregroundOnLeasedDisplays(ctx context.Context) (Wi
 		return Window{}, false
 	default:
 	}
-	w, err := goldenForeground(ctx)
+	w, err := goldenTarget(ctx, l.work)
 	if err != nil {
 		return Window{}, false
 	}
@@ -719,13 +770,13 @@ func (l *windowsGoldenLease) foregroundOnLeasedDisplays(ctx context.Context) (Wi
 
 const goldenRefresh = 0x8000 + 79
 
-// Only the owning OS thread mutates the mode. A wake-up carries no mode
-// or pointers: an unrelated message cannot supply an acknowledgement.
-func (l *windowsGoldenLease) Present(ctx context.Context, mode ControlMode) error {
-	if mode != ControlObserving && mode != ControlControlling && mode != ControlStandby {
+// Only the owning OS thread mutates visible presentation state. A wake-up
+// carries no mode/text pointers: the queued, lease-owned update is authoritative.
+func (l *windowsGoldenLease) sendPresentation(ctx context.Context, mode ControlMode, title *string) error {
+	if mode != "" && mode != ControlObserving && mode != ControlControlling && mode != ControlStandby {
 		return ErrUnavailable
 	}
-	update := goldenPresentation{mode: mode, ack: make(chan error, 1)}
+	update := goldenPresentation{mode: mode, title: title, ack: make(chan error, 1)}
 	select {
 	case l.updates <- update:
 	default:
@@ -748,15 +799,32 @@ func (l *windowsGoldenLease) Present(ctx context.Context, mode ControlMode) erro
 	}
 }
 
+func (l *windowsGoldenLease) Present(ctx context.Context, mode ControlMode) error {
+	return l.sendPresentation(ctx, mode, nil)
+}
+
+func (l *windowsGoldenLease) UpdateTask(ctx context.Context, title string) error {
+	return l.sendPresentation(ctx, "", &title)
+}
+
 func (l *windowsGoldenLease) paintMode(mode ControlMode) error {
+	return l.paintPresentation(goldenPresentation{mode: mode})
+}
+
+func (l *windowsGoldenLease) paintPresentation(update goldenPresentation) error {
 	if l.closed.Load() || l.stopped.Load() {
 		return ErrUnavailable
 	}
-	l.mode = mode
-	if mode == ControlStandby {
-		l.waiting = time.Now()
-	} else {
-		l.waiting = time.Time{}
+	if update.mode != "" {
+		l.mode = update.mode
+		if update.mode == ControlStandby {
+			l.waiting = time.Now()
+		} else {
+			l.waiting = time.Time{}
+		}
+	}
+	if update.title != nil {
+		l.taskTitle = *update.title
 	}
 	for _, hwnd := range l.windows {
 		raw, ok := goldenStates.Load(hwnd)

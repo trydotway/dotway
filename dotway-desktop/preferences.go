@@ -66,7 +66,7 @@ func defaultPreferences() UIPreferences {
 		AdvancedViewEnabled:       true,
 		LaunchAtLogin:             true,
 		ShowWindowOnStartup:       false,
-		CheckUpdatesAutomatically: true,
+		CheckUpdatesAutomatically: !microsoftStoreEdition,
 		UpdateChannel:             "stable",
 	}
 }

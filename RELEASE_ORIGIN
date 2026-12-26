@@ -1,2 +1,2 @@
-private-source-sha=c03f68e872c8357f66987e00d11f464a192e7b75
-public-release-metadata=rc11-cli-pre-release; npm-native-manifest-disabled
+private-source-sha=e95eb616a4e992fd9b1e2780b871c1abd8f7a867
+public-release-metadata=2.0.0-rc.28; cli+desktop-source

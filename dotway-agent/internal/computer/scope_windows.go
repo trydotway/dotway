@@ -31,18 +31,8 @@ func windowsScopeID(path string) string {
 	return ScopeIdentity("windows", strings.ToLower(filepath.Clean(path)))
 }
 
-// windowsProtectedSurfaceProcess identifies Windows-owned authentication and
-// secure-consent surfaces. They are never valid application scopes, even when
-// Windows happens to expose them on the interactive Default desktop (LockApp
-// does this on current Windows 11 builds). Treating one as an ordinary window
-// made RC8 return an all-black protected frame as a successful observation.
 func windowsProtectedSurfaceProcess(name string) bool {
-	switch strings.ToLower(filepath.Base(strings.TrimSpace(name))) {
-	case "lockapp.exe", "logonui.exe", "winlogon.exe", "credentialuibroker.exe", "consent.exe":
-		return true
-	default:
-		return false
-	}
+	return windowsProtectedName(filepath.Base(strings.TrimSpace(name)))
 }
 
 func windowsClassName(hwnd uintptr) string {
@@ -93,11 +83,15 @@ func describeWindowsWindow(hwnd uintptr, withTitle bool) (Window, error) {
 
 	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
+		w.Elevated = moreRights(err, pid)
+		w.ProcessName = windowsProcessName(pid)
+		w.Refusal = windowRefusal(w.ProcessName, pid == windows.GetCurrentProcessId(), w.ProcessName != "", w.Elevated, agentElevated(), false)
 		return w, nil
 	}
 	defer windows.CloseHandle(process)
 	path := windowsProcessPath(process)
 	if path == "" {
+		w.Refusal = RefusedUnidentified
 		return w, nil
 	}
 	w.ProcessName = filepath.Base(path)
@@ -108,23 +102,47 @@ func describeWindowsWindow(hwnd uintptr, withTitle bool) (Window, error) {
 		var elevated, size uint32
 		err := windows.GetTokenInformation(token, windows.TokenElevation, (*byte)(unsafe.Pointer(&elevated)), 4, &size)
 		w.Elevated = err == nil && elevated != 0
-		w.Controllable = err == nil && size == 4 && !w.Elevated
-	}
-	// Never allow the control plane, Windows shell or authentication/consent
-	// surfaces to become an application scope.
-	if windowsProtectedSurfaceProcess(w.ProcessName) {
-		w.Controllable = false
+		// A window is controllable when the OS verifies the same user,
+		// interactive session and sufficient integrity. The elevated flag
+		// remains truthful for downstream capture and input checks.
+		w.Controllable = err == nil && size == 4 && windowsOwnerAuthorizedTarget(pid, token)
 	} else {
-		switch strings.ToLower(w.ProcessName) {
-		case "dotway.exe", "dotway-agent.exe", "dotway-desktop.exe", "explorer.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe":
-			w.Controllable = false
-		}
+		// Windows keeps the token of a program with more rights from this one.
+		w.Elevated = moreRights(err, pid)
 	}
-	if pid == uint32(windows.GetCurrentProcessId()) {
-		w.Controllable = false
-	}
+	// Never allow the control plane, sign-in and consent surfaces or password
+	// managers to become an application scope.
+	w.Refusal = windowRefusal(w.ProcessName, pid == windows.GetCurrentProcessId(), true, w.Elevated, agentElevated(), w.Controllable)
+	w.Controllable = w.Refusal == ""
 	w.ShellSurface = windowsShellSurface(windowsClassName(hwnd), w, windowsExplorerScopeID())
 	return w, nil
+}
+
+// moreRights tells whether err means a program that Windows keeps from this
+// one, like an elevated tool for remote support. A sign-in or consent window is
+// none: it must never be passed by.
+func moreRights(err error, pid uint32) bool {
+	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return false
+	}
+	name := windowsProcessName(pid)
+	return name != "" && !windowsProtectedSurfaceProcess(name)
+}
+
+// windowsProcessName works for programs that may not be opened, too.
+func windowsProcessName(pid uint32) string {
+	list, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(list)
+	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err = windows.Process32First(list, &entry); err == nil; err = windows.Process32Next(list, &entry) {
+		if entry.ProcessID == pid {
+			return windows.UTF16ToString(entry.ExeFile[:])
+		}
+	}
+	return ""
 }
 
 func windowsProcessPath(process windows.Handle) string {
@@ -142,23 +160,31 @@ func (winDesktop) WindowAt(ctx context.Context, p image.Point) (Window, error) {
 		return Window{}, err
 	}
 	defer end()
+	if WorkWindow(ctx) != "" {
+		target, err := workWindowAt(ctx, p)
+		return target.window, err
+	}
 	point := uint64(uint32(p.X)) | uint64(uint32(p.Y))<<32
 	hwnd, _, _ := windowFromPoint.Call(uintptr(point))
 	if hwnd == 0 {
 		return Window{}, ErrScopeDenied
 	}
 	// Resolve a child as well as the top-level HWND. Cross-process children
-	// cannot inherit approval from a parent application.
+	// cannot inherit approval from a parent application. A Store app is always
+	// one inside the frame of Windows; there the evidence decides.
 	child, err := describeWindowsWindow(hwnd, false)
-	if err != nil || !child.Controllable {
+	if err != nil {
 		return Window{}, ErrUncontrollableWindow
+	}
+	if !child.Controllable {
+		return Window{}, Refused(child)
 	}
 	root, _, _ := getAncestor.Call(hwnd, 2) // GA_ROOT
 	if root == hwnd {
 		return child, nil
 	}
 	top, err := describeWindowsWindow(root, false)
-	if err != nil || top.ScopeID != child.ScopeID {
+	if err != nil || top.ScopeID != child.ScopeID && !storeContent(root, hwnd) {
 		return Window{}, ErrScopeDenied
 	}
 	return top, nil
@@ -215,6 +241,27 @@ func windowsStack() ([]windowsScopeLayer, error) {
 	return list.items, list.err
 }
 
+// windowsStackOf leaves only the work window and what it owns, if the call has
+// one. What lies in front of it neither hides it nor gets into the picture.
+func windowsStackOf(ctx context.Context) ([]windowsScopeLayer, error) {
+	stack, err := windowsStack()
+	if err != nil || WorkWindow(ctx) == "" {
+		return stack, err
+	}
+	root, err := windowsHandleOf(WorkWindow(ctx))
+	if err != nil {
+		return nil, err
+	}
+	own := stack[:0]
+	for _, item := range stack {
+		owner, _, _ := getAncestor.Call(item.hwnd, 3) // GA_ROOTOWNER
+		if item.hwnd == root || owner == root && item.indicator == nil {
+			own = append(own, item)
+		}
+	}
+	return own, nil
+}
+
 type windowsScopeFrame struct {
 	image  image.Image
 	report CaptureReport
@@ -266,7 +313,7 @@ func captureScopedWindows(ctx context.Context, region image.Rectangle, allow fun
 	if region.Empty() || !region.In(virtualWindowsBounds()) || int64(region.Dx())*int64(region.Dy()) > MaxCapturePixels {
 		return nil, errors.New("capture region is outside supported desktop bounds")
 	}
-	before, err := windowsStack()
+	before, err := windowsStackOf(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -274,10 +321,6 @@ func captureScopedWindows(ctx context.Context, region image.Rectangle, allow fun
 	var rendered []Window
 
 	totalPixels := int64(region.Dx()) * int64(region.Dy())
-	explorer := ""
-	if shellSurfacesVisible(ctx) {
-		explorer = windowsExplorerScopeID()
-	}
 	for _, item := range visibleWindowsLayers(before, region) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -286,24 +329,23 @@ func captureScopedWindows(ctx context.Context, region image.Rectangle, allow fun
 		rect := image.Rect(w.X, w.Y, w.X+w.Width, w.Y+w.Height)
 		layer := scopeLayer{rect: rect}
 		pixels := int64(rect.Dx()) * int64(rect.Dy())
-		if w.Controllable && allow(w) && pixels <= int64(MaxCapturePixels)-totalPixels {
+		if w.ShellSurface && w.Controllable && allow(w) {
+			layer.rect = rect.Intersect(region)
+			layer.pixels = shellSurfacePixels(ctx, layer.rect)
+			rendered = append(rendered, w)
+		} else if w.Controllable && allow(w) && pixels <= int64(MaxCapturePixels)-totalPixels {
 			totalPixels += pixels
 			layer.pixels, layer.masked, err = captureScopedWindowsLayer(ctx, item, rect, allow)
+			if err != nil && ShellWindow(w) && ctx.Err() == nil && !errors.Is(err, ErrWindowChanging) {
+				// A piece of the shell that cannot be drawn alone, like the
+				// Start button of some themes. Left out, it hides nothing and
+				// shows nothing: what lies below has its own permission.
+				err = nil
+				continue
+			}
 			rendered = append(rendered, w)
 			if err != nil {
 				return nil, err
-			}
-		} else if explorer != "" && pixels <= int64(MaxCapturePixels)-totalPixels &&
-			windowsShellSurface(windowsClassName(item.hwnd), w, explorer) {
-			// Owner-enabled shell surface: render the Explorer window alone.
-			// It stays uncontrollable; a render failure keeps it masked.
-			totalPixels += pixels
-			layer.pixels, err = printScopedWindow(item, rect)
-			if err != nil {
-				if errors.Is(err, ErrWindowChanging) {
-					return nil, err
-				}
-				layer.pixels = nil
 			}
 		}
 		layers = append(layers, layer)
@@ -311,7 +353,7 @@ func captureScopedWindows(ctx context.Context, region image.Rectangle, allow fun
 	if err := reassertWindowsCaptureDPI(); err != nil {
 		return nil, err
 	}
-	after, err := windowsStack()
+	after, err := windowsStackOf(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -326,6 +368,21 @@ func captureScopedWindows(ctx context.Context, region image.Rectangle, allow fun
 	}
 	recordCapture(ctx, region, layers)
 	return compositeScoped(region, layers), ctx.Err()
+}
+
+// shellSurfacePixels reads the desktop or the taskbar from the screen. Windows
+// draws them itself: asked for one of them alone, current versions fail. Every
+// window in front has its own layer above, its pixels or black, so none of
+// them shows through. What cannot be read stays black.
+func shellSurfacePixels(ctx context.Context, rect image.Rectangle) image.Image {
+	if rect.Empty() {
+		return nil
+	}
+	img, err := captureWindows(WithToolObservation(ctx), &rect, true)
+	if err != nil {
+		return nil
+	}
+	return img
 }
 
 // captureScopedWindowsLayer also returns the child surfaces it masked.
@@ -580,6 +637,15 @@ func scopedWindowsChildSnapshot(item windowsScopeLayer, allow func(Window) bool)
 				}
 			}
 		}
+		if !approved && allow != nil && storeContent(item.hwnd, entry.hwnd) && windowsCapturable(item.hwnd) {
+			child, err := describeWindowsWindow(entry.hwnd, false)
+			process, ok := windowsProcess(entry.pid)
+			if err == nil && ok && child.PID == int(entry.pid) && child.WindowID == windowHandleID(entry.hwnd, entry.pid, entry.tid) &&
+				child.Controllable && allow(item.window) && allow(child) {
+				result.approved = append(result.approved, approvedRendererChild{entry: entry, window: child, started: process.started})
+				approved = true
+			}
+		}
 		if !approved {
 			result.masked = append(result.masked, entry.rect)
 		}
@@ -623,7 +689,7 @@ func checkWindowsKeyboard(ctx context.Context, sent bool) error {
 			return ErrUncontrollableWindow
 		}
 		focus, err := describeWindowsWindow(info.focus, false)
-		if err != nil || !focus.Controllable || focus.ScopeID != active.ScopeID {
+		if err != nil || !focus.Controllable || focus.ScopeID != active.ScopeID && !storeContent(info.active, info.focus) {
 			return ErrScopeDenied
 		}
 		// Validate the target window again after resolving child identity.

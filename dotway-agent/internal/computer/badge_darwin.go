@@ -68,8 +68,10 @@ func (quartzDesktop) badgeForeground(ctx context.Context) (Window, error) {
 const panelArg = "--internal-dotway-panel-v2"
 
 type panelCommand struct {
-	Mode     ControlMode
-	Monitors []Display
+	English   bool
+	Mode      ControlMode
+	TaskTitle string
+	Monitors  []Display
 }
 
 func init() {
@@ -134,8 +136,9 @@ func runPanelHelper(l *nativeBadge, mode ControlMode, ready chan<- error) error 
 		}
 	}()
 	enc := json.NewEncoder(input)
+	taskTitle := l.taskTitle
 	update := func(m ControlMode, d []Display) error {
-		if e := enc.Encode(panelCommand{m, d}); e != nil {
+		if e := enc.Encode(panelCommand{Mode: m, English: l.vietnamese != nil && !l.vietnamese.Load(), TaskTitle: taskTitle, Monitors: d}); e != nil {
 			return e
 		}
 		select {
@@ -160,7 +163,13 @@ func runPanelHelper(l *nativeBadge, mode ControlMode, ready chan<- error) error 
 		case <-signal:
 			return ErrUnavailable
 		case u := <-l.changes:
-			e := update(u.mode, nil)
+			if u.mode != "" {
+				mode = u.mode
+			}
+			if u.title != nil {
+				taskTitle = *u.title
+			}
+			e := update(mode, nil)
 			u.ack <- e
 			if e != nil {
 				return e
@@ -184,8 +193,8 @@ func panelPool() func() {
 	p := panelSend(panelClass("NSAutoreleasePool"), "new")
 	return func() { panelSend(p, "drain") }
 }
-func (p *macBadge) display(mode ControlMode, started, waiting time.Time, reduced bool) error {
-	im := p.brush.paint(mode, time.Since(started), badgeElapsed(waiting), false, reduced)
+func (p *macBadge) display(mode ControlMode, taskTitle string, started, waiting time.Time, reduced bool) error {
+	im := p.brush.paintTask(mode, time.Since(started), badgeElapsed(waiting), taskTitle, false, reduced)
 	var buffer bytes.Buffer
 	if e := png.Encode(&buffer, im); e != nil {
 		return e
@@ -234,6 +243,7 @@ func panelMain() error {
 	}()
 	var badges []*macBadge
 	var mode ControlMode
+	var taskTitle string
 	var started, waiting time.Time
 	var dragged *macBadge
 	var anchor image.Point
@@ -252,6 +262,10 @@ func panelMain() error {
 		drain := panelPool()
 		if update {
 			mode = cmd.Mode
+			taskTitle = cmd.TaskTitle
+			for _, b := range badges {
+				b.brush.forceEnglish = cmd.English
+			}
 			if mode != ControlStandby && mode != ControlObserving && mode != ControlControlling {
 				return ErrUnavailable
 			}
@@ -288,6 +302,7 @@ func panelMain() error {
 					if e != nil {
 						return e
 					}
+					brush.forceEnglish = cmd.English
 					panelSend(w, "orderFrontRegardless")
 					badges = append(badges, &macBadge{w, v, g, brush, origin})
 				}
@@ -300,7 +315,7 @@ func panelMain() error {
 		}
 		if len(badges) > 0 && (update || badgeAnimating(started, waiting, reduced)) {
 			for _, p := range badges {
-				if e := p.display(mode, started, waiting, reduced); e != nil {
+				if e := p.display(mode, taskTitle, started, waiting, reduced); e != nil {
 					return e
 				}
 			}

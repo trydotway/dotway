@@ -95,6 +95,9 @@ func (winDesktop) Key(ctx context.Context, chord KeyChord) error {
 		return err
 	}
 	defer end()
+	if WorkWindow(ctx) != "" {
+		return errWorkKeys
+	}
 	if err := checkWindowsKeyboard(ctx, false); err != nil {
 		return err
 	}
@@ -107,6 +110,19 @@ func (winDesktop) Key(ctx context.Context, chord KeyChord) error {
 			}
 		}
 	}
+	var queue *keyQueue
+	if !systemChord(chord) {
+		queue = watchKeys()
+		defer queue.close()
+	}
+	vk := windowsVK[chord.Key]
+	keys := []uint16{vk}
+	for _, m := range windowsModifierVK {
+		if chord.Mods&m.bit != 0 {
+			keys = append(keys, m.vk)
+		}
+	}
+	_, before := queue.state(vk)
 	if err := submitWindows(events); err != nil {
 		var release []winInput
 		for i := len(windowsModifierVK) - 1; i >= 0; i-- {
@@ -120,5 +136,5 @@ func (winDesktop) Key(ctx context.Context, chord KeyChord) error {
 		}
 		return err
 	}
-	return nil
+	return queue.taken(ctx, vk, before, keys, chordPatience)
 }

@@ -32,31 +32,28 @@ func (r *v2Run) dispatchScopedApp(i int, kind string, target computer.AppTarget,
 		}
 		return true
 	}
-	if !errors.Is(err, computer.ErrAppNotFound) || kind != "open" {
-		switch {
-		case errors.Is(err, computer.ErrActivationEffect):
-			// Only this wrapped error proves an activation effect was dispatched
-			// before verification failed.
-			r.markEffect(i)
-			r.stop(i, phaseUnknown, "outcome_unknown", "ACTIVATION_UNVERIFIED", err, started)
-		case errors.Is(err, computer.ErrActivationDenied):
-			r.stop(i, phaseBlocked, "blocked", "ACTIVATION_DENIED", err, started)
-		case errors.Is(err, computer.ErrAppNotFound):
-			r.stop(i, phaseBlocked, "blocked", "APP_NOT_FOUND", err, started)
-			r.receipt(i)["hint"] = activateNotFoundHint
-		case errors.Is(err, computer.ErrAppAmbiguous), errors.Is(err, computer.ErrAppUnverifiable),
-			errors.Is(err, computer.ErrScopeDenied), errors.Is(err, computer.ErrUncontrollableWindow),
-			errors.Is(err, computer.ErrUnavailable):
-			// These are resolver/authorization/preflight failures. No OS effect
-			// has been sent, so reporting outcome_unknown would overstate risk.
-			r.stop(i, phaseBlocked, "blocked", desktopScopeCode(err, ctxCode(err)), err, started)
-		default:
-			code := desktopScopeCode(err, ctxCode(err))
-			r.stop(i, phaseUnknown, "outcome_unknown", code, err, started)
+	if errors.Is(err, computer.ErrAppNotFound) && kind != "open" {
+		if over, done := r.openPackaged(i, target.App, a, false, started); over {
+			return done
 		}
+	}
+	// "open" means one more window of a program that is used in several, also
+	// when the one that is there runs as administrator and Dotway does not.
+	reason, _, _ := refusalOf(err)
+	outOfReach := reason == computer.RefusedAdministrator || reason == computer.RefusedSystem
+	another := kind == "open" && (errors.Is(err, computer.ErrAppAmbiguous) || outOfReach) && r.v.controlsShell() && computer.SeveralWindows(target.App)
+	if !errors.Is(err, computer.ErrAppNotFound) && !another || kind != "open" {
+		r.stopScopedApp(i, err, started)
 		return false
 	}
+	known := r.openWindows()
 	id, err := ctl.OpenScoped(r.ctx, target.App, r.v.scopes.Allows)
+	if errors.Is(err, computer.ErrAppNotFound) {
+		if over, done := r.openPackaged(i, target.App, a, true, started); over {
+			return done
+		}
+		id, err = r.openSystem(ctl, target.App)
+	}
 	if err != nil {
 		r.stop(i, phaseBlocked, "blocked", desktopScopeCode(err, "APP_NOT_FOUND"), err, started)
 		return false
@@ -64,9 +61,10 @@ func (r *v2Run) dispatchScopedApp(i int, kind string, target computer.AppTarget,
 	r.v.invalidateFrame()
 	r.markEffect(i)
 	title, _ := a["expect_title"].(string)
+	console := computer.ConsoleProgram(target.App)
 	directMatch := func(w computer.Window) bool {
-		return w.ScopeID == id && r.v.checkScope(r.ctx, w) == nil &&
-			strings.Contains(strings.ToLower(w.Title), strings.ToLower(title))
+		return (w.ScopeID == id || console && computer.ConsoleHost(w.ProcessName)) && !w.ShellSurface && !known[w.WindowID] &&
+			r.v.checkScope(r.ctx, w) == nil && strings.Contains(strings.ToLower(w.Title), strings.ToLower(title))
 	}
 	activatedMatch := func(w computer.Window) bool {
 		return r.v.checkScope(r.ctx, w) == nil &&
@@ -78,11 +76,72 @@ func (r *v2Run) dispatchScopedApp(i int, kind string, target computer.AppTarget,
 		// launcher wrapper and GUI runtime have distinct executable identities.
 		activationTarget = computer.AppTarget{App: target.App}
 	}
-	if err = waitLaunchedScopedWindow(r.ctx, r.v.backend, ctl, activationTarget, directMatch, activatedMatch, r.adopt, r.v.checkScope); err != nil {
+	appeared := func(ctx context.Context) (computer.AppTarget, bool) {
+		w, ok := r.newWindow(ctx, known, directMatch)
+		return computer.AppTarget{WindowID: w.WindowID}, ok
+	}
+	if err = waitLaunchedScopedWindow(r.ctx, r.v.backend, ctl, activationTarget, appeared, directMatch, activatedMatch, r.adopt, r.v.checkScope); err != nil {
 		r.stop(i, phaseUnknown, "outcome_unknown", ctxCode(err), errors.New("application launched but its expected window did not appear"), started)
 		return false
 	}
 	return true
+}
+
+// stopScopedApp reports why no window came to the front.
+func (r *v2Run) stopScopedApp(i int, err error, started time.Time) {
+	switch {
+	case errors.Is(err, computer.ErrActivationEffect):
+		// Only this wrapped error proves an activation effect was dispatched
+		// before verification failed.
+		r.markEffect(i)
+		r.stop(i, phaseUnknown, "outcome_unknown", "ACTIVATION_UNVERIFIED", err, started)
+	case errors.Is(err, computer.ErrActivationDenied):
+		r.stop(i, phaseBlocked, "blocked", "ACTIVATION_DENIED", err, started)
+	case errors.Is(err, computer.ErrAppNotFound):
+		r.stop(i, phaseBlocked, "blocked", "APP_NOT_FOUND", err, started)
+		r.receipt(i)["hint"] = activateNotFoundHint
+	case errors.Is(err, computer.ErrAppAmbiguous), errors.Is(err, computer.ErrAppUnverifiable),
+		errors.Is(err, computer.ErrScopeDenied), errors.Is(err, computer.ErrUncontrollableWindow),
+		errors.Is(err, computer.ErrUnavailable):
+		// These are resolver/authorization/preflight failures. No OS effect
+		// has been sent, so reporting outcome_unknown would overstate risk.
+		r.stop(i, phaseBlocked, "blocked", desktopScopeCode(err, ctxCode(err)), err, started)
+	default:
+		code := desktopScopeCode(err, ctxCode(err))
+		r.stop(i, phaseUnknown, "outcome_unknown", code, err, started)
+	}
+}
+
+// openPackaged is the last way for a name: Notepad, Paint and Calculator have
+// no executable to start. over is false if there is no such app,
+// or none open for activate; then nothing was sent.
+func (r *v2Run) openPackaged(i int, app string, a map[string]any, launch bool, started time.Time) (over, done bool) {
+	ctl, ok := r.v.backend.(computer.PackagedApps)
+	if !ok || app == "" {
+		return false, false
+	}
+	w, launched, err := ctl.OpenPackaged(r.ctx, app, launch, func(w computer.Window) error {
+		return r.v.checkScope(r.ctx, w)
+	})
+	title, _ := a["expect_title"].(string)
+	switch {
+	case !launched && errors.Is(err, computer.ErrAppNotFound):
+		return false, false
+	case !launched && err != nil:
+		r.stopScopedApp(i, err, started)
+		return true, false
+	}
+	r.v.invalidateFrame()
+	r.markEffect(i)
+	if err != nil || !strings.Contains(strings.ToLower(w.Title), strings.ToLower(title)) {
+		r.stop(i, phaseUnknown, "outcome_unknown", ctxCode(err), errors.New("application launched but its expected window did not appear"), started)
+		return true, false
+	}
+	r.adopt(w)
+	if launch && !launched {
+		r.receipt(i)["activated_existing"] = true
+	}
+	return true, true
 }
 
 // launchActivateEvery spaces foreground requests for a window the launched
@@ -95,7 +154,7 @@ const launchActivateEvery = 400 * time.Millisecond
 // exact launched identity is activated through the same scope-checked path as
 // an "activate" action.
 func waitLaunchedScopedWindow(ctx context.Context, backend computer.Backend, ctl computer.ScopedApps, activationTarget computer.AppTarget,
-	directMatch, activatedMatch func(computer.Window) bool, found func(computer.Window),
+	appeared func(context.Context) (computer.AppTarget, bool), directMatch, activatedMatch func(computer.Window) bool, found func(computer.Window),
 	authorize func(context.Context, computer.Window) error) error {
 	start := time.Now()
 	lastActivate := time.Time{}
@@ -109,7 +168,13 @@ func waitLaunchedScopedWindow(ctx context.Context, backend computer.Backend, ctl
 		}
 		if time.Since(start) >= launchActivateEvery && time.Since(lastActivate) >= launchActivateEvery {
 			lastActivate = time.Now()
-			w, err := ctl.ActivateScoped(ctx, activationTarget, func(w computer.Window) error {
+			target := activationTarget
+			if appeared != nil {
+				if fresh, ok := appeared(ctx); ok {
+					target = fresh
+				}
+			}
+			w, err := ctl.ActivateScoped(ctx, target, func(w computer.Window) error {
 				return authorize(ctx, w)
 			})
 			if err == nil && activatedMatch(w) {

@@ -8,4 +8,6 @@ Thumbs.db
 *.tar.gz
 dist/
 bin/
+# The launcher of the npm package is source.
+!/bootstrap/npm/bin/
 coverage/

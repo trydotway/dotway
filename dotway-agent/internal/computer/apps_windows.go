@@ -90,12 +90,45 @@ func (d winDesktop) Activate(ctx context.Context, target AppTarget) (Window, err
 	return d.ActivateScoped(ctx, target, nil)
 }
 
+// elevatedInFront tells whether the program in front needs authority this
+// Agent does not hold. An elevated app of the same verified owner/session is
+// not a privilege boundary when the Agent itself is already elevated.
+func elevatedInFront() bool {
+	hwnd, _, _ := foregroundWindow.Call()
+	var pid uint32
+	if tid, _, _ := windowThreadProcess.Call(hwnd, uintptr(unsafe.Pointer(&pid))); tid == 0 {
+		return false
+	}
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return errors.Is(err, windows.ERROR_ACCESS_DENIED)
+	}
+	defer windows.CloseHandle(process)
+	var token windows.Token
+	if err := windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token); err != nil {
+		return errors.Is(err, windows.ERROR_ACCESS_DENIED)
+	}
+	defer token.Close()
+	return token.IsElevated() && !windowsOwnerAuthorizedTarget(pid, token)
+}
+
+// showContent makes a browser paint its page. A window that opened behind
+// another one believes to be covered and stays dark in front too, until its
+// place or its frame changes. Asking for the frame alone moves nothing.
+func showContent(hwnd uintptr) {
+	const noSize, noMove, noZOrder, noActivate, frameChanged, async = 0x1, 0x2, 0x4, 0x10, 0x20, 0x4000
+	goldenSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, noSize|noMove|noZOrder|noActivate|frameChanged|async)
+}
+
 func (winDesktop) ActivateScoped(ctx context.Context, target AppTarget, authorize func(Window) error) (Window, error) {
 	end, err := beginWindows(ctx)
 	if err != nil {
 		return Window{}, err
 	}
 	defer end()
+	if place := windowsShellPlace(target.App); place != "" {
+		return activateShell(ctx, place, authorize)
+	}
 	var list topWindowList
 	if ok, _, _ := enumWindows.Call(topWindowCallback, uintptr(unsafe.Pointer(&list))); ok == 0 || list.truncated {
 		return Window{}, ErrAppUnverifiable
@@ -167,9 +200,17 @@ func (winDesktop) ActivateScoped(ctx context.Context, target AppTarget, authoriz
 			}
 			ok, _, _ := setForeground.Call(w.hwnd)
 			dispatched = dispatched || ok != 0
-			deadline := time.Now().Add(400 * time.Millisecond)
+			// A window comes to the front within a few frames or not at all:
+			// Windows refuses a background process. Go on to the next way soon,
+			// the last one below waits long enough for a slow application.
+			patience := 150 * time.Millisecond
+			if ok == 0 {
+				patience = 40 * time.Millisecond
+			}
+			deadline := time.Now().Add(patience)
 			for time.Now().Before(deadline) {
 				if current, _, _ := foregroundWindow.Call(); current == w.hwnd {
+					showContent(w.hwnd)
 					window, err := check()
 					return window, uncertain(err)
 				}
@@ -179,7 +220,7 @@ func (winDesktop) ActivateScoped(ctx context.Context, target AppTarget, authoriz
 			}
 		}
 
-		// UI Automation SetFocus is a bounded final fallback. It receives the
+		// UI Automation SetFocus is a bounded fallback. It receives the
 		// already resolved HWND and exact app/window identity; it never searches
 		// for a different target. UIA unavailability preserves the ordinary
 		// ACTIVATION_DENIED result, while scope/authorization changes fail closed.
@@ -187,11 +228,34 @@ func (winDesktop) ActivateScoped(ctx context.Context, target AppTarget, authoriz
 		if err != nil {
 			return Window{}, uncertain(err)
 		}
-		if err = focusWindowsUIA(ctx, w.hwnd, current, authorize); err == nil {
-			dispatched = true
-			deadline := time.Now().Add(400 * time.Millisecond)
-			for time.Now().Before(deadline) {
+		patience := time.Duration(0)
+		if !elevatedInFront() { // then it only costs two seconds
+			if err = focusWindowsUIA(ctx, w.hwnd, current, authorize); err == nil {
+				dispatched, patience = true, 900*time.Millisecond
+			} else if !errors.Is(err, ErrUnavailable) {
+				return Window{}, uncertain(err)
+			}
+		}
+		for _, last := range []bool{false, true} {
+			if last {
+				// Windows takes the front from an elevated program, like a tool for
+				// remote support, for a window that is restored. Some programs
+				// go to the tray instead, so all other ways come first.
+				if _, err := check(); err != nil {
+					return Window{}, uncertain(err)
+				}
+				showWindow.Call(w.hwnd, 6) // SW_MINIMIZE
+				dispatched = true
+				if err := wait(ctx, 60*time.Millisecond); err != nil {
+					showWindow.Call(w.hwnd, 9)
+					return Window{}, uncertain(err)
+				}
+				showWindow.Call(w.hwnd, 9) // SW_RESTORE
+				patience = 900 * time.Millisecond
+			}
+			for deadline := time.Now().Add(patience); time.Now().Before(deadline); {
 				if foreground, _, _ := foregroundWindow.Call(); foreground == w.hwnd {
+					showContent(w.hwnd)
 					window, checkErr := check()
 					return window, uncertain(checkErr)
 				}
@@ -199,8 +263,6 @@ func (winDesktop) ActivateScoped(ctx context.Context, target AppTarget, authoriz
 					return Window{}, uncertain(waitErr)
 				}
 			}
-		} else if !errors.Is(err, ErrUnavailable) {
-			return Window{}, uncertain(err)
 		}
 		return Window{}, uncertain(ErrActivationDenied)
 	}
@@ -342,13 +404,21 @@ const maxStartAppsJSON = 512 << 10
 // the final resolver fallback. The script is fixed: caller text is never
 // interpolated into a command. Matching and validation happen in Go.
 func startAppsAUMIDLookup(ctx context.Context, app string) (string, error) {
+	raw, err := readStartApps(ctx)
+	if err != nil {
+		return "", err
+	}
+	return parseStartAppsAUMID(app, raw)
+}
+
+func readStartApps(ctx context.Context) ([]byte, error) {
 	root := strings.TrimSpace(os.Getenv("SystemRoot"))
 	if root == "" {
-		return "", ErrUnavailable
+		return nil, ErrUnavailable
 	}
 	powershell := filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 	if info, err := os.Stat(powershell); err != nil || info.IsDir() {
-		return "", ErrUnavailable
+		return nil, ErrUnavailable
 	}
 	probe, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
@@ -358,20 +428,20 @@ func startAppsAUMIDLookup(ctx context.Context, app string) (string, error) {
 	cmd.Stderr = io.Discard
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", ErrUnavailable
+		return nil, ErrUnavailable
 	}
 	if err = cmd.Start(); err != nil {
-		return "", ErrUnavailable
+		return nil, ErrUnavailable
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(stdout, maxStartAppsJSON+1))
 	waitErr := cmd.Wait()
 	if probe.Err() != nil {
-		return "", ErrUnavailable
+		return nil, ErrUnavailable
 	}
 	if readErr != nil || waitErr != nil || len(raw) > maxStartAppsJSON {
-		return "", ErrAppUnverifiable
+		return nil, ErrAppUnverifiable
 	}
-	return parseStartAppsAUMID(app, raw)
+	return raw, nil
 }
 
 func shellOpenInstalledItem(value string, aumid bool) error {
@@ -381,9 +451,23 @@ func shellOpenInstalledItem(value string, aumid bool) error {
 		}
 		value = `shell:AppsFolder\` + value
 	}
+	return shellOpenIn(value, "")
+}
+
+// shellOpenIn starts it in a folder, or in that of the Agent.
+func shellOpenIn(value, folder string) error {
 	verb, _ := windows.UTF16PtrFromString("open")
-	file, _ := windows.UTF16PtrFromString(value)
-	r, _, _ := shellExecute.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(file)), 0, 0, 1)
+	file, err := windows.UTF16PtrFromString(value)
+	if err != nil {
+		return ErrAppUnverifiable
+	}
+	var in *uint16
+	if folder != "" {
+		if in, err = windows.UTF16PtrFromString(folder); err != nil {
+			return ErrAppUnverifiable
+		}
+	}
+	r, _, _ := shellExecute.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(file)), 0, uintptr(unsafe.Pointer(in)), 1)
 	if r <= 32 {
 		return errors.New("ShellExecute failed to open the installed application")
 	}
@@ -415,7 +499,7 @@ func (winDesktop) OpenApp(ctx context.Context, app string) error {
 // resolved from App Paths or, failing that, from the target of a Start Menu
 // shortcut. The executable itself is started — never the shortcut, its
 // arguments or a shell verb — so the scope identity checked before launch is
-// the identity its window carries. Packaged app IDs stay unsupported here.
+// the identity its window carries. Packaged apps go through OpenPackaged.
 // An application that cannot be resolved is APP_NOT_FOUND, not a scope denial.
 func (winDesktop) OpenScoped(ctx context.Context, app string, allow func(string) bool) (string, error) {
 	if allow == nil {
@@ -440,10 +524,5 @@ func (winDesktop) OpenScoped(ctx context.Context, app string, allow func(string)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	cmd := exec.Command(target.path)
-	if err := cmd.Start(); err != nil {
-		return "", errors.New("the application could not be launched")
-	}
-	go func() { _ = cmd.Wait() }()
-	return id, nil
+	return id, startWindowsProgram(target.path)
 }

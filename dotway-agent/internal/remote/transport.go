@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -28,16 +29,24 @@ import (
 const maxConcurrentRemoteRequests = 16
 
 type session struct {
-	done                <-chan struct{}
-	runner              *Runner
-	conn                *websocket.Conn
-	write               sync.Mutex
-	active              sync.Mutex
-	jobs                map[string]context.CancelFunc
-	requestSlots        chan struct{}
-	fileTransfers       tools.FileTransfers
-	stopSession         context.CancelFunc
-	disconnectRequested atomic.Bool
+	language                  badgeLanguage
+	done                      <-chan struct{}
+	runner                    *Runner
+	conn                      *websocket.Conn
+	write                     sync.Mutex
+	active                    sync.Mutex
+	jobs                      map[string]context.CancelFunc
+	requestSlots              chan struct{}
+	fileTransfers             tools.FileTransfers
+	stopSession               context.CancelFunc
+	disconnectRequested       atomic.Bool
+	routeReady                atomic.Bool
+	lastResult                atomic.Int64 // Unix nanoseconds
+	routeAckRequired          bool
+	computerUseStateSupported bool
+	protocol                  string
+	attemptID                 string
+	origin                    string
 }
 
 type lifecycleAuditFunc func(event, outcome string, details map[string]any)
@@ -78,6 +87,12 @@ func (r *Runner) finishStopped(err error) error {
 }
 
 func (r *Runner) Run(ctx context.Context) error {
+	if r.e2eeTransfers != nil {
+		defer r.e2eeTransfers.Close()
+		if err := r.e2eeTransfers.Recover(filepath.Join(r.config.StateDir, "e2ee-staging")); err != nil {
+			r.config.Logger.Printf("state=starting device=%s error=%v", r.identity.DeviceID, err)
+		}
+	}
 	backoff := time.Second
 	for {
 		connected, err := r.connectOnceState(ctx)
@@ -139,17 +154,25 @@ func (r *Runner) connectOnceState(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	connected, err := r.connectOnceProtocol(ctx, manifest, CapabilityProtocol)
+	if connected, err := r.connectDirect(ctx, manifest); connected || ctx.Err() != nil {
+		return connected, err
+	}
+	connected, err := r.connectOnceProtocol(ctx, manifest, CapabilityProtocol, r.config.ServerURL)
 	if errors.Is(err, errCapabilityProtocolFallback) {
 		r.config.Logger.Printf("state=protocol_fallback preferred=%s fallback=%s", CapabilityProtocol, LegacyCapabilityProtocol)
-		return r.connectOnceProtocol(ctx, manifest, LegacyCapabilityProtocol)
+		return r.connectOnceProtocol(ctx, manifest, LegacyCapabilityProtocol, r.config.ServerURL)
 	}
 	return connected, err
 }
 
-func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Manifest, protocol string) (bool, error) {
+func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Manifest, protocol, origin string) (bool, error) {
+	attemptID, err := randomNonce()
+	if err != nil {
+		return false, err
+	}
 	_ = r.writeLifecycle("connecting", map[string]any{
-		"device_id": r.identity.DeviceID, "gateway": r.config.ServerURL, "capability_protocol": protocol,
+		"device_id": r.identity.DeviceID, "gateway": origin, "capability_protocol": protocol,
+		"connection_attempt_id": attemptID,
 	})
 	ts := timestamp()
 	nonce, err := randomNonce()
@@ -160,7 +183,7 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 	if err != nil {
 		return false, err
 	}
-	endpoint, err := agentWebSocketURL(r.config.ServerURL)
+	endpoint, err := agentWebSocketURL(origin)
 	if err != nil {
 		return false, err
 	}
@@ -174,6 +197,10 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 	headers.Set("X-DOTB-Capability-Digest", manifest.Digest)
 	headers.Set("X-DOTB-Capability-Count", fmt.Sprintf("%d", manifest.Count))
 	headers.Set("X-DOTB-Capability-Protocol", protocol)
+	headers.Set("X-DOTB-Connection-Attempt", attemptID)
+	if protocol == CapabilityProtocol {
+		headers.Set("X-DOTB-Features", strings.Join([]string{TaskContextFeature, BadgeLocaleFeature, RouteReadyFeature, ComputerUseStateFeature}, ","))
+	}
 	headers.Set("X-DOTB-OS", runtime.GOOS)
 	headers.Set("X-DOTB-Arch", runtime.GOARCH)
 
@@ -200,17 +227,40 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "Dotway Agent session ended")
 	conn.SetReadLimit(16 << 20)
+	routeAckRequired, stateSupported := false, false
+	if response != nil {
+		for _, feature := range strings.Split(response.Header.Get("X-DOTB-Gateway-Features"), ",") {
+			switch strings.TrimSpace(feature) {
+			case RouteReadyFeature:
+				routeAckRequired = true
+			case ComputerUseStateFeature:
+				stateSupported = true
+			}
+		}
+	}
 	sessionCtx, stop := context.WithCancel(ctx)
 	s := &session{
 		done: sessionCtx.Done(), runner: r, conn: conn, jobs: map[string]context.CancelFunc{},
 		requestSlots: make(chan struct{}, maxConcurrentRemoteRequests), stopSession: stop,
+		protocol: protocol, routeAckRequired: routeAckRequired, attemptID: attemptID, origin: origin,
+		computerUseStateSupported: stateSupported,
 	}
-	_ = r.writeLifecycle("ready", map[string]any{
-		"device_id": r.identity.DeviceID, "gateway": r.config.ServerURL,
+	s.initBadgeLanguage()
+	lifecycleState := "ready"
+	lifecycleReason := "legacy_transport_authenticated"
+	if routeAckRequired {
+		lifecycleState = "initializing_tools"
+		lifecycleReason = "awaiting_routed_tools_proof"
+	} else {
+		s.routeReady.Store(true)
+	}
+	_ = r.writeLifecycle(lifecycleState, map[string]any{
+		"device_id": r.identity.DeviceID, "gateway": origin,
 		"agent_version": r.config.AgentVersion, "runtime_version": r.config.RuntimeVersion,
 		"capability_digest": manifest.Digest, "capability_count": manifest.Count, "capability_protocol": protocol,
+		"reason": lifecycleReason, "connection_attempt_id": attemptID,
 	})
-	r.config.Logger.Printf("state=ready device=%s tools=%d", r.identity.DeviceID, manifest.Count)
+	r.config.Logger.Printf("state=%s device=%s tools=%d reason=%s", lifecycleState, r.identity.DeviceID, manifest.Count, lifecycleReason)
 
 	defer stop()
 	defer s.fileTransfers.Close()
@@ -218,11 +268,27 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 	go func() {
 		heartbeatErr <- s.heartbeatLoop(sessionCtx, manifest, protocol)
 	}()
+	silent := make(chan error, 1)
+	go func() {
+		every, patience := livenessEvery, livenessPatience
+		if r.liveness > 0 {
+			every, patience = r.liveness, r.liveness
+		}
+		if err := s.watchGateway(sessionCtx, every, patience); errors.Is(err, errGatewaySilent) {
+			silent <- err
+			stop()
+		}
+	}()
 	readErr := s.readLoop(sessionCtx)
 	stop()
 	s.cancelAll()
 	if s.disconnectRequested.Load() {
 		return true, errRemoteDisconnectRequested
+	}
+	select {
+	case err = <-silent:
+		return true, err
+	default:
 	}
 	select {
 	case err = <-heartbeatErr:
@@ -276,8 +342,12 @@ func (s *session) heartbeatLoop(ctx context.Context, manifest contracts.Manifest
 		if s.runner.config.Release != nil {
 			report = s.runner.config.Release()
 		}
+		stage := "initializing_tools"
+		if s.routeReady.Load() {
+			stage = "ready"
+		}
 		return s.send(ctx, Frame{
-			Type: "heartbeat", Stage: "ready",
+			Type: "heartbeat", Stage: stage, CorrelationID: s.attemptID,
 			AgentVersion: s.runner.config.AgentVersion, RuntimeVersion: s.runner.config.RuntimeVersion,
 			DesktopVersion: report.DesktopVersion, BuildInfo: report.BuildInfo,
 			CapabilityDigest: manifest.Digest, CapabilityCount: manifest.Count,
@@ -286,11 +356,14 @@ func (s *session) heartbeatLoop(ctx context.Context, manifest contracts.Manifest
 	}
 	lastStateRevision := int64(0)
 	sendComputerUseState := func(force bool) error {
-		if s.runner.config.ComputerUseState == nil {
+		// An older Gateway closes the connection on this frame, for example
+		// after a rollback. The local state still applies and is sent later.
+		if s.runner.config.ComputerUseState == nil || !s.computerUseStateSupported {
 			return nil
 		}
 		state, ok, err := s.runner.config.ComputerUseState()
-		if err != nil || !ok || state.Revision <= 0 {
+		// "portal" is the Gateway's own setting, mirrored here.
+		if err != nil || !ok || state.Revision <= 0 || state.Source == "portal" {
 			return err
 		}
 		if !force && state.Revision == lastStateRevision {
@@ -329,7 +402,38 @@ func (s *session) heartbeatLoop(ctx context.Context, manifest contracts.Manifest
 	}
 }
 
+func (s *session) markRouteReady() error {
+	if !s.routeAckRequired {
+		return errors.New("Dotway Gateway sent route readiness without negotiating it")
+	}
+	if !s.routeReady.CompareAndSwap(false, true) {
+		return nil
+	}
+	manifest, err := contracts.ComputeManifest(s.runner.registry.Tools())
+	if err != nil {
+		s.routeReady.Store(false)
+		return err
+	}
+	err = s.runner.writeLifecycle("ready", map[string]any{
+		"device_id": s.runner.identity.DeviceID, "gateway": s.origin,
+		"agent_version": s.runner.config.AgentVersion, "runtime_version": s.runner.config.RuntimeVersion,
+		"capability_digest": manifest.Digest, "capability_count": manifest.Count, "capability_protocol": s.protocol,
+		"reason": "routed_tools_verified", "connection_attempt_id": s.attemptID,
+	})
+	if err != nil {
+		s.routeReady.Store(false)
+		return err
+	}
+	s.runner.config.Logger.Printf("state=ready device=%s tools=%d reason=routed_tools_verified", s.runner.identity.DeviceID, manifest.Count)
+	return nil
+}
+
 func (s *session) readLoop(ctx context.Context) error {
+	defer func() {
+		if s.runner.config.RetireTaskContext != nil {
+			s.runner.config.RetireTaskContext("agent_session_disconnected")
+		}
+	}()
 	for {
 		var frame Frame
 		if err := wsjson.Read(ctx, s.conn, &frame); err != nil {
@@ -354,6 +458,15 @@ func (s *session) readLoop(ctx context.Context) error {
 				return errors.New("Dotway Gateway sent an invalid cancellation ID")
 			}
 			s.cancel(frame.ID)
+		case "badge_locale":
+			s.applyBadgeLanguage(frame.BadgeLocale)
+		case "route_ready":
+			if !s.routeAckRequired || frame.Stage != "ready" || frame.CorrelationID != s.attemptID {
+				return errors.New("Dotway Gateway sent an invalid route readiness ACK")
+			}
+			if err := s.markRouteReady(); err != nil {
+				return err
+			}
 		case "computer_use_state":
 			if frame.ComputerUseState == nil || s.runner.config.ApplyComputerUseState == nil {
 				return errors.New("Dotway Gateway sent an invalid Computer Use state")
@@ -427,10 +540,21 @@ func (s *session) handleRequest(parent context.Context, frame Frame) {
 		response = s.invokeWithReceipt(ctx, frame)
 	case frame.Method == http.MethodPost && frame.Endpoint == "receipt":
 		response = s.lookupMutationReceipt(ctx, frame)
+	case frame.Method == http.MethodPost && frame.Endpoint == "task-context":
+		response = s.applyTaskContext(ctx, frame)
 	case frame.Method == http.MethodPost && frame.Endpoint == "file-transfer" &&
 		frame.BoundDevice == s.runner.identity.DeviceID && frameHasGrant(frame, "file_transfer"):
 		var err error
-		response, err = s.fileTransfers.Handle(ctx, frame.Actor, frame.JobID, frame.Payload)
+		op, _ := frame.Payload["op"].(string)
+		if strings.HasSuffix(op, "_e2ee") {
+			if s.runner.e2eeTransfers == nil {
+				err = errors.New("E2EE transfer runtime unavailable")
+			} else {
+				response, err = s.runner.e2eeTransfers.Handle(ctx, frame.Actor, frame.JobID, frame.Payload)
+			}
+		} else {
+			response, err = s.fileTransfers.Handle(ctx, frame.Actor, frame.JobID, frame.Payload)
+		}
 		if err != nil {
 			response = transferFailureResponse(frame.Payload, err)
 		}
@@ -442,6 +566,63 @@ func (s *session) handleRequest(parent context.Context, frame Frame) {
 	s.completePostResponse(action, sendErr)
 }
 
+type taskContextWireRequest struct {
+	Operation    string `json:"operation"`
+	TaskID       string `json:"task_id"`
+	Revision     uint64 `json:"revision"`
+	DisplayTitle string `json:"display_title,omitempty"`
+}
+
+func taskContextFailure(err error) map[string]any {
+	code := "TASK_CONTEXT_FAILED"
+	switch {
+	case errors.Is(err, tools.ErrTaskContextInvalid):
+		code = "TASK_CONTEXT_INVALID"
+	case errors.Is(err, tools.ErrTaskContextStale):
+		code = "TASK_CONTEXT_STALE"
+	case errors.Is(err, tools.ErrTaskContextConflict):
+		code = "TASK_CONTEXT_CONFLICT"
+	case errors.Is(err, tools.ErrTaskContextLeaseFenced):
+		code = "TASK_CONTEXT_LEASE_FENCED"
+	}
+	return toolError(code, cleanToolError(err))
+}
+
+func (s *session) applyTaskContext(ctx context.Context, frame Frame) map[string]any {
+	if s.runner.config.ApplyTaskContext == nil {
+		return toolError("TASK_CONTEXT_UNSUPPORTED", "task_context_v1 is not enabled by this Agent")
+	}
+	raw, err := json.Marshal(frame.Payload)
+	if err != nil {
+		return toolError("TASK_CONTEXT_INVALID", "task context payload is invalid")
+	}
+	var request taskContextWireRequest
+	if err = json.Unmarshal(raw, &request); err != nil {
+		return toolError("TASK_CONTEXT_INVALID", "task context payload is invalid")
+	}
+	actor := cleanMeta(frame.Actor, 250)
+	sessionID := cleanMeta(frame.ConnectorSessionID, 64)
+	if actor == "" || sessionID == "" {
+		return toolError("TASK_CONTEXT_INVALID", "task context requires an authenticated actor and MCP session")
+	}
+	ack, err := s.runner.config.ApplyTaskContext(ctx, TaskContextUpdate{
+		Actor: actor, SessionID: sessionID, DeviceID: s.runner.identity.DeviceID,
+		Operation: request.Operation, TaskID: request.TaskID, Revision: request.Revision, DisplayTitle: request.DisplayTitle,
+	})
+	if err != nil {
+		return taskContextFailure(err)
+	}
+	state := map[string]any{
+		"task_id": ack.TaskID, "revision": ack.Revision, "rendered": ack.Rendered,
+		"lease_epoch": ack.LeaseEpoch, "status": ack.Status,
+	}
+	encoded, _ := json.Marshal(state)
+	return map[string]any{
+		"content":           []any{map[string]any{"type": "text", "text": string(encoded)}},
+		"structuredContent": state,
+	}
+}
+
 func (s *session) invoke(ctx context.Context, frame Frame) map[string]any {
 	name, _ := frame.Payload["name"].(string)
 	if name == "" {
@@ -449,13 +630,16 @@ func (s *session) invoke(ctx context.Context, frame Frame) map[string]any {
 	}
 	args, _ := frame.Payload["arguments"].(map[string]any)
 	ctx = engine.WithExecutionMeta(ctx, engine.ExecutionMeta{
-		CorrelationID:  cleanMeta(frame.CorrelationID, 128),
-		JobID:          cleanMeta(frame.JobID, 64),
-		Actor:          cleanMeta(frame.Actor, 250),
-		DeviceID:       s.runner.identity.DeviceID,
-		IdempotencyKey: cleanMeta(frame.IdempotencyKey, 256),
-		ComputerUse:    frameHasGrant(frame, GrantComputerUse),
-		SessionDone:    s.done,
+		CorrelationID:   cleanMeta(frame.CorrelationID, 128),
+		JobID:           cleanMeta(frame.JobID, 64),
+		Actor:           cleanMeta(frame.Actor, 250),
+		DeviceID:        s.runner.identity.DeviceID,
+		SessionID:       cleanMeta(frame.ConnectorSessionID, 64),
+		IdempotencyKey:  cleanMeta(frame.IdempotencyKey, 256),
+		TaskTitle:       cleanMeta(frame.TaskTitle, 256),
+		ComputerUse:     frameHasGrant(frame, GrantComputerUse),
+		BadgeVietnamese: &s.language.vietnamese,
+		SessionDone:     s.done,
 	})
 	result, err := s.runner.registry.Call(ctx, name, args)
 	if err != nil {
@@ -511,7 +695,9 @@ func (s *session) sendResult(ctx context.Context, id string, response map[string
 	if raw, err := json.Marshal(response); err == nil && len(raw) > 256<<10 {
 		writeTimeout = 30 * time.Second
 	}
-	return s.sendWithWriteTimeout(ctx, writeTimeout, Frame{Type: "result", ID: id, Response: response})
+	err := s.sendWithWriteTimeout(ctx, writeTimeout, Frame{Type: "result", ID: id, Response: response})
+	s.lastResult.Store(time.Now().UnixNano())
+	return err
 }
 
 func (s *session) completePostResponse(action engine.PostResponseAction, sendErr error) {

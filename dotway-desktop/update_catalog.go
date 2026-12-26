@@ -16,6 +16,7 @@ import (
 
 const releaseListURL = "https://api.github.com/repos/trydotway/dotway/releases?per_page=30"
 const releasePageURL = "https://github.com/trydotway/dotway/releases"
+const storeManagedUpdateMessage = "Updates are managed by Microsoft Store."
 
 type UpdateStatus struct {
 	CurrentVersion string `json:"currentVersion"`
@@ -129,10 +130,15 @@ func chooseUpdate(current, channel, osName, arch string, releases []githubReleas
 }
 
 func fetchUpdate(ctx context.Context, current, channel string) (UpdateStatus, error) {
-	status := UpdateStatus{CurrentVersion: current, Channel: channel, ReleaseURL: releasePageURL}
+	status := UpdateStatus{CurrentVersion: current, Channel: channel}
 	if channel != "stable" && channel != "rc" {
 		return status, errors.New("invalid update channel")
 	}
+	if microsoftStoreEdition {
+		status.Error = storeManagedUpdateMessage
+		return status, nil
+	}
+	status.ReleaseURL = releasePageURL
 	if _, ok := parseReleaseVersion(current); !ok {
 		status.Error = "Development build: automatic release comparison unavailable."
 		return status, nil

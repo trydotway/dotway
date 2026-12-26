@@ -831,3 +831,155 @@ func TestCapabilityProtocol014FallsBackTo0131(t *testing.T) {
 		t.Fatalf("fallback reused signed nonce: %v", nonces)
 	}
 }
+
+func TestT009TransportWaitsForGatewayRouteReadyAck(t *testing.T) {
+	stateDir := t.TempDir()
+	identity, err := LoadOrCreateIdentity(stateDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry, err := engine.NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = registry.Register("read_file", func(context.Context, map[string]any) (any, error) {
+		return map[string]any{"content": []any{}}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	heartbeatCh := make(chan Frame, 1)
+	sendRouteReady := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attemptID := r.Header.Get("X-DOTB-Connection-Attempt")
+		if len(attemptID) != 32 {
+			t.Errorf("connection attempt correlation=%q", attemptID)
+		}
+		w.Header().Set("X-DOTB-Gateway-Features", RouteReadyFeature)
+		conn, acceptErr := websocket.Accept(w, r, nil)
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "fixture complete")
+		var heartbeat Frame
+		if readErr := wsjson.Read(r.Context(), conn, &heartbeat); readErr != nil {
+			return
+		}
+		if heartbeat.CorrelationID != attemptID {
+			t.Errorf("heartbeat correlation=%q want %q", heartbeat.CorrelationID, attemptID)
+		}
+		heartbeatCh <- heartbeat
+		<-sendRouteReady
+		_ = wsjson.Write(r.Context(), conn, Frame{Type: "route_ready", Stage: "ready", CorrelationID: attemptID})
+		// Keep reading as the Gateway does. A peer that never reads leaves the
+		// closing Agent waiting for the end of the close handshake.
+		_, _, _ = conn.Read(r.Context())
+	}))
+	defer server.Close()
+
+	runner, err := NewRunner(Config{
+		ServerURL: server.URL, StateDir: stateDir, Heartbeat: time.Minute,
+		AgentVersion: "test", RuntimeVersion: "test-runtime",
+	}, identity, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runner.ConnectOnce(ctx) }()
+
+	select {
+	case heartbeat := <-heartbeatCh:
+		if heartbeat.Stage != "initializing_tools" {
+			t.Fatalf("first heartbeat stage=%q, want initializing_tools before routed tools proof", heartbeat.Stage)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Agent did not authenticate and send its first heartbeat")
+	}
+	lifecycle, err := ReadLifecycle(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lifecycle.State != "initializing_tools" {
+		t.Fatalf("lifecycle=%q before route ACK, want initializing_tools", lifecycle.State)
+	}
+
+	close(sendRouteReady)
+	deadline := time.Now().Add(time.Second)
+	for {
+		lifecycle, err = ReadLifecycle(stateDir)
+		if err == nil && lifecycle.State == "ready" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("lifecycle did not become ready after route ACK: state=%q err=%v", lifecycle.State, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Agent fixture did not stop")
+	}
+}
+
+func TestT009LegacyGatewayWithoutRouteAckKeepsCompatibleReady(t *testing.T) {
+	stateDir := t.TempDir()
+	identity, err := LoadOrCreateIdentity(stateDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry, err := engine.NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = registry.Register("read_file", func(context.Context, map[string]any) (any, error) {
+		return map[string]any{"content": []any{}}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	heartbeatCh := make(chan Frame, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("X-DOTB-Features"), RouteReadyFeature) {
+			t.Error("new Agent did not advertise route_ready_v1")
+		}
+		conn, acceptErr := websocket.Accept(w, r, nil)
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "legacy fixture complete")
+		var heartbeat Frame
+		if readErr := wsjson.Read(r.Context(), conn, &heartbeat); readErr == nil {
+			heartbeatCh <- heartbeat
+		}
+	}))
+	defer server.Close()
+
+	runner, err := NewRunner(Config{
+		ServerURL: server.URL, StateDir: stateDir, Heartbeat: time.Minute,
+		AgentVersion: "test", RuntimeVersion: "test-runtime",
+	}, identity, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runner.ConnectOnce(ctx) }()
+	select {
+	case heartbeat := <-heartbeatCh:
+		if heartbeat.Stage != "ready" {
+			t.Fatalf("legacy Gateway first heartbeat=%q, want ready compatibility mode", heartbeat.Stage)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("legacy Gateway fixture did not receive heartbeat")
+	}
+	lifecycle, err := ReadLifecycle(stateDir)
+	if err != nil || lifecycle.State != "ready" {
+		t.Fatalf("legacy Gateway lifecycle=%q err=%v, want ready", lifecycle.State, err)
+	}
+	cancel()
+	<-done
+}

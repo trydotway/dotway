@@ -78,6 +78,26 @@ func TestMSIPlan(t *testing.T) {
 		}
 	}
 }
+func TestMSIPlanMovesTheAgentPathOfEarlyBuilds(t *testing.T) {
+	paths, old := msiFixture()
+	want := filepath.Join(paths.machine, "dotway-agent.exe")
+	desktop := old.desktop
+	for _, agent := range []string{filepath.Join(paths.programs, "dotway-prod", "dotway-agent.exe"), want} {
+		old.desktop = desktop + " --agent " + windows.EscapeArg(agent)
+		next, err := paths.plan(old)
+		if err != nil {
+			t.Fatal(agent, err)
+		}
+		args, err := windows.DecomposeCommandLine(next.desktop)
+		if err != nil || args[0] != filepath.Join(paths.machine, "dotway.exe") || args[len(args)-2] != "--agent" || args[len(args)-1] != want {
+			t.Fatal(args, err)
+		}
+		if again, err := paths.plan(next); err != nil || again != next {
+			t.Fatal("repair is not idempotent", err)
+		}
+	}
+}
+
 func TestMSIRegistryRollback(t *testing.T) {
 	p, old := msiFixture()
 	next, err := p.plan(old)

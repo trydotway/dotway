@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
@@ -197,6 +198,13 @@ func run(action, local string) error {
 			if _, err := readInstall(dir, false); err != nil {
 				return err
 			}
+		}
+		if hasCurrent {
+			// The background Agent of the App goes too, unless the "dotway"
+			// command is installed as well. It never blocks the removal.
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_ = exec.CommandContext(ctx, filepath.Join(target, "dotway-agent.exe"), "__app-removed").Run()
+			cancel()
 		}
 		for _, dir := range previous {
 			if err := os.RemoveAll(dir); err != nil {

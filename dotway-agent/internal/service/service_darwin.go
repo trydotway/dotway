@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const launchdLabel = "dev.dotway.agent"
@@ -55,13 +56,15 @@ func renderLaunchd(c Config) []byte {
 
 func launchctl(args ...string) error {
 	command := exec.Command("launchctl", args...)
-	command.Stdout, command.Stderr = os.Stdout, os.Stderr
+	command.Stdout, command.Stderr = Output, Errors
 	return command.Run()
 }
 
 func runManaged(run func(context.Context) error) error { return run(context.Background()) }
 
 func preflightInstall() error { return nil }
+
+func available() error { return nil }
 
 func install(c Config) error {
 	path, err := launchdPath()
@@ -75,8 +78,15 @@ func install(c Config) error {
 		return err
 	}
 	_ = launchctl("bootout", launchdDomain(), path)
-	if err = launchctl("bootstrap", launchdDomain(), path); err != nil {
-		return err
+	// launchd removes the former job in the background and refuses a new one
+	// with the same label until it is gone.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(250 * time.Millisecond) {
+		if err = launchctl("bootstrap", launchdDomain(), path); err == nil || launchdLoaded() {
+			break
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
 	}
 	return launchctl("enable", launchdDomain()+"/"+launchdLabel)
 }

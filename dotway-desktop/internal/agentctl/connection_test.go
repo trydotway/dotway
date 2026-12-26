@@ -68,40 +68,66 @@ func (f *fakeConnectionBackend) update(action string, ctx context.Context, chang
 	return nil
 }
 
-func (f *fakeConnectionBackend) Start(ctx context.Context) error {
-	return f.update("start", ctx, func() {
-		wanted := true
-		f.status.ConnectionWanted = &wanted
-		f.status.Service.Running = true
-		f.status.Lifecycle.State = "ready"
-	})
+func (f *fakeConnectionBackend) snapshot() Status {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.status
 }
 
-func (f *fakeConnectionBackend) RepairBackground(ctx context.Context) error {
-	return f.update("install", ctx, func() {
+// Up plays the core: sign in, install or start, wait until routed.
+func (f *fakeConnectionBackend) Up(ctx context.Context, signingIn func(bool)) (bool, error) {
+	f.mu.Lock()
+	f.counts["up"]++
+	f.mu.Unlock()
+	signedIn := false
+	if f.snapshot().NeedsEnrollment() {
+		signingIn(true)
+		err := f.update("enroll", ctx, func() {
+			if ctx.Err() == nil {
+				f.status.Enrolled = true
+				f.status.Lifecycle.State = "enrolled_offline"
+			}
+		})
+		signingIn(false)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			return false, err
+		}
+		signedIn = true
+	}
+	running := func() {
 		wanted := true
 		f.status.ConnectionWanted = &wanted
-		f.status.Service.Installed = true
-		f.status.Service.Enabled = true
-		f.status.Service.Running = true
+		f.status.Service.Installed, f.status.Service.Enabled, f.status.Service.Running = true, true, true
+		f.status.ManagedBy = "cli"
 		f.status.Lifecycle.State = "ready"
-	})
+	}
+	var err error
+	switch now := f.snapshot(); {
+	case !now.Service.Installed || !now.Service.Enabled || now.ManagedBy == "app":
+		err = f.update("install", ctx, running)
+	case !now.Service.Running:
+		err = f.update("start", ctx, running)
+	}
+	for err == nil && !f.snapshot().Connected() {
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	return signedIn, err
 }
 
-func (f *fakeConnectionBackend) Disconnect(ctx context.Context) error {
+func (f *fakeConnectionBackend) Down(ctx context.Context) error {
 	return f.update("stop", ctx, func() {
 		wanted := false
 		f.status.ConnectionWanted = &wanted
 		f.status.Service.Running = false
 		f.status.AgentRunning = false
 		f.status.Lifecycle.State = "stopped"
-	})
-}
-
-func (f *fakeConnectionBackend) Enroll(ctx context.Context, _ func(string) error) error {
-	return f.update("enroll", ctx, func() {
-		f.status.Enrolled = true
-		f.status.Lifecycle.State = "enrolled_offline"
 	})
 }
 
@@ -149,7 +175,7 @@ func checkConnection(t *testing.T, f *fakeConnectionBackend, running bool) {
 
 func TestConnectionFreshOpenDoesNotStartAgent(t *testing.T) {
 	f := connectionFixture(false, false, false)
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	if m.State().Pending || f.status.SwitchOn() || len(f.counts) != 0 {
 		t.Fatal("opening desktop started an action")
 	}
@@ -157,7 +183,7 @@ func TestConnectionFreshOpenDoesNotStartAgent(t *testing.T) {
 
 func TestConnectionApprovalAutomaticallyStarts(t *testing.T) {
 	f := connectionFixture(false, false, false)
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	m.Request(true)
 	waitSettled(t, m)
 	checkConnection(t, f, true)
@@ -168,7 +194,7 @@ func TestConnectionApprovalAutomaticallyStarts(t *testing.T) {
 
 func TestConnectionOnAndOffAreIdempotent(t *testing.T) {
 	f := connectionFixture(true, true, false)
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	m.Request(true)
 	waitSettled(t, m)
 	m.Request(true)
@@ -186,7 +212,7 @@ func TestConnectionOnAndOffAreIdempotent(t *testing.T) {
 func TestConnectionStaleReadyStartsStoppedAgent(t *testing.T) {
 	f := connectionFixture(true, true, false)
 	f.status.Lifecycle.State = "ready"
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	m.Request(true)
 	waitSettled(t, m)
 	checkConnection(t, f, true)
@@ -203,7 +229,7 @@ func TestConnectionOffCancelsEnrollmentAndLateApproval(t *testing.T) {
 		<-ctx.Done()
 		return nil // Simulate approval racing with cancellation.
 	}
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	m.Request(true)
 	waitSignal(t, entered)
 	if !m.State().Enrolling {
@@ -228,7 +254,7 @@ func TestConnectionOnThenOffDuringStart(t *testing.T) {
 		<-ctx.Done()
 		return nil // systemd may have accepted the start before CLI cancellation.
 	}
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	m.Request(true)
 	waitSignal(t, entered)
 	m.Request(false)
@@ -251,7 +277,7 @@ func TestConnectionOffThenOnFinishesStopFirst(t *testing.T) {
 			return nil
 		}
 	}
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	m.Request(false)
 	waitSignal(t, entered)
 	m.Request(true)
@@ -277,7 +303,7 @@ func TestConnectionRapidToggleLastIntentWins(t *testing.T) {
 				once.Do(func() { close(entered); <-release })
 				return nil
 			}
-			m := NewConnectionManager(f, nil, nil)
+			m := NewConnectionManager(f, nil)
 			m.Request(true)
 			waitSignal(t, entered)
 			for i := 0; i < 10; i++ {
@@ -302,7 +328,7 @@ func TestConnectionOffDuringInstallStopsLateService(t *testing.T) {
 		<-release
 		return nil
 	}
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	m.Request(true)
 	waitSignal(t, entered)
 	m.Request(false)
@@ -317,7 +343,7 @@ func TestConnectionOffDuringInstallStopsLateService(t *testing.T) {
 func TestConnectionOffDuringHandshake(t *testing.T) {
 	f := connectionFixture(true, true, true)
 	f.status.Lifecycle.State = "connecting"
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	m.Request(false)
 	waitSettled(t, m)
 	checkConnection(t, f, false)
@@ -336,7 +362,7 @@ func TestConnectionSlowProbeDoesNotBlockOffRequest(t *testing.T) {
 		}
 		return nil
 	}
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	m.Request(true)
 	waitSignal(t, entered)
 	m.Request(false)
@@ -347,7 +373,7 @@ func TestConnectionSlowProbeDoesNotBlockOffRequest(t *testing.T) {
 func TestConnectionStartFailureSettlesAndAllowsRetry(t *testing.T) {
 	f := connectionFixture(true, true, false)
 	f.hooks["start"] = func(context.Context) error { return errors.New("start denied") }
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	m.Request(true)
 	waitSettled(t, m)
 	if m.State().Failure == "" {
@@ -368,7 +394,7 @@ func TestConnectionLogoutCancelsLateEnrollment(t *testing.T) {
 	f := connectionFixture(false, false, false)
 	entered := make(chan struct{})
 	f.hooks["enroll"] = func(ctx context.Context) error { close(entered); <-ctx.Done(); return nil }
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	m.Request(true)
 	waitSignal(t, entered)
 	if err := m.Logout(t.Context()); err != nil {
@@ -385,7 +411,7 @@ func TestConnectionLogoutBarrierThenOnEnrollsAgain(t *testing.T) {
 	f := connectionFixture(true, true, true)
 	entered, release := make(chan struct{}), make(chan struct{})
 	f.hooks["logout"] = func(context.Context) error { close(entered); <-release; return nil }
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	done := make(chan error, 1)
 	go func() { done <- m.Logout(t.Context()) }()
 	waitSignal(t, entered)
@@ -403,7 +429,7 @@ func TestConnectionLogoutBarrierThenOnEnrollsAgain(t *testing.T) {
 
 func TestConnectionReopenPreservesOffIntent(t *testing.T) {
 	f := connectionFixture(true, true, false)
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	if m.State().Pending || f.status.SwitchOn() {
 		t.Fatal("reopen changed durable OFF")
 	}
@@ -439,7 +465,7 @@ func TestConnectionOnReenablesInstalledDisabledService(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := connectionFixture(true, true, running)
 			f.status.Service.Enabled = false
-			m := NewConnectionManager(f, nil, nil)
+			m := NewConnectionManager(f, nil)
 			m.Request(true)
 			waitSettled(t, m)
 			checkConnection(t, f, true)
@@ -470,7 +496,7 @@ func TestConnectionShutdownCancelsAndWaitsForPendingEnrollment(t *testing.T) {
 		close(exited)
 		return ctx.Err()
 	}
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	m.Request(true)
 	waitSignal(t, entered)
 	if err := m.Shutdown(t.Context()); err != nil {
@@ -499,7 +525,7 @@ func TestConnectionShutdownPreservesSettledIntentAndAgent(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			f := connectionFixture(true, true, running)
-			m := NewConnectionManager(f, nil, nil)
+			m := NewConnectionManager(f, nil)
 			m.Request(running)
 			waitSettled(t, m)
 			beforeCalls := len(f.order)
@@ -526,7 +552,7 @@ func TestConnectionShutdownFinishesAcceptedOff(t *testing.T) {
 			return nil
 		}
 	}
-	m := NewConnectionManager(f, nil, nil)
+	m := NewConnectionManager(f, nil)
 	m.Request(false)
 	waitSignal(t, entered)
 	done := make(chan error, 1)
@@ -538,5 +564,81 @@ func TestConnectionShutdownFinishesAcceptedOff(t *testing.T) {
 	checkConnection(t, f, false)
 	if *f.status.ConnectionWanted || f.counts["stop"] != 1 {
 		t.Fatalf("shutdown lost OFF intent: %+v calls=%v", f.status, f.counts)
+	}
+}
+
+func TestT009RunningAgentDoesNotSettleBeforeTruthfulReady(t *testing.T) {
+	f := connectionFixture(true, true, true)
+	f.mu.Lock()
+	f.status.Lifecycle.State = "initializing_tools"
+	f.mu.Unlock()
+	completed := make(chan ConnectionResult, 1)
+	m := NewConnectionManager(f, func(result ConnectionResult) { completed <- result })
+
+	started := time.Now()
+	m.Request(true)
+	select {
+	case result := <-completed:
+		t.Fatalf("connection settled before routed readiness: %+v after %s", result, time.Since(started))
+	case <-time.After(75 * time.Millisecond):
+	}
+
+	readyAt := time.Now()
+	f.mu.Lock()
+	f.status.Lifecycle.State = "ready"
+	f.mu.Unlock()
+	select {
+	case result := <-completed:
+		completedAt := time.Now()
+		if result.Err != nil {
+			t.Fatalf("truthful readiness returned error: %v", result.Err)
+		}
+		if elapsed := completedAt.Sub(readyAt); elapsed > 750*time.Millisecond {
+			t.Fatalf("worker propagated routed readiness too slowly: %s", elapsed)
+		}
+		t.Logf("T009 desktop timing request_to_ready_signal=%s ready_to_completion=%s total=%s", readyAt.Sub(started), completedAt.Sub(readyAt), completedAt.Sub(started))
+	case <-time.After(time.Second):
+		t.Fatal("connection did not settle after routed readiness")
+	}
+}
+
+// Spec 013: an Agent of an earlier App, or another version, goes to the core
+// even while it is connected; everything else stays untouched.
+func TestConnectionHandsAnOldAgentToTheCore(t *testing.T) {
+	inPlace := InPlace
+	t.Cleanup(func() { InPlace = inPlace })
+	InPlace = false
+	f := connectionFixture(true, true, true)
+	f.status.ManagedBy = "app"
+	m := NewConnectionManager(f, nil)
+	m.Request(true)
+	waitSettled(t, m)
+	checkConnection(t, f, true)
+	if f.counts["up"] != 1 || f.counts["install"] != 1 || f.status.ManagedBy != "cli" {
+		t.Fatalf("the App kept its own Agent: %+v %v", f.status, f.counts)
+	}
+	m.Request(true)
+	waitSettled(t, m)
+	if f.counts["up"] != 1 {
+		t.Fatalf("a connection that is as it should be was touched: %v", f.counts)
+	}
+
+	for name, tc := range map[string]struct {
+		status Status
+		want   bool
+	}{
+		"same version":        {Status{Version: "2.0.0-rc.14", ManagedBy: "cli", Lifecycle: Lifecycle{Details: map[string]any{"agent_version": "2.0.0-rc.14"}}}, false},
+		"other version":       {Status{Version: "2.0.0-rc.14", ManagedBy: "cli", Lifecycle: Lifecycle{Details: map[string]any{"agent_version": "2.0.0-rc.13"}}}, true},
+		"never reported":      {Status{Version: "2.0.0-rc.14", ManagedBy: "cli"}, false},
+		"nothing registered":  {Status{Version: "2.0.0-rc.14", ManagedBy: "none"}, false},
+		"older App, no field": {Status{}, false},
+	} {
+		if got := tc.status.NeedsCore(); got != tc.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+	InPlace = true
+	if (Status{ManagedBy: "app"}).NeedsCore() {
+		t.Error("an App that keeps its Agent inside asked for a move")
 	}
 }

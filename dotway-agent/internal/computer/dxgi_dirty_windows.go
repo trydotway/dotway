@@ -56,8 +56,10 @@ func (o *dxgiCOM) release() {
 	}
 }
 
-// Keep pointer arguments converted at the call site live and on the heap
-// across the variadic native COM call (including callbacks and stack growth).
+// call invokes one COM method. Callers convert pointers to Go variables inside
+// the argument list; uintptrescapes keeps those variables on the heap and
+// alive for the call. Without it a stack move during the call leaves the
+// native side writing through a stale address.
 //
 //go:uintptrescapes
 func (o *dxgiCOM) call(method int, args ...uintptr) uintptr {
@@ -78,6 +80,15 @@ func (o *dxgiCOM) query(iid *windows.GUID) (*dxgiCOM, error) {
 		return nil, dxgiError("QueryInterface", status)
 	}
 	return out, nil
+}
+
+func (o *dxgiCOM) acquireNextFrame(timeout uint32, info *dxgiFrameInfo, resource **dxgiCOM) uintptr {
+	return o.call(
+		dxgiDupAcquireNextFrame,
+		uintptr(timeout),
+		uintptr(unsafe.Pointer(info)),
+		uintptr(unsafe.Pointer(resource)),
+	)
 }
 
 func dxgiFailed(status uintptr) bool { return int32(status) < 0 }
@@ -364,12 +375,7 @@ func (w *dxgiDamageWatch) Wait(ctx context.Context, wait time.Duration) (bool, e
 	}
 	var info dxgiFrameInfo
 	var resource *dxgiCOM
-	status := w.duplication.call(
-		dxgiDupAcquireNextFrame,
-		uintptr(timeout),
-		uintptr(unsafe.Pointer(&info)),
-		uintptr(unsafe.Pointer(&resource)),
-	)
+	status := w.duplication.acquireNextFrame(timeout, &info, &resource)
 	if dxgiStatus(status, dxgiErrorWaitTimeout) {
 		return false, nil
 	}

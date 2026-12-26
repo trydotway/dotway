@@ -199,7 +199,7 @@ func (q *quartzAPI) checkCapture() error {
 	if screenCaptureKitAvailable() {
 		return nil
 	}
-	if q.captureWindow == nil {
+	if q.captureWindow == nil && !(sckDisplayCaptureEnabled() && sckDisplayCaptureAvailable()) {
 		return fmt.Errorf("%w: this macOS version requires a ScreenCaptureKit adapter", ErrUnavailable)
 	}
 	return nil
@@ -213,7 +213,8 @@ func (quartzDesktop) CheckCaptureSession(ctx context.Context) error {
 	if err := q.checkScreenCapturePermission(); err != nil {
 		return err
 	}
-	if screenCaptureKitAvailable() {
+	if (sckDisplayCaptureEnabled() && sckDisplayCaptureAvailable()) ||
+		(sckWindowCaptureEnabled() && screenCaptureKitAvailable()) {
 		return nil
 	}
 	if q.captureWindow == nil || q.captureWindows == nil || q.numberCreate == nil || q.arrayCreate == nil {
@@ -254,6 +255,14 @@ func (quartzDesktop) Displays(ctx context.Context) ([]Display, error) {
 }
 
 func (quartzDesktop) Capture(ctx context.Context, region *image.Rectangle) (image.Image, error) {
+	return (quartzDesktop{}).capture(ctx, region, false)
+}
+
+func (quartzDesktop) CaptureNative(ctx context.Context, region *image.Rectangle) (image.Image, error) {
+	return (quartzDesktop{}).capture(ctx, region, true)
+}
+
+func (quartzDesktop) capture(ctx context.Context, region *image.Rectangle, nativeSize bool) (image.Image, error) {
 	q, err := beginQuartz(ctx)
 	if err != nil {
 		return nil, err
@@ -272,8 +281,31 @@ func (quartzDesktop) Capture(ctx context.Context, region *image.Rectangle) (imag
 	if rect.Empty() || !rect.In(desktop) || int64(rect.Dx())*int64(rect.Dy()) > MaxCapturePixels {
 		return nil, errors.New("capture region is outside supported desktop bounds")
 	}
+	w, h := rect.Dx(), rect.Dy()
+	if !nativeSize {
+		w, h = CaptureSize(rect)
+	}
+
+	// ScreenCaptureKit display routing is intentionally qualification-gated.
+	// It is selected only for an exact single-display request; aggregate or
+	// partial-region requests remain on the prior same-scope path until native
+	// Retina/multi-display evidence proves equivalent geometry.
+	if sckDisplayCaptureEnabled() && sckDisplayCaptureAvailable() {
+		for _, display := range displays {
+			displayRect := image.Rect(display.X, display.Y, display.X+display.Width, display.Y+display.Height)
+			if rect != displayRect {
+				continue
+			}
+			displayID, parseErr := strconv.ParseUint(display.ID, 10, 32)
+			if parseErr != nil {
+				return nil, fmt.Errorf("%w: invalid macOS display identity", ErrUnavailable)
+			}
+			return q.captureSCKDisplay(ctx, uint32(displayID), displayRect, w, h)
+		}
+	}
+
 	if screenCaptureKitAvailable() {
-		if frame, sckErr := q.captureSCKDesktop(ctx, rect, displays); sckErr == nil {
+		if frame, sckErr := q.captureSCKDesktop(ctx, rect, displays, nativeSize); sckErr == nil {
 			return frame, nil
 		} else if err := ctx.Err(); err != nil {
 			return nil, err
@@ -290,7 +322,6 @@ func (quartzDesktop) Capture(ctx context.Context, region *image.Rectangle) (imag
 		return nil, fmt.Errorf("%w: macOS returned no screenshot", ErrUnavailable)
 	}
 	defer q.release(screenshot)
-	w, h := CaptureSize(rect)
 	out := image.NewRGBA(image.Rect(0, 0, w, h))
 	rgb := q.makeSRGBColorSpace()
 	if rgb == 0 {
@@ -412,7 +443,7 @@ func protectedDarwinProcess(path string) bool {
 	case "dotway", "dotway-agent", "dotway-desktop", "loginwindow", "securityagent", "authorizationhost", "systemuiserver", "dock", "finder", "controlcenter", "notificationcenter":
 		return true
 	default:
-		return false
+		return passwordManager(name)
 	}
 }
 

@@ -61,7 +61,7 @@ func (v *visionRuntime) desktopUse(ctx context.Context, args map[string]any) (an
 			return nil, fmt.Errorf("action %d: %w", i+1, err)
 		}
 		if action["type"] == "draw" {
-			if _, ok := v.backend.(computer.Drawer); !ok {
+			if _, ok := v.inputBackend().(computer.Drawer); !ok {
 				return nil, fmt.Errorf("%w: drawing is unavailable on this desktop", computer.ErrUnavailable)
 			}
 		}
@@ -191,14 +191,14 @@ func (v *visionRuntime) desktopUse(ctx context.Context, args map[string]any) (an
 			if err := v.checkScopedPointer(ctx, *expected, p); err != nil {
 				return stop(i, desktopScopeCode(err, "FOCUS_CHANGED"), err, false)
 			}
-			v.invalidateFrame()
-			if err := v.backend.Click(v.inputContext(ctx, *expected), p, button, double); err != nil {
+			v.invalidateInputFrame()
+			if err := v.inputBackend().Click(v.inputContext(ctx, *expected), p, button, double); err != nil {
 				return stop(i, desktopUseErrorCode(err, "NATIVE_ACTION_FAILED"), err, true)
 			}
 			finalFrame = nil
 		case "type":
-			v.invalidateFrame()
-			if err := v.backend.Type(v.inputContext(ctx, *expected), action["text"].(string), 0); err != nil {
+			v.invalidateInputFrame()
+			if err := v.inputBackend().Type(v.inputContext(ctx, *expected), action["text"].(string), 0); err != nil {
 				return stop(i, desktopUseErrorCode(err, "NATIVE_ACTION_FAILED"), err, true)
 			}
 			if windowsConsole(expected.ProcessName) {
@@ -220,8 +220,8 @@ func (v *visionRuntime) desktopUse(ctx context.Context, args map[string]any) (an
 				}
 				points = append(points, p)
 			}
-			v.invalidateFrame()
-			if err := v.backend.(computer.Drawer).Draw(v.inputContext(ctx, *expected), points); err != nil {
+			v.invalidateInputFrame()
+			if err := v.inputBackend().(computer.Drawer).Draw(v.inputContext(ctx, *expected), points); err != nil {
 				return stop(i, desktopUseErrorCode(err, "NATIVE_ACTION_FAILED"), err, true)
 			}
 			finalFrame = nil

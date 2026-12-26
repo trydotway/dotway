@@ -3,6 +3,7 @@ package computer
 import (
 	"context"
 	"image"
+	"slices"
 	"time"
 )
 
@@ -38,6 +39,7 @@ type SemanticInvoker interface {
 
 type SemanticQuery struct {
 	Role         string
+	Roles        []string // any of these, instead of Role
 	Name         string
 	AutomationID string
 	Limit        int
@@ -46,6 +48,7 @@ type SemanticQuery struct {
 
 func (q SemanticQuery) Matches(e SemanticElement) bool {
 	return (q.Role == "" || q.Role == e.Role) &&
+		(len(q.Roles) == 0 || slices.Contains(q.Roles, e.Role)) &&
 		(q.Name == "" || q.Name == e.Name) &&
 		(q.AutomationID == "" || q.AutomationID == e.AutomationID)
 }
@@ -69,7 +72,7 @@ func (e SemanticElement) SameTarget(other SemanticElement) bool {
 // SameSemanticWindow compares the native window and application identity.
 // Titles may legitimately change without changing ownership.
 func SameSemanticWindow(a, b Window) bool {
-	return a.Controllable && b.Controllable && !a.Elevated && !b.Elevated &&
+	return a.Controllable && b.Controllable && a.Elevated == b.Elevated &&
 		a.WindowID != "" && a.WindowID == b.WindowID &&
 		a.ScopeID != "" && a.ScopeID == b.ScopeID &&
 		a.PID > 0 && a.PID == b.PID &&

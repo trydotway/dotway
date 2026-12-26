@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
@@ -8,12 +9,17 @@ import (
 	"time"
 
 	"dotway.dev/agent/internal/engine"
+	"dotway.dev/agent/internal/tools"
 )
 
 const (
 	CapabilityProtocol       = "014"
 	LegacyCapabilityProtocol = "013.1"
 	DefaultGateway           = "https://mcp.trydotway.com"
+	TaskContextFeature       = "task_context_v1"
+	RouteReadyFeature        = "route_ready_v1"
+	BadgeLocaleFeature       = "badge_locale_v1"
+	ComputerUseStateFeature  = "computer_use_state_v1"
 )
 
 var (
@@ -29,6 +35,24 @@ type ComputerUseState struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+type TaskContextUpdate struct {
+	Actor        string
+	SessionID    string
+	DeviceID     string
+	Operation    string
+	TaskID       string
+	Revision     uint64
+	DisplayTitle string
+}
+
+type TaskContextAck struct {
+	TaskID     string
+	Revision   uint64
+	Rendered   bool
+	LeaseEpoch uint64
+	Status     string
+}
+
 type Config struct {
 	ServerURL             string
 	StateDir              string
@@ -37,6 +61,8 @@ type Config struct {
 	RuntimeVersion        string
 	ComputerUseState      func() (ComputerUseState, bool, error)
 	ApplyComputerUseState func(ComputerUseState) error
+	ApplyTaskContext      func(context.Context, TaskContextUpdate) (TaskContextAck, error)
+	RetireTaskContext     func(string)
 	// Release reports the installed Desktop version and build metadata on
 	// each heartbeat (optional; nil uses the package next to this binary).
 	Release    func() ReleaseReport
@@ -84,6 +110,7 @@ type Enrollment struct {
 }
 
 type Frame struct {
+	BadgeLocale    string         `json:"badge_locale,omitempty"`
 	Type           string         `json:"type"`
 	ID             string         `json:"id,omitempty"`
 	Method         string         `json:"method,omitempty"`
@@ -97,18 +124,20 @@ type Frame struct {
 	// DesktopVersion is the installed Desktop release version, sent only when
 	// the Desktop binary matches the installed package manifest. BuildInfo
 	// carries build number, revision and date separately from versions.
-	DesktopVersion   string            `json:"desktop_version,omitempty"`
-	BuildInfo        map[string]string `json:"build_info,omitempty"`
-	CapabilityDigest string            `json:"capability_digest,omitempty"`
-	CapabilityCount  int               `json:"capability_count,omitempty"`
-	ProtocolVersion  string            `json:"protocol_version,omitempty"`
-	OS               string            `json:"os,omitempty"`
-	Arch             string            `json:"arch,omitempty"`
-	CorrelationID    string            `json:"correlation_id,omitempty"`
-	JobID            string            `json:"job_id,omitempty"`
-	Actor            string            `json:"actor,omitempty"`
-	BoundDevice      string            `json:"bound_device,omitempty"`
-	IdempotencyKey   string            `json:"idempotency_key,omitempty"`
+	DesktopVersion     string            `json:"desktop_version,omitempty"`
+	BuildInfo          map[string]string `json:"build_info,omitempty"`
+	CapabilityDigest   string            `json:"capability_digest,omitempty"`
+	CapabilityCount    int               `json:"capability_count,omitempty"`
+	ProtocolVersion    string            `json:"protocol_version,omitempty"`
+	OS                 string            `json:"os,omitempty"`
+	Arch               string            `json:"arch,omitempty"`
+	CorrelationID      string            `json:"correlation_id,omitempty"`
+	JobID              string            `json:"job_id,omitempty"`
+	Actor              string            `json:"actor,omitempty"`
+	ConnectorSessionID string            `json:"connector_session_id,omitempty"`
+	BoundDevice        string            `json:"bound_device,omitempty"`
+	IdempotencyKey     string            `json:"idempotency_key,omitempty"`
+	TaskTitle          string            `json:"task_title,omitempty"`
 	// Grants are Gateway-authored, per-request device grants, for example
 	// "computer_use" when the owner turned on Computer Use in the Portal.
 	Grants           []string          `json:"grants,omitempty"`
@@ -128,11 +157,14 @@ func frameHasGrant(frame Frame, grant string) bool {
 }
 
 type Runner struct {
-	config      Config
-	identity    Identity
-	registry    *engine.Registry
-	receiptInit sync.Once
-	receipts    *mutationReceiptCache
+	config        Config
+	identity      Identity
+	registry      *engine.Registry
+	receiptInit   sync.Once
+	receipts      *mutationReceiptCache
+	e2eeTransfers *tools.E2EETransfers
+	directAfter   time.Time     // no try of the direct way before
+	liveness      time.Duration // shorter times for tests
 }
 
 func NewRunner(config Config, identity Identity, registry *engine.Registry) (*Runner, error) {
@@ -146,5 +178,25 @@ func NewRunner(config Config, identity Identity, registry *engine.Registry) (*Ru
 	if identity.DeviceID == "" || identity.PublicKey == "" || identity.PrivatePEM == "" {
 		return nil, errors.New("Dotway device identity is incomplete")
 	}
-	return &Runner{config: normalized, identity: identity, registry: registry}, nil
+	return &Runner{config: normalized, identity: identity, registry: registry, e2eeTransfers: newE2EETransfers(identity)}, nil
+}
+
+// newE2EETransfers returns nil when this device cannot take part: its settings
+// are invalid, or its ID was migrated from the previous Agent and does not
+// identify its key the way encrypted transfers require. Requests then fail
+// with an explicit error while the Agent keeps running.
+func newE2EETransfers(identity Identity) *tools.E2EETransfers {
+	config, err := tools.E2EETransferConfigFromEnv()
+	if err != nil {
+		return nil
+	}
+	transfers, err := tools.NewE2EETransfers(tools.TransferIdentity{
+		DeviceID:  identity.DeviceID,
+		PublicKey: identity.PublicKey,
+		Sign:      identity.Sign,
+	}, config)
+	if err != nil {
+		return nil
+	}
+	return transfers
 }

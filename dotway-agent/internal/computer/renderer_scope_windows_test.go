@@ -111,7 +111,7 @@ func TestNativeAuthorizedRendererCaptureDiagnostic(t *testing.T) {
 		var matches []windowsScopeLayer
 		for _, layer := range stack {
 			w := layer.window
-			if w.PID == pid && w.Controllable && !w.Elevated && w.WindowID == w.RootOwnerID &&
+			if w.PID == pid && w.Controllable && w.WindowID == w.RootOwnerID &&
 				w.Width >= 800 && w.Height >= 500 &&
 				(strings.EqualFold(w.ProcessName, "msedge.exe") ||
 					strings.EqualFold(w.ProcessName, "chrome.exe") ||
@@ -125,7 +125,7 @@ func TestNativeAuthorizedRendererCaptureDiagnostic(t *testing.T) {
 		hwnd = matches[0].hwnd
 	}
 	w, err := describeWindowsWindow(hwnd, false)
-	if err != nil || !w.Controllable || w.ScopeID == "" || w.WindowID == "" || w.Elevated {
+	if err != nil || !w.Controllable || w.ScopeID == "" || w.WindowID == "" {
 		t.Skip("foreground is not an authorized controllable window")
 	}
 	if w.Width < 800 || w.Height < 500 {
@@ -139,7 +139,7 @@ func TestNativeAuthorizedRendererCaptureDiagnostic(t *testing.T) {
 	item := windowsScopeLayer{hwnd: hwnd, window: w}
 	rect := image.Rect(w.X, w.Y, w.X+w.Width, w.Y+w.Height)
 	allow := func(candidate Window) bool {
-		return candidate.Controllable && !candidate.Elevated && candidate.ScopeID == w.ScopeID
+		return candidate.Controllable && candidate.ScopeID == w.ScopeID
 	}
 	if expected := os.Getenv("DOTWAY_NATIVE_RENDERER_GOLDEN_TITLE"); expected != "" {
 		if os.Getenv("DOTWAY_NATIVE_RENDERER_CAPTURE_PID") == "" || hwnd != initialForeground {

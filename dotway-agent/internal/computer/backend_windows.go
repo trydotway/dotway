@@ -33,32 +33,35 @@ var (
 	gdi32  = windows.NewLazySystemDLL("gdi32.dll")
 	kernel = windows.NewLazySystemDLL("kernel32.dll")
 
-	openInputDesktop    = user32.NewProc("OpenInputDesktop")
-	closeDesktop        = user32.NewProc("CloseDesktop")
-	getThreadDesktop    = user32.NewProc("GetThreadDesktop")
-	userObjectInfo      = user32.NewProc("GetUserObjectInformationW")
-	setThreadDPI        = user32.NewProc("SetThreadDpiAwarenessContext")
-	threadID            = kernel.NewProc("GetCurrentThreadId")
-	getSystemMetrics    = user32.NewProc("GetSystemMetrics")
-	enumMonitors        = user32.NewProc("EnumDisplayMonitors")
-	getMonitorInfo      = user32.NewProc("GetMonitorInfoW")
-	foregroundWindow    = user32.NewProc("GetForegroundWindow")
-	windowThreadProcess = user32.NewProc("GetWindowThreadProcessId")
-	windowText          = user32.NewProc("GetWindowTextW")
-	windowRect          = user32.NewProc("GetWindowRect")
-	setCursor           = user32.NewProc("SetCursorPos")
-	sendInput           = user32.NewProc("SendInput")
-	getDC               = user32.NewProc("GetDC")
-	releaseDC           = user32.NewProc("ReleaseDC")
-	createMemDC         = gdi32.NewProc("CreateCompatibleDC")
-	deleteDC            = gdi32.NewProc("DeleteDC")
-	createDIB           = gdi32.NewProc("CreateDIBSection")
-	deleteGDIObject     = gdi32.NewProc("DeleteObject")
-	selectObject        = gdi32.NewProc("SelectObject")
-	stretchBlt          = gdi32.NewProc("StretchBlt")
-	flushGDI            = gdi32.NewProc("GdiFlush")
-	setStretchMode      = gdi32.NewProc("SetStretchBltMode")
-	setBrushOrg         = gdi32.NewProc("SetBrushOrgEx")
+	openInputDesktop          = user32.NewProc("OpenInputDesktop")
+	closeDesktop              = user32.NewProc("CloseDesktop")
+	getThreadDesktop          = user32.NewProc("GetThreadDesktop")
+	userObjectInfo            = user32.NewProc("GetUserObjectInformationW")
+	setThreadDPI              = user32.NewProc("SetThreadDpiAwarenessContext")
+	threadID                  = kernel.NewProc("GetCurrentThreadId")
+	getCurrentProcessID       = kernel.NewProc("GetCurrentProcessId")
+	wtsActiveConsoleSessionID = kernel.NewProc("WTSGetActiveConsoleSessionId")
+	processIDToSessionID      = kernel.NewProc("ProcessIdToSessionId")
+	getSystemMetrics          = user32.NewProc("GetSystemMetrics")
+	enumMonitors              = user32.NewProc("EnumDisplayMonitors")
+	getMonitorInfo            = user32.NewProc("GetMonitorInfoW")
+	foregroundWindow          = user32.NewProc("GetForegroundWindow")
+	windowThreadProcess       = user32.NewProc("GetWindowThreadProcessId")
+	windowText                = user32.NewProc("GetWindowTextW")
+	windowRect                = user32.NewProc("GetWindowRect")
+	setCursor                 = user32.NewProc("SetCursorPos")
+	sendInput                 = user32.NewProc("SendInput")
+	getDC                     = user32.NewProc("GetDC")
+	releaseDC                 = user32.NewProc("ReleaseDC")
+	createMemDC               = gdi32.NewProc("CreateCompatibleDC")
+	deleteDC                  = gdi32.NewProc("DeleteDC")
+	createDIB                 = gdi32.NewProc("CreateDIBSection")
+	deleteGDIObject           = gdi32.NewProc("DeleteObject")
+	selectObject              = gdi32.NewProc("SelectObject")
+	stretchBlt                = gdi32.NewProc("StretchBlt")
+	flushGDI                  = gdi32.NewProc("GdiFlush")
+	setStretchMode            = gdi32.NewProc("SetStretchBltMode")
+	setBrushOrg               = gdi32.NewProc("SetBrushOrgEx")
 )
 
 func winError(operation string, err error) error {
@@ -87,10 +90,10 @@ func beginWindows(ctx context.Context) (func(), error) {
 		runtime.UnlockOSThread()
 		return nil, fmt.Errorf("%w: the process must be in the interactive Windows desktop", ErrUnavailable)
 	}
-	pid, _, _ := kernel.NewProc("GetCurrentProcessId").Call()
-	active, _, _ := kernel.NewProc("WTSGetActiveConsoleSessionId").Call()
+	pid, _, _ := getCurrentProcessID.Call()
+	active, _, _ := wtsActiveConsoleSessionID.Call()
 	var session uint32
-	ok, _, _ := kernel.NewProc("ProcessIdToSessionId").Call(pid, uintptr(unsafe.Pointer(&session)))
+	ok, _, _ := processIDToSessionID.Call(pid, uintptr(unsafe.Pointer(&session)))
 	if ok == 0 || session == 0 || uintptr(session) != active {
 		return fail()
 	}
@@ -130,14 +133,17 @@ func (winDesktop) CheckCaptureSession(ctx context.Context) error {
 }
 
 func windowsCaptureSurfaceGuard() error {
-	hwnd, _, _ := foregroundWindow.Call()
+	hwnd := frontWindow()
 	if hwnd == 0 {
 		return fmt.Errorf("%w: no active application window is available", ErrUnavailable)
 	}
 	var pid uint32
 	windowThreadProcess.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-	name := filepathBase(processImagePath(pid))
-	if windowsProtectedSurfaceProcess(name) {
+	path := processImagePath(pid)
+	if path == "" {
+		path = windowsProcessName(pid)
+	}
+	if windowsProtectedSurfaceProcess(filepathBase(path)) {
 		return fmt.Errorf("%w: %w: Windows is locked or a protected authentication surface is active", ErrUnavailable, ErrProtectedSurface)
 	}
 	return nil
@@ -174,8 +180,61 @@ func (winDesktop) Capture(ctx context.Context, region *image.Rectangle) (image.I
 
 // CaptureNative copies the region 1:1 so callers can downscale with a quality
 // filter instead of GDI stretching.
-func (winDesktop) CaptureNative(ctx context.Context, region *image.Rectangle) (image.Image, error) {
-	return captureWindows(ctx, region, true)
+func (d winDesktop) CaptureNative(ctx context.Context, region *image.Rectangle) (image.Image, error) {
+	img, _, err := d.CaptureNativeReport(ctx, region)
+	return img, err
+}
+
+// CaptureNativeReport prefers DXGI Desktop Duplication when it is enabled and
+// reads exactly the same region through GDI when DXGI has no newer frame or
+// cannot serve the region. displayFallbackReason lists the final failures.
+func (winDesktop) CaptureNativeReport(ctx context.Context, region *image.Rectangle) (image.Image, NativeRouteReport, error) {
+	report := NativeRouteReport{Backend: "gdi"}
+	if dxgiCaptureEnabled() && dxgiRuntimeAvailable() {
+		img, rect, err := captureWindowsDXGIDisplay(ctx, region)
+		if err == nil {
+			return img, NativeRouteReport{Backend: "dxgi_desktop_duplication"}, nil
+		}
+		reason, retry := displayFallbackReason(err)
+		if !retry {
+			return nil, NativeRouteReport{Backend: "dxgi_desktop_duplication"}, err
+		}
+		// GDI returns black for content that DXGI reports as protected.
+		protected, protectedErr := windowsRegionCaptureProtected(ctx, rect)
+		if protectedErr != nil {
+			return nil, report, protectedErr
+		}
+		if protected {
+			return nil, report, fmt.Errorf("%w: a visible window in the region withholds its pixels", ErrProtectedSurface)
+		}
+		report.FallbackReason = reason
+		region = &rect
+	}
+	img, err := captureWindows(ctx, region, true)
+	return img, report, err
+}
+
+func captureWindowsDXGIDisplay(ctx context.Context, region *image.Rectangle) (image.Image, image.Rectangle, error) {
+	end, err := beginWindows(ctx)
+	if err != nil {
+		// The console session, input desktop or DPI context is not usable:
+		// release duplication sessions that belong to the previous state.
+		resetDXGICaptureSessions()
+		return nil, image.Rectangle{}, err
+	}
+	defer end()
+	rect := virtualWindowsBounds()
+	if region != nil {
+		if !region.In(rect) {
+			return nil, *region, errors.New("capture region is outside supported desktop bounds")
+		}
+		rect = *region
+	}
+	out, err := captureWindowsDXGI(ctx, rect)
+	if err != nil {
+		return nil, rect, err
+	}
+	return out, rect, nil
 }
 
 func captureWindows(ctx context.Context, region *image.Rectangle, native bool) (image.Image, error) {
@@ -191,6 +250,14 @@ func captureWindows(ctx context.Context, region *image.Rectangle, native bool) (
 	}
 	if rect.Empty() || !rect.In(desktop) || int64(rect.Dx())*int64(rect.Dy()) > MaxCapturePixels {
 		return nil, errors.New("capture region is outside supported desktop bounds")
+	}
+	tool, _ := ctx.Value(toolObservationKey{}).(bool)
+	var badgeRects map[uintptr]image.Rectangle
+	if tool {
+		// A badge that is just appearing or closing is left as it is.
+		if badgeRects, err = toolBadgeBounds(rect); err != nil {
+			badgeRects = nil
+		}
 	}
 	dc, _, err := getDC.Call(0)
 	if dc == 0 {
@@ -238,8 +305,13 @@ func captureWindows(ctx context.Context, region *image.Rectangle, native bool) (
 	}
 	src := unsafe.Slice(pixels, w*h*4)
 	out := image.NewRGBA(image.Rect(0, 0, w, h))
-	for i := 0; i < len(src); i += 4 {
-		out.Pix[i], out.Pix[i+1], out.Pix[i+2], out.Pix[i+3] = src[i+2], src[i+1], src[i], 255
+	copyBGRAOpaque(out.Pix, src)
+	if len(badgeRects) > 0 {
+		if err := hideBadge(ctx, func(ctx context.Context) error {
+			return replaceBadgePixels(ctx, out, rect, badgeRects)
+		}); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -250,7 +322,13 @@ func (winDesktop) ActiveWindow(ctx context.Context) (Window, error) {
 		return Window{}, err
 	}
 	defer end()
-	hwnd, _, _ := foregroundWindow.Call()
+	hwnd, err := workHandle(ctx)
+	if err != nil {
+		return Window{}, err
+	}
+	if WorkWindow(ctx) != "" {
+		return describeWindowsWindow(hwnd, true)
+	}
 	if hwnd == 0 {
 		return Window{}, fmt.Errorf("%w: no active desktop window", ErrWindowChanging)
 	}
@@ -399,6 +477,9 @@ func (winDesktop) ClickWithOptions(ctx context.Context, p image.Point, button st
 	default:
 		return errors.New("unsupported mouse button")
 	}
+	if WorkWindow(ctx) != "" {
+		return clickWork(ctx, p, button, count, modifiers)
+	}
 	if err := moveWindows(ctx, p); err != nil {
 		return err
 	}
@@ -440,16 +521,14 @@ func (winDesktop) Type(ctx context.Context, text string, delay time.Duration) er
 		return err
 	}
 	defer end()
+	if WorkWindow(ctx) != "" {
+		return errWorkKeys
+	}
 	if err := checkWindowsKeyboard(ctx, false); err != nil {
 		return err
 	}
 	if delay == 0 {
-		units := utf16.Encode([]rune(text))
-		events := make([]winInput, 0, len(units)*2)
-		for _, unit := range units {
-			events = append(events, keyboardInput(unit, false), keyboardInput(unit, true))
-		}
-		return submitWindows(events)
+		return typeAtOnce(ctx, text)
 	}
 	sent := false
 	for _, char := range text {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"mvdan.cc/sh/v3/syntax"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -67,6 +68,7 @@ func inspectWindowsCommand(command string, blocked map[string]bool, powershell b
 		if strings.ContainsRune(command, rune(96)) {
 			return fmt.Errorf("dynamic PowerShell execution denied in restricted mode")
 		}
+		lower = plainSubexpression.ReplaceAllString(lower, "")
 		for _, marker := range []string{"$(", "invoke-expression", "iex ", "start-process", "invoke-command", "scriptblock", "&("} {
 			if strings.Contains(lower, marker) {
 				return fmt.Errorf("dynamic PowerShell execution denied in restricted mode")
@@ -75,6 +77,7 @@ func inspectWindowsCommand(command string, blocked map[string]bool, powershell b
 	} else if strings.ContainsAny(command, "%!") {
 		return fmt.Errorf("dynamic cmd expansion denied in restricted mode")
 	}
+	command = developerSubcommand.ReplaceAllString(command, "$1$2$3")
 	fields := strings.FieldsFunc(command, func(r rune) bool {
 		switch r {
 		case ' ', '\t', '\r', '\n', ';', '|', '&', '(', ')', '{', '}', ',', '"', '\'', '=':
@@ -181,9 +184,17 @@ func inspectCommand(command string, blocked map[string]bool, depth int) error {
 				continue
 			}
 			switch name {
-			case "find":
-				err = fmt.Errorf("indirect execution %q denied in restricted mode; use list_directory, start_search or read_file for authorized file audits", name)
-			case "eval", "source", ".", "xargs", "busybox", "parallel", "alias", "shopt":
+			case "find", "xargs":
+				inner, reason := indirectCommands(name, args[1:])
+				if reason != "" {
+					err = fmt.Errorf("indirect execution %q denied in restricted mode: %s", name, reason)
+				}
+				for _, command := range inner {
+					if blocked[command] {
+						err = fmt.Errorf("Command not allowed: %q is in the blockedCommands setting", command)
+					}
+				}
+			case "eval", "source", ".", "busybox", "parallel", "alias", "shopt":
 				err = fmt.Errorf("indirect execution %q denied in restricted mode", name)
 			case "bash", "sh", "dash", "ksh":
 				// Starting an interactive shell is a supported Dotway workflow.
@@ -208,3 +219,59 @@ func inspectCommand(command string, blocked map[string]bool, depth int) error {
 	})
 	return err
 }
+
+// plainFileTools run nothing else, whatever arguments they are given. Only
+// these may follow "find -exec" and "xargs", because their arguments come from
+// file names and input that nobody has inspected.
+var plainFileTools = map[string]bool{
+	"basename": true, "cat": true, "chmod": true, "cksum": true, "cp": true, "cut": true, "dirname": true, "du": true,
+	"echo": true, "egrep": true, "fgrep": true, "file": true, "gofmt": true, "grep": true, "head": true, "jq": true,
+	"ls": true, "md5sum": true, "mkdir": true, "mv": true, "printf": true, "readlink": true, "realpath": true, "rm": true,
+	"sha1sum": true, "sha256sum": true, "stat": true, "tail": true, "touch": true, "tr": true, "uniq": true, "wc": true,
+}
+
+// indirectCommands returns the commands that find or xargs start, or the
+// reason why that cannot be told.
+func indirectCommands(name string, args []string) ([]string, string) {
+	if name == "find" {
+		var found []string
+		for i, arg := range args {
+			switch arg {
+			case "-exec", "-execdir", "-ok", "-okdir":
+				if i+1 >= len(args) || !plainFileTools[args[i+1]] {
+					return nil, arg + " may only start a plain file tool such as grep, cat or rm"
+				}
+				found = append(found, args[i+1])
+			case "": // not static, it could be -exec
+				return nil, "an argument is computed"
+			}
+		}
+		return found, ""
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "":
+			return nil, "an argument is computed"
+		case arg == "-n" || arg == "-P" || arg == "-L" || arg == "-I" || arg == "-d" || arg == "-s":
+			i++
+		case arg == "-0" || arg == "-r" || arg == "-t" || arg == "-x" || arg == "-0r" || arg == "-r0" ||
+			arg == "--null" || arg == "--no-run-if-empty" || arg == "--verbose":
+		case len(arg) > 2 && arg[0] == '-' && strings.ContainsRune("nPLId", rune(arg[1])):
+		case strings.HasPrefix(arg, "-"):
+			return nil, "unknown option " + arg
+		case plainFileTools[arg]:
+			return []string{arg}, ""
+		default:
+			return nil, "it may only start a plain file tool such as grep, cat or rm"
+		}
+	}
+	return nil, "" // xargs alone echoes
+}
+
+// "$($p.Id)" in a string reads a variable or its properties and runs nothing.
+var plainSubexpression = regexp.MustCompile(`\$\(\s*\$[A-Za-z_][\w:]*(?:\.[A-Za-z_]\w*|\[\s*-?\d+\s*\])*\s*\)`)
+
+// "git init" and "dotnet format" are not the programs init and format: the word
+// stands right behind the tool, so it can only be its argument.
+var developerSubcommand = regexp.MustCompile(`(?i)(^|[\s;|&({])((?:bun|cargo|dart|deno|docker|dotnet|flutter|git|go mod|gradle|npm|pnpm|poetry|terraform|tofu|uv|yarn)(?:\.exe|\.cmd)?[ \t]+)(?:init|format)($|[\s;|&)}])`)

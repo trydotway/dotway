@@ -219,7 +219,34 @@ func checkFixtureColor(t *testing.T, im image.Image, point image.Point) {
 	}
 	r, g, b, a := im.At(point.X, point.Y).RGBA()
 	if a < 0xf000 || g < 0x7000 || g < r+0x4000 || g < b+0x4000 {
-		t.Fatal("capture did not contain the synthetic window's green color patch")
+		green := image.Rectangle{}
+		count := 0
+		for y := im.Bounds().Min.Y; y < im.Bounds().Max.Y; y++ {
+			for x := im.Bounds().Min.X; x < im.Bounds().Max.X; x++ {
+				rr, gg, bb, aa := im.At(x, y).RGBA()
+				if aa < 0xf000 || gg < 0x7000 || gg < rr+0x4000 || gg < bb+0x4000 {
+					continue
+				}
+				if count == 0 {
+					green = image.Rect(x, y, x+1, y+1)
+				} else {
+					if x < green.Min.X {
+						green.Min.X = x
+					}
+					if y < green.Min.Y {
+						green.Min.Y = y
+					}
+					if x >= green.Max.X {
+						green.Max.X = x + 1
+					}
+					if y >= green.Max.Y {
+						green.Max.Y = y + 1
+					}
+				}
+				count++
+			}
+		}
+		t.Fatalf("capture did not contain the synthetic window's green color patch at %v: rgba16=(%04x,%04x,%04x,%04x) green_bounds=%v green_pixels=%d image_bounds=%v", point, r, g, b, a, green, count, im.Bounds())
 	}
 }
 
@@ -320,6 +347,89 @@ func TestNativeDesktopFixture(t *testing.T) {
 			t.Fatal("out-of-bounds capture was accepted")
 		}
 		evidence(t, "capture_and_region", map[string]any{"full_us": fullTime.Microseconds(), "region_us": regionTime.Microseconds(), "region": ready.Region})
+	})
+	if t.Failed() {
+		return
+	}
+
+	t.Run("scoped_native_capture", func(t *testing.T) {
+		scoped, ok := desktop.(ScopedDesktop)
+		if !ok {
+			t.Fatal("native backend does not expose scoped capture")
+		}
+		owner, err := desktop.ActiveWindow(ctx)
+		if err != nil || owner.Title != title || owner.Bounds != ready.Window {
+			t.Fatalf("could not bind scoped fixture window: %+v / %v", owner, err)
+		}
+		allow := func(w Window) bool { return SameSemanticWindow(owner, w) }
+		windowRect := ready.Window.rectangle()
+		checkFixtureForeground(t, desktop, title, ready.Window)
+		start := time.Now()
+		frame, err := scoped.CaptureScoped(ctx, windowRect, allow)
+		elapsed := time.Since(start)
+		if err != nil || frame == nil || frame.Bounds().Size() != windowRect.Size() {
+			t.Fatalf("scoped capture failed: image=%v err=%v", frame, err)
+		}
+		region := ready.Region.rectangle()
+		point := image.Pt(region.Min.X+region.Dx()/2-windowRect.Min.X, region.Min.Y+region.Dy()/2-windowRect.Min.Y)
+		checkFixtureColor(t, frame, frame.Bounds().Min.Add(point))
+		backend, damage := "unknown", "unknown"
+		if reporter, ok := desktop.(CaptureFeatureReporter); ok {
+			backend, damage = reporter.CaptureFeatures(ctx)
+		}
+		evidence(t, "scoped_native_capture", map[string]any{
+			"backend": backend, "damage_signal": damage, "capture_us": elapsed.Microseconds(),
+			"window": ready.Window, "wgc_fixture_enabled": nativeFixtureWGCGateEnabled(),
+		})
+	})
+	if t.Failed() {
+		return
+	}
+
+	t.Run("dxgi_native_capture", func(t *testing.T) {
+		if os.Getenv("DOTWAY_NATIVE_FIXTURE_DXGI_CAPTURE") != "1" {
+			t.Skip("set DOTWAY_NATIVE_FIXTURE_DXGI_CAPTURE=1 only on the authorized Windows capture fixture")
+		}
+		native, ok := desktop.(NativeCapturer)
+		if !ok {
+			t.Fatal("Windows backend does not expose NativeCapturer")
+		}
+		displays, err := desktop.Displays(ctx)
+		if err != nil || len(displays) != 1 {
+			t.Fatal("DXGI fixture requires exactly one authorized display")
+		}
+		display := displays[0].Bounds.rectangle()
+		checkFixtureForeground(t, desktop, title, ready.Window)
+		start := time.Now()
+		full, err := native.CaptureNative(ctx, &display)
+		fullTime := time.Since(start)
+		if err != nil || full == nil || full.Bounds().Size() != display.Size() {
+			t.Fatalf("DXGI full display capture failed: image=%v err=%v", full, err)
+		}
+		region := ready.Region.rectangle()
+		point := image.Pt(
+			region.Min.X+region.Dx()/2-display.Min.X,
+			region.Min.Y+region.Dy()/2-display.Min.Y,
+		)
+		checkFixtureColor(t, full, point)
+
+		checkFixtureForeground(t, desktop, title, ready.Window)
+		start = time.Now()
+		patch, err := native.CaptureNative(ctx, &region)
+		regionTime := time.Since(start)
+		if err != nil || patch == nil || patch.Bounds().Size() != region.Size() {
+			t.Fatalf("DXGI region capture failed: image=%v err=%v", patch, err)
+		}
+		checkFixtureColor(t, patch, image.Pt(region.Dx()/2, region.Dy()/2))
+		outside := image.Rect(display.Min.X-1, display.Min.Y, display.Min.X+5, display.Min.Y+6)
+		if _, err := native.CaptureNative(ctx, &outside); err == nil {
+			t.Fatal("DXGI accepted an out-of-display region")
+		}
+		evidence(t, "dxgi_native_capture", map[string]any{
+			"backend": "dxgi_desktop_duplication", "cursor_included": false,
+			"full_us": fullTime.Microseconds(), "region_us": regionTime.Microseconds(),
+			"display": displays[0].Bounds, "region": ready.Region,
+		})
 	})
 	if t.Failed() {
 		return

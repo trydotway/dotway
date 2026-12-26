@@ -71,7 +71,7 @@ func NewUIService(app *application.App, controller *agentctl.Controller, prefs *
 		portalURL:  portalURL,
 		serverURL:  serverURL,
 	}
-	service.connections = agentctl.NewConnectionManager(controller, safeurl.Open, func(result agentctl.ConnectionResult) {
+	service.connections = agentctl.NewConnectionManager(controller, func(result agentctl.ConnectionResult) {
 		if service.app != nil {
 			service.app.Event.Emit("dotway:enrollment", EnrollmentEvent{OK: result.Err == nil, Message: result.Message()})
 		}
@@ -120,6 +120,9 @@ func (s *UIService) Snapshot(ctx context.Context) AppSnapshot {
 	}
 	metadata := s.metadata.get(s.loadSnapshotMetadata)
 	result.CoreVersion = metadata.CoreVersion
+	if running := status.RunningVersion(); running != "" && status.Service.Running {
+		result.CoreVersion = running
+	}
 	result.Attention = metadata.Attention
 	result.ComputerUseEnabled = metadata.ComputerUseEnabled
 	if s.connections != nil {
@@ -135,7 +138,9 @@ func (s *UIService) DetailedSnapshot(ctx context.Context) AppSnapshot {
 	detailsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	metadata, _ := s.metadata.ready(detailsCtx, s.loadSnapshotMetadata)
-	result.CoreVersion = metadata.CoreVersion
+	if result.CoreVersion == "Unavailable" {
+		result.CoreVersion = metadata.CoreVersion
+	}
 	result.Attention = metadata.Attention
 	result.ComputerUseEnabled = metadata.ComputerUseEnabled
 	return result
@@ -152,6 +157,12 @@ func applyConnectionIntent(result *AppSnapshot, intent agentctl.ConnectionIntent
 		case intent.Enrolling:
 			result.State = "Signing in"
 			result.Detail = "Approve this device in the Dotway Portal, or switch off to cancel."
+		case result.State == "Connected":
+			// The core only checks that the newest Agent runs.
+		case result.ServiceRunning && (result.State == "Connecting" || result.State == "Reconnecting" || result.State == "Needs attention"):
+			// Preserve the live Agent phase while the connection worker is waiting
+			// for truthful routed readiness. The frontend refreshes every 3s, so a
+			// slow route exposes its current phase/recovery before the Q29 deadline.
 		default:
 			result.State = "Connecting"
 			result.Detail = "Starting the background Agent."
@@ -227,8 +238,16 @@ func (s *UIService) Connect(context.Context) (ActionResult, error) {
 	return ActionResult{State: "connecting", Message: "Connecting Dotway."}, nil
 }
 
-func shouldStartEnrollment(status agentctl.Status) bool {
-	return status.NeedsEnrollment()
+// syncCore hands an Agent that an earlier App registered, or an older version,
+// to the core this App brings. It leaves a computer alone that is switched off
+// or not signed in.
+func (s *UIService) syncCore(ctx context.Context) {
+	probe, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	status, err := s.controller.Status(probe)
+	if err == nil && status.NeedsCore() && status.SwitchOn() && status.Service.Installed {
+		s.connections.Request(true)
+	}
 }
 
 func (s *UIService) Disconnect(context.Context) (ActionResult, error) {

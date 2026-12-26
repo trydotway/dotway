@@ -22,6 +22,7 @@ type testPresentation struct {
 	follows    int
 	presentErr error
 	modes      []computer.ControlMode
+	titles     []string
 }
 
 func (p *testPresentation) PresentationCurrent(context.Context) bool { return p.current }
@@ -36,17 +37,24 @@ func (p *testPresentation) Present(_ context.Context, m computer.ControlMode) er
 	p.modes = append(p.modes, m)
 	return nil
 }
+func (p *testPresentation) UpdateTask(_ context.Context, title string) error {
+	p.titles = append(p.titles, title)
+	return nil
+}
 
 type presentationFactory struct{ created []*testPresentation }
 
 func (f *presentationFactory) BeginControl(_ context.Context, r computer.ControlIndicatorRequest) (computer.ControlLease, error) {
 	d := &testPresentation{current: true, goldenLease: goldenLease{stop: make(chan struct{})}, modes: []computer.ControlMode{r.Mode}}
+	if r.TaskTitle != "" {
+		d.titles = append(d.titles, r.TaskTitle)
+	}
 	f.created = append(f.created, d)
 	return d, nil
 }
 func standbyCall(t *testing.T, v *visionRuntime, session chan struct{}, actor, name string) context.Context {
 	t.Helper()
-	ctx := engine.WithExecutionMeta(t.Context(), engine.ExecutionMeta{Actor: actor, DeviceID: "qa", SessionDone: session, ComputerUse: true})
+	ctx := engine.WithExecutionMeta(t.Context(), engine.ExecutionMeta{Actor: actor, DeviceID: "qa", SessionID: actor + "-session", SessionDone: session, ComputerUse: true})
 	var op context.Context
 	_, err := v.withControlIndicator(ctx, name, nil, func(c context.Context, _ map[string]any) (any, error) {
 		op = c
@@ -263,3 +271,59 @@ func TestGoldenStandbyRetiresThroughRegisteredTools(t *testing.T) {
 type lockedFixture struct{ *scopedFixture }
 
 func (lockedFixture) CheckCaptureSession(context.Context) error { return computer.ErrUnavailable }
+
+func TestSpec009TaskContextUpdatesDuringWaitingAndExpiresWithPresentation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		factory := &presentationFactory{}
+		taskContexts := NewTaskContextRegistry()
+		v := &visionRuntime{backend: goldenBackend{}, indicator: factory, scopes: deviceGrant{}, taskContexts: taskContexts}
+		session := make(chan struct{})
+		meta := engine.ExecutionMeta{Actor: "alice", DeviceID: "qa", SessionID: "alice-session"}
+
+		first := TaskContextUpdate{
+			Actor: meta.Actor, DeviceID: meta.DeviceID, SessionID: meta.SessionID,
+			Operation: "set", TaskID: "task-a", Revision: 1, DisplayTitle: "Updating Cloudflare DNS",
+		}
+		if ack, err := taskContexts.Apply(t.Context(), first); err != nil || ack.Rendered {
+			t.Fatalf("pre-lease set=%+v err=%v", ack, err)
+		}
+		standbyCall(t, v, session, "alice", "screen.capture")
+		if len(factory.created) != 1 {
+			t.Fatalf("frames=%d", len(factory.created))
+		}
+		frame := factory.created[0]
+		if len(frame.titles) == 0 || frame.titles[len(frame.titles)-1] != first.DisplayTitle {
+			t.Fatalf("initial task title not rendered: %v", frame.titles)
+		}
+		if got := frame.modes[len(frame.modes)-1]; got != computer.ControlStandby {
+			t.Fatalf("not waiting after successful call: %v", frame.modes)
+		}
+
+		second := first
+		second.Operation = "update"
+		second.Revision = 2
+		second.DisplayTitle = "Reviewing AWS Bedrock access"
+		ack, err := taskContexts.Apply(t.Context(), second)
+		if err != nil || !ack.Rendered {
+			t.Fatalf("waiting update=%+v err=%v", ack, err)
+		}
+		if got := frame.titles[len(frame.titles)-1]; got != second.DisplayTitle {
+			t.Fatalf("waiting title=%q want %q", got, second.DisplayTitle)
+		}
+
+		time.Sleep(computer.IndicatorStandby + time.Millisecond)
+		synctest.Wait()
+		if !frame.closed.Load() {
+			t.Fatal("standby presentation did not expire")
+		}
+		// The same conversation gets its title back after a pause, but not later.
+		if got := taskContexts.Title(meta); got != second.DisplayTitle {
+			t.Fatalf("title lost with the presentation: %q", got)
+		}
+		time.Sleep(taskContextPendingTTL)
+		synctest.Wait()
+		if got := taskContexts.Title(meta); got != "" {
+			t.Fatalf("expired task title remained renderable: %q", got)
+		}
+	})
+}

@@ -5,12 +5,12 @@ import (
 	"encoding/base64"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"slices"
 	"testing"
 	"time"
 
 	"dotway.dev/agent/internal/computer"
-	xwebp "golang.org/x/image/webp"
 )
 
 func TestDesktopImageCoordinatesStayInsideFractionalScreenBounds(t *testing.T) {
@@ -55,7 +55,7 @@ func largeSyntheticDesktopCapture() (*visionRuntime, map[string]any) {
 	return v, v2Args(map[string]any{"type": "observe", "mode": "window"})
 }
 
-func TestDesktopScopedSyntheticWebPObservationBudget(t *testing.T) {
+func TestDesktopScopedSyntheticObservationBudget(t *testing.T) {
 	v, args := largeSyntheticDesktopCapture()
 	response, state, _ := runV2(t, v, args)
 	if state["status"] != "ready" || state["image_width"] != 1280 || state["image_height"] != 720 ||
@@ -63,8 +63,8 @@ func TestDesktopScopedSyntheticWebPObservationBudget(t *testing.T) {
 		t.Fatalf("unexpected observation: %#v", state)
 	}
 	block := response["content"].([]any)[0].(map[string]any)
-	if block["type"] != "image" || block["mimeType"] != "image/webp" {
-		t.Fatalf("expected a WebP observation (type=%v, mime=%v)", block["type"], block["mimeType"])
+	if block["type"] != "image" || block["mimeType"] != "image/jpeg" {
+		t.Fatalf("expected a JPEG observation (type=%v, mime=%v)", block["type"], block["mimeType"])
 	}
 	encoded, err := base64.StdEncoding.DecodeString(block["data"].(string))
 	if err != nil {
@@ -72,13 +72,13 @@ func TestDesktopScopedSyntheticWebPObservationBudget(t *testing.T) {
 	}
 	const budget = 120_000
 	if len(encoded) == 0 || len(encoded) > budget {
-		t.Fatalf("WebP size = %d bytes, want 1–%d", len(encoded), budget)
+		t.Fatalf("JPEG size = %d bytes, want 1–%d", len(encoded), budget)
 	}
-	frame, err := xwebp.DecodeConfig(bytes.NewReader(encoded))
+	frame, err := jpeg.DecodeConfig(bytes.NewReader(encoded))
 	if err != nil || frame.Width != 1280 || frame.Height != 720 {
-		t.Fatalf("invalid WebP dimensions %d×%d: %v", frame.Width, frame.Height, err)
+		t.Fatalf("invalid JPEG dimensions %d×%d: %v", frame.Width, frame.Height, err)
 	}
-	t.Logf("synthetic window WebP: %d×%d, %d bytes", frame.Width, frame.Height, len(encoded))
+	t.Logf("synthetic window JPEG: %d×%d, %d bytes", frame.Width, frame.Height, len(encoded))
 }
 
 func BenchmarkDesktopScopedSyntheticCaptureEncode(b *testing.B) {

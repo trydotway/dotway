@@ -20,14 +20,17 @@ import (
 type w12PortalFixture struct {
 	conn *dbus.Conn
 
-	mu            sync.Mutex
-	calls         []string
-	closeCount    int
-	responseCode  map[string]uint32
-	lastTypes     uint32
-	lastMultiple  bool
-	remoteBacking *os.File
-	session       dbus.ObjectPath
+	mu              sync.Mutex
+	calls           []string
+	closeCount      int
+	responseCode    map[string]uint32
+	lastTypes       uint32
+	lastMultiple    bool
+	lastCursorMode  uint32
+	lastPersistMode uint32
+	sawPersistMode  bool
+	remoteBacking   *os.File
+	session         dbus.ObjectPath
 }
 
 type w12PortalSession struct {
@@ -129,6 +132,13 @@ func (f *w12PortalFixture) SelectSources(sender dbus.Sender, session dbus.Object
 	}
 	if v, ok := options["multiple"]; ok {
 		f.lastMultiple, _ = v.Value().(bool)
+	}
+	if v, ok := options["cursor_mode"]; ok {
+		f.lastCursorMode, _ = v.Value().(uint32)
+	}
+	if v, ok := options["persist_mode"]; ok {
+		f.lastPersistMode, _ = v.Value().(uint32)
+		f.sawPersistMode = true
 	}
 	f.mu.Unlock()
 	handle := dbus.ObjectPath("/org/freedesktop/portal/desktop/request/" + w12PortalSender(sender) + "/" + handleToken)
@@ -242,6 +252,7 @@ func TestW12WaylandScreenCastPortalStateMachineToPipeWireFD(t *testing.T) {
 	fixture.mu.Lock()
 	calls := append([]string(nil), fixture.calls...)
 	types, multiple := fixture.lastTypes, fixture.lastMultiple
+	cursorMode, persistMode, sawPersist := fixture.lastCursorMode, fixture.lastPersistMode, fixture.sawPersistMode
 	fixture.mu.Unlock()
 	wantCalls := []string{"CreateSession", "SelectSources", "Start", "OpenPipeWireRemote"}
 	if fmt.Sprint(calls) != fmt.Sprint(wantCalls) {
@@ -249,6 +260,12 @@ func TestW12WaylandScreenCastPortalStateMachineToPipeWireFD(t *testing.T) {
 	}
 	if types != waylandSourceMonitor || multiple {
 		t.Fatalf("SelectSources types=%d multiple=%v", types, multiple)
+	}
+	if cursorMode != waylandCursorHidden {
+		t.Fatalf("SelectSources cursor_mode=%d want hidden=%d", cursorMode, waylandCursorHidden)
+	}
+	if !sawPersist || persistMode != 0 {
+		t.Fatalf("SelectSources persist_mode seen=%v value=%d want explicit 0", sawPersist, persistMode)
 	}
 }
 
@@ -470,5 +487,65 @@ func TestW12WaylandRegionCaptureFailsClosedBeforePortal(t *testing.T) {
 	_, err = (x11{}).CaptureScoped(t.Context(), region, func(Window) bool { return true })
 	if err == nil || !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "scoped capture is not qualified") {
 		t.Fatalf("Wayland scoped capture did not fail closed: %v", err)
+	}
+}
+
+func TestUDRWaylandPortalTargetBindsStreamIdentityAndGeometry(t *testing.T) {
+	target, err := waylandPortalTarget([]waylandScreenCastStream{{
+		NodeID: 77,
+		Properties: map[string]dbus.Variant{
+			"pipewire-serial": dbus.MakeVariant(uint64(9001)),
+			"source_type":     dbus.MakeVariant(waylandSourceMonitor),
+			"position":        dbus.MakeVariant(struct{ X, Y int32 }{-120, 40}),
+			"size":            dbus.MakeVariant(struct{ Width, Height int32 }{1280, 720}),
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.ID != "pw:9001" || target.Kind != "display" || target.SourceType != waylandSourceMonitor {
+		t.Fatalf("unexpected portal target identity: %+v", target)
+	}
+	if target.Bounds != (Bounds{X: -120, Y: 40, Width: 1280, Height: 720}) {
+		t.Fatalf("unexpected portal target bounds: %+v", target.Bounds)
+	}
+}
+
+func TestUDRWaylandPortalGrantRejectsUnqualifiedMixedScaleAndClearsPixels(t *testing.T) {
+	remote, err := os.Open("/dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.Close()
+	frame := image.NewRGBA(image.Rect(0, 0, 2, 1))
+	frame.Pix = []byte{10, 20, 30, 255, 40, 50, 60, 255}
+	source := &w12PixelFrameSource{frame: frame}
+	raw := &waylandScreenCastGrant{
+		Remote: remote,
+		Streams: []waylandScreenCastStream{{
+			NodeID: 77,
+			Properties: map[string]dbus.Variant{
+				"source_type": dbus.MakeVariant(waylandSourceMonitor),
+				"size":        dbus.MakeVariant(struct{ Width, Height int32 }{3, 1}),
+			},
+		}},
+		closed: make(chan struct{}),
+	}
+	grant := &waylandPortalCaptureGrant{
+		grant: raw, source: source,
+		target: PortalCaptureTarget{
+			ID: "node:77", Kind: "display", SourceType: waylandSourceMonitor,
+			Bounds: Bounds{Width: 3, Height: 1},
+		},
+	}
+	got, err := grant.Capture(t.Context())
+	if got != nil || err == nil || !errors.Is(err, ErrUnavailable) ||
+		!strings.Contains(err.Error(), "mixed-scale") {
+		t.Fatalf("mixed-scale capture got=%v err=%v", got, err)
+	}
+	for i, b := range frame.Pix {
+		if b != 0 {
+			t.Fatalf("rejected frame byte %d was not cleared: %d", i, b)
+		}
 	}
 }

@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>Dotway Canvas Test</title>
+<style>body{margin:0;font:16px system-ui;background:#eee}canvas{display:block;background:#fff}#s{position:fixed;left:8px;top:8px;background:#fff8}</style>
+<canvas id="c"></canvas><div id="s">no input</div>
+<script>
+const c=document.getElementById('c'),g=c.getContext('2d'),s=document.getElementById('s');let n=0,strokes=0,down=false;
+function size(){c.width=innerWidth;c.height=innerHeight}size();
+c.addEventListener('pointerdown',e=>{down=true;strokes++;g.beginPath();g.lineWidth=4;g.strokeStyle='#c0392b';g.moveTo(e.clientX,e.clientY);show(e)});
+c.addEventListener('pointermove',e=>{n++;if(down){g.lineTo(e.clientX,e.clientY);g.stroke()}show(e)});
+c.addEventListener('pointerup',e=>{down=false;g.fillStyle='#2980b9';g.fillRect(e.clientX-6,e.clientY-6,12,12);show(e)});
+function show(e){s.textContent=`strokes ${strokes}, moves ${n}, last ${e.type} ${e.clientX},${e.clientY}, trusted ${e.isTrusted}, page focus ${document.hasFocus()}`}
+</script>

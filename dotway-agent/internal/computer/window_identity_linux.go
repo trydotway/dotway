@@ -71,6 +71,9 @@ func (x *xClient) observeX11Owner(window xproto.Window, result *Window) {
 }
 
 func x11ControllableProcess(name string) bool {
+	if passwordManager(name) {
+		return false
+	}
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "dotway", "dotway-agent", "dotway-desktop", "gnome-shell", "gnome-session-binary", "mutter-x11-frames",
 		"plasmashell", "kwin_x11", "xfwm4", "openbox", "i3", "xorg", "xwayland", "gdm-x-session":

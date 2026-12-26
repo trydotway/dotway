@@ -55,6 +55,12 @@ type v2Run struct {
 	// drags whose settled frame still equals the frame before the drag.
 	shortDrags     int
 	unchangedDrags int
+	field          fieldWatch
+	front          computer.Window // of the person, while the batch works in another one
+	tookFront      bool
+	named          computer.Control // the target of a click by text, until the click has settled
+	controls       string           // the last list of controls of this batch
+	controlsOld    bool             // something was sent since
 
 	stopStatus string
 	stopCode   string
@@ -71,7 +77,7 @@ func (v *visionRuntime) desktopUseV2(ctx context.Context, args map[string]any) (
 	}
 	ctx, cancel := context.WithTimeout(context.WithValue(ctx, desktopV2ScopeKey{}, true), opts.timeout)
 	defer cancel()
-	r := &v2Run{v: v, ctx: ctx, opts: opts, actions: actions, computerUseRevision: v.computerUseRevision()}
+	r := &v2Run{v: v, ctx: ctx, opts: opts, actions: actions, computerUseRevision: v.computerUseRevision(), field: v.newFieldWatch()}
 	if opts.expectedScope != "" || opts.expectedWindow != nil {
 		// Pin observed pixels to the same application/window family as input,
 		// even when the owner granted Computer Use to the whole device.
@@ -140,6 +146,9 @@ func (r *v2Run) stop(i int, phase, status, code string, cause error, started tim
 	r.finishReceipt(rec, started)
 	if cause != nil {
 		rec["message"] = cause.Error()
+	}
+	if reason, process, ok := refusalOf(cause); ok {
+		rec["window_refused"] = map[string]any{"reason": reason, "process_name": process}
 	}
 	for j := i + 1; j < len(r.actions); j++ {
 		skipped := r.receipt(j)
@@ -276,12 +285,18 @@ func (r *v2Run) begin() bool {
 			!errors.Is(err, computer.ErrUnavailable) {
 			return true
 		}
+		// A shortcut of Windows does not belong to the window in front, but
+		// from one with more rights no key arrives. The taskbar is a way out.
+		if first == "key" && r.leavesForShell(err) {
+			return true
+		}
 		// list_windows sends no input; it is how a caller finds the window
 		// to activate when the foreground belongs to another application.
-		// Verified OS taskbar/desktop chrome can be left via the separately
-		// authorized target; the shell itself never becomes an input scope.
+		// Verified OS taskbar/desktop chrome and elevated programs can be left
+		// via the separately authorized target; they never become an input
+		// scope. A locked or asking Windows is ErrUnavailable.
 		if (first == "activate" || first == "list_windows") && r.opts.expectedScope == "" && r.opts.expectedWindow == nil &&
-			(!errors.Is(err, computer.ErrUncontrollableWindow) || w.ShellSurface) && !errors.Is(err, computer.ErrUnavailable) {
+			(!errors.Is(err, computer.ErrUncontrollableWindow) || w.ShellSurface || w.Elevated) && !errors.Is(err, computer.ErrUnavailable) {
 			return true
 		}
 		r.stop(0, phaseBlocked, "blocked", desktopScopeCode(err, "FOCUS_CHANGED"), err, started)
@@ -328,7 +343,7 @@ func (r *v2Run) settleOpts(a map[string]any) settleOptions {
 
 func (r *v2Run) ensureBaseline(a map[string]any) {
 	r.baseline, r.delta, r.deltaWindowID = settleSample{}, image.Rectangle{}, ""
-	if !r.haveWin || !r.settleOpts(a).enabled() {
+	if opts := r.settleOpts(a); !r.haveWin || !opts.enabled() || opts.fixed() {
 		return
 	}
 	if w, err := r.precheck(); err == nil {
@@ -352,7 +367,7 @@ func (r *v2Run) execute() {
 		r.stop(0, phaseBlocked, "stopped", code, err, time.Now())
 		return
 	}
-	if !r.begin() {
+	if r.actions[0]["type"] == "background" && !r.beginBackground() || !r.begin() {
 		return
 	}
 	for i, a := range r.actions {
@@ -369,13 +384,17 @@ func (r *v2Run) execute() {
 			return
 		}
 		kind := a["type"].(string)
+		if requestedScope, _ := a["scope_id"].(string); kind != "activate" && requestedScope != "" && requestedScope != r.scope {
+			r.stop(i, phaseBlocked, "blocked", "SCOPE_CHANGED", errors.New("action scope_id does not match the observed application scope"), started)
+			return
+		}
 		r.verifyRegion = nil
 		if v2Mutating[kind] {
 			if !r.prepareRegionVerification(i, a, started) {
 				return
 			}
 			deferSettle := r.canDeferSettle(i, kind, a)
-			if !r.settleDeferred {
+			if !r.settleDeferred && !namedClick(a) {
 				// A chain of deferred actions keeps the baseline taken
 				// before its first action, so the final settle compares
 				// against the state before the whole chain.
@@ -385,11 +404,19 @@ func (r *v2Run) execute() {
 			if !ok {
 				return
 			}
-			r.frameAfterInput = true
+			r.frameAfterInput, r.controlsOld = true, true
+			if r.keysFollow(i, a) && r.namedFocus(r.named) {
+				r.receipt(i)["keyboard_in_target"] = true
+				deferSettle = true
+			}
+			r.named = computer.Control{}
 			if !r.afterInputMode(i, a, started, deferSettle) {
 				return
 			}
 			r.settleDeferred = deferSettle
+			if !r.frontKept(i, started) {
+				return
+			}
 		} else {
 			r.settleDeferred = false
 			if !r.passive(i, kind, a, started) {
@@ -481,27 +508,35 @@ func (r *v2Run) dispatch(i int, kind string, a map[string]any, started time.Time
 	switch kind {
 	case "activate", "open":
 		return r.dispatchApp(i, kind, a, started)
+	case "move_window":
+		return r.dispatchMoveWindow(i, a, started)
+	case "stroke":
+		return r.dispatchStroke(i, a, started)
 	case "invoke":
 		ref, _ := semanticRef(a["element_ref"])
 		return r.dispatchSemanticInvoke(i, ref, started)
+	case "press":
+		return r.dispatchPress(i, a, started)
 	case "key":
-		chord, _ := computer.ParseKeyChord(a["keys"].(string))
+		chord, _ := parseKeys(a["keys"].(string))
 		shortcuts, _ := a["platform_shortcuts"].(bool)
 		chord = chord.PlatformShortcut(runtime.GOOS, shortcuts)
 		repeat, _ := v2Int(a, "repeat", 1, 1, 100)
 		r.receipt(i)["keys"] = chord.String()
-		if v.scoped(r.ctx) && (chord.Mods&computer.ModMeta != 0 ||
-			(chord.Mods&computer.ModAlt != 0 && (chord.Key == "tab" || chord.Key == "escape")) ||
-			(chord.Mods&computer.ModCtrl != 0 && chord.Key == "escape")) {
+		system := v.scoped(r.ctx) && followsSystem(chord)
+		if system && !v.controlsShell() {
 			return r.blockedFromPrecheck(i, computer.ErrScopeDenied, started, false)
+		}
+		if fieldKeys(chord) && !r.fieldReady(i, started) {
+			return false
 		}
 		for k := 0; k < repeat; k++ {
 			w, err := r.precheck()
 			if err != nil {
 				return r.blockedFromPrecheck(i, err, started, k > 0)
 			}
-			v.invalidateFrame()
-			if err := v.backend.(computer.Keyer).Key(v.inputContext(r.ctx, w), chord); err != nil {
+			v.invalidateInputFrame()
+			if err := v.inputBackend().(computer.Keyer).Key(v.inputContext(r.ctx, w), chord); err != nil {
 				if errors.Is(err, computer.ErrInputNotSent) {
 					return r.blockedFromPrecheck(i, err, started, k > 0)
 				}
@@ -511,19 +546,30 @@ func (r *v2Run) dispatch(i int, kind string, a map[string]any, started time.Time
 				return false
 			}
 			r.markDispatched(i)
+			if system && !r.followSystemKey(i, w, started) {
+				return false
+			}
 		}
 		return true
 	case "type":
 		return r.dispatchType(i, a, started)
 	case "click", "move", "scroll":
+		var p image.Point
+		var ok bool
+		if namedClick(a) {
+			if p, ok = r.clickNamed(i, a, started); !ok {
+				return false
+			}
+		}
 		w, err := r.precheck()
 		if err != nil {
 			return r.blockedFromPrecheck(i, err, started, false)
 		}
-		p, _ := desktopPoint(a)
-		p, ok := r.resolvePoint(a, p, started, i)
 		if !ok {
-			return false
+			p, _ = desktopPoint(a)
+			if p, ok = r.resolvePoint(a, p, started, i); !ok {
+				return false
+			}
 		}
 		if !desktopPointWithinWindow(p, &w) {
 			return r.blockedFromPrecheck(i, errOutsideScopedWindow, started, false)
@@ -532,7 +578,7 @@ func (r *v2Run) dispatch(i int, kind string, a map[string]any, started time.Time
 			return r.blockedFromPrecheck(i, err, started, false)
 		}
 		input := v.inputContext(r.ctx, w)
-		v.invalidateFrame()
+		v.invalidateInputFrame()
 		switch kind {
 		case "click":
 			button, _ := v2String(a, "button", "left")
@@ -541,17 +587,24 @@ func (r *v2Run) dispatch(i int, kind string, a map[string]any, started time.Time
 			if v.scoped(r.ctx) && mods&computer.ModMeta != 0 {
 				return r.blockedFromPrecheck(i, computer.ErrScopeDenied, started, false)
 			}
-			if ctl, ok := v.backend.(computer.ClickController); ok {
+			if r.typed {
+				r.field.before(r.ctx, p)
+				if desktop, ok := v.backend.(computer.ScopeIdentityDesktop); ok {
+					hit, err := desktop.WindowAt(r.ctx, p)
+					r.field.taken = err == nil && covers(w, hit)
+				}
+			}
+			if ctl, ok := v.inputBackend().(computer.ClickController); ok {
 				err = ctl.ClickWithOptions(input, p, button, count, mods)
 			} else {
 				err = v.backend.Click(input, p, button, count == 2)
 			}
 		case "move":
-			err = v.backend.(computer.PointerController).Move(input, p)
+			err = v.inputBackend().(computer.PointerController).Move(input, p)
 		case "scroll":
 			dx, _ := v2Int(a, "dx", 0, -120, 120)
 			dy, _ := v2Int(a, "dy", 0, -120, 120)
-			err = v.backend.(computer.PointerController).Scroll(input, p, dx, dy)
+			err = v.inputBackend().(computer.PointerController).Scroll(input, p, dx, dy)
 		}
 		if err != nil {
 			if errors.Is(err, computer.ErrInputNotSent) {
@@ -578,8 +631,8 @@ func (r *v2Run) dispatch(i int, kind string, a map[string]any, started time.Time
 			return false
 		}
 		if !desktopPointWithinWindow(from, &w) || !desktopPointWithinWindow(to, &w) {
-			r.stop(i, phaseBlocked, "blocked", "TARGET_OUTSIDE_WINDOW", errors.New("drag endpoints must be inside the in-scope window"), started)
-			return false
+			steps, _ := v2Int(a, "steps", 24, 2, 64)
+			return r.dragOut(i, w, interpolateDrag(from, to, steps), started)
 		}
 		distance := int(math.Round(math.Hypot(float64(to.X-from.X), float64(to.Y-from.Y))))
 		r.receipt(i)["drag_distance_px"] = distance
@@ -599,8 +652,8 @@ func (r *v2Run) dispatch(i int, kind string, a map[string]any, started time.Time
 		}
 		hold, _ := v2Int(a, "hold_ms", 50, 0, 500)
 		ctx := computer.WithDragHold(v.inputContext(r.ctx, w), time.Duration(hold)*time.Millisecond)
-		v.invalidateFrame()
-		if err := v.backend.(computer.Drawer).Draw(ctx, points); err != nil {
+		v.invalidateInputFrame()
+		if err := v.inputBackend().(computer.Drawer).Draw(ctx, points); err != nil {
 			if errors.Is(err, computer.ErrInputNotSent) {
 				return r.blockedFromPrecheck(i, err, started, false)
 			}
@@ -615,9 +668,23 @@ func (r *v2Run) dispatch(i int, kind string, a map[string]any, started time.Time
 	return true
 }
 
+// fieldReady stops keys that would go to the field of the previous text,
+// because the click meant to leave it was taken by something else.
+func (r *v2Run) fieldReady(i int, started time.Time) bool {
+	err := r.field.ready(r.ctx)
+	switch {
+	case errors.Is(err, errFieldKept):
+		r.stop(i, phaseBlocked, "blocked", "FIELD_UNCHANGED", fmt.Errorf("%w, so these keys were not sent; something like a list of suggestions may have covered the place; press tab to get to the next field, or look before going on", err), started)
+	case err != nil:
+		return r.blockedFromPrecheck(i, err, started, false)
+	}
+	return err == nil
+}
+
 type typeSegment struct {
 	text string
 	key  string
+	mods computer.Modifier
 }
 
 func splitTypeSegments(text, newline, tab, commit string) []typeSegment {
@@ -631,12 +698,18 @@ func splitTypeSegments(text, newline, tab, commit string) []typeSegment {
 	}
 	for _, ch := range text {
 		switch {
-		case (ch == '\n' || ch == '\r') && newline == "enter":
+		case ch == '\n' || ch == '\r':
 			flush()
 			if ch == '\r' {
 				continue // "\r\n" produces one Enter
 			}
-			out = append(out, typeSegment{key: "enter"})
+			segment := typeSegment{key: "enter"}
+			if newline == "literal" {
+				// A line break that sends nothing. As a character most
+				// programs drop it, so the text arrived in one line.
+				segment.mods = computer.ModShift
+			}
+			out = append(out, segment)
 		case ch == '\t' && tab == "key":
 			flush()
 			out = append(out, typeSegment{key: "tab"})
@@ -660,7 +733,10 @@ func (r *v2Run) dispatchType(i int, a map[string]any, started time.Time) bool {
 	if a["text"].(string) != "" {
 		r.typed = true
 	}
-	keyer, hasKeys := v.backend.(computer.Keyer)
+	if !r.fieldReady(i, started) {
+		return false
+	}
+	keyer, hasKeys := v.inputBackend().(computer.Keyer)
 	sent := 0
 	for _, seg := range segments {
 		w, err := r.precheck()
@@ -668,16 +744,16 @@ func (r *v2Run) dispatchType(i int, a map[string]any, started time.Time) bool {
 			return r.blockedFromPrecheck(i, err, started, sent > 0)
 		}
 		ctx := v.inputContext(r.ctx, w)
-		v.invalidateFrame()
+		v.invalidateInputFrame()
 		switch {
 		case seg.key != "" && hasKeys:
-			err = keyer.Key(ctx, computer.KeyChord{Key: seg.key})
+			err = keyer.Key(ctx, computer.KeyChord{Key: seg.key, Mods: seg.mods})
 		case seg.key == "enter":
-			err = v.backend.Type(ctx, "\n", 0)
+			err = v.inputBackend().Type(ctx, "\n", 0)
 		case seg.key == "tab":
-			err = v.backend.Type(ctx, "\t", 0)
+			err = v.inputBackend().Type(ctx, "\t", 0)
 		default:
-			err = v.backend.Type(ctx, seg.text, 0)
+			err = v.inputBackend().Type(ctx, seg.text, 0)
 		}
 		if err != nil {
 			if errors.Is(err, computer.ErrInputNotSent) {
@@ -806,7 +882,13 @@ func (r *v2Run) canDeferSettle(i int, kind string, a map[string]any) bool {
 	if i+1 >= len(r.actions) {
 		return false
 	}
-	if next, _ := r.actions[i+1]["type"].(string); next != "key" && next != "type" {
+	if namedClick(r.actions[i+1]) {
+		// The next click waits for its own target, but Enter may replace the
+		// screen, and the old one can have a control with the same text.
+		if commit, _ := a["commit"].(string); kind != "type" || commit == "enter" || strings.ContainsAny(a["text"].(string), "\r\n") {
+			return false
+		}
+	} else if next, _ := r.actions[i+1]["type"].(string); next != "key" && next != "type" {
 		return false
 	}
 	w := r.scopeWin
@@ -815,7 +897,7 @@ func (r *v2Run) canDeferSettle(i int, kind string, a map[string]any) bool {
 	}
 	if kind == "key" {
 		raw, _ := a["keys"].(string)
-		chord, err := computer.ParseKeyChord(raw)
+		chord, err := parseKeys(raw)
 		if err != nil || chord.Mods&^computer.ModShift != 0 {
 			return false
 		}
@@ -829,6 +911,15 @@ func (r *v2Run) canDeferSettle(i int, kind string, a map[string]any) bool {
 	return true
 }
 
+// keysFollow reports whether action i only chooses the field for the next one.
+func (r *v2Run) keysFollow(i int, a map[string]any) bool {
+	if i+1 >= len(r.actions) || !namedClick(a) || a["settle"] != nil || a["verify"] != nil {
+		return false
+	}
+	next, _ := r.actions[i+1]["type"].(string)
+	return next == "key" || next == "type"
+}
+
 // afterInput settles, detects focus moves, and runs the action's verify.
 func (r *v2Run) afterInput(i int, a map[string]any, started time.Time) bool {
 	return r.afterInputMode(i, a, started, false)
@@ -839,10 +930,20 @@ func (r *v2Run) afterInput(i int, a map[string]any, started time.Time) bool {
 func (r *v2Run) afterInputMode(i int, a map[string]any, started time.Time, deferred bool) bool {
 	rec := r.receipt(i)
 	opts := r.settleOpts(a)
+	if a["settle"] == nil && r.opts.settle == defaultSettle && i+1 < len(r.actions) && waitsForText(r.actions[i+1]) {
+		opts.Reacted = opts.Interval
+	}
 	if deferred {
 		rec["settle_deferred"] = true
 	}
-	if opts.enabled() && r.haveWin && !deferred {
+	if opts.fixed() && r.haveWin && !deferred {
+		if err := sleepCtx(r.ctx, opts.Min); err != nil {
+			r.stop(i, phaseUnknown, "outcome_unknown", ctxCode(err), err, started)
+			return false
+		}
+		rec["waited_ms"] = opts.Min.Milliseconds()
+	}
+	if opts.enabled() && !opts.fixed() && r.haveWin && !deferred {
 		res, err := r.v.settle(r.ctx, r.inScope, r.baseline, opts)
 		if err != nil {
 			r.stop(i, phaseUnknown, "outcome_unknown", ctxCode(err), err, started)
@@ -850,6 +951,9 @@ func (r *v2Run) afterInputMode(i int, a map[string]any, started time.Time, defer
 		}
 		rec["settle"] = res.toMap()
 		if res.FocusMoved {
+			if r.followShell(i, res.Window) {
+				return true
+			}
 			r.focusMoved(i, res.Window, started)
 			return false
 		}
@@ -872,6 +976,9 @@ func (r *v2Run) afterInputMode(i int, a map[string]any, started time.Time, defer
 	} else {
 		w, err := r.v.backend.ActiveWindow(r.ctx)
 		if err == nil && r.haveWin && !r.inScope(w) {
+			if r.followShell(i, w) {
+				return true
+			}
 			r.focusMoved(i, w, started)
 			return false
 		}
@@ -917,6 +1024,16 @@ func (r *v2Run) verify(i int, raw any, started time.Time) bool {
 			ok = r.verifyChangedRegion(w, value.(image.Rectangle))
 		case "image_hash_differs":
 			ok = r.verifyChangedImage(w, value.(string))
+		case "text_visible":
+			if err := r.namedVisible(r.ctx, value.(string)); err != nil {
+				code := "VERIFY_FAILED"
+				if !errors.Is(err, errNameMissing) {
+					code = desktopScopeCode(err, code)
+				}
+				r.stop(i, phaseVerifyFail, "verify_failed", code, err, started)
+				return false
+			}
+			ok = true
 		case "value_equals", "value_matches":
 			condition := value.(semanticCondition)
 			actual, err := r.v.readSemanticValue(r.ctx, condition.ref, &w, nil)
@@ -962,6 +1079,9 @@ func (r *v2Run) passive(i int, kind string, a map[string]any, started time.Time)
 		return r.verify(i, a["condition"], started)
 	case "list_windows":
 		return r.listWindows(i, started)
+	case "background":
+		rec["phase"], rec["window"] = phaseCompleted, scopeSafeWindow(r.scopeWin, true)
+		return true
 	case "observe":
 		spec, _ := parseObserve(a)
 		// An unqualified checkpoint inherits the caller's explicit ROI.
@@ -971,7 +1091,13 @@ func (r *v2Run) passive(i int, kind string, a map[string]any, started time.Time)
 		if len(a) == 1 && r.opts.observe.Mode == "region" {
 			spec = r.opts.observe
 		}
-		frame, w, err := r.observe(spec)
+		var frame *desktopFrame
+		var err error
+		if needsControls(spec) {
+			err = r.observeControls()
+		} else {
+			frame, _, err = r.observe(spec)
+		}
 		if err != nil {
 			code := desktopScopeCode(err, "OBSERVATION_FAILED")
 			if errors.Is(err, errDesktopFocusChanged) {
@@ -986,7 +1112,6 @@ func (r *v2Run) passive(i int, kind string, a map[string]any, started time.Time)
 			rec["observation_mode"] = frame.mode
 			r.frame, r.frameAfterInput = frame, false
 		}
-		_ = w
 		return true
 	case "wait_for":
 		cond, value, _ := parseCondition(a["condition"], true)
@@ -997,8 +1122,11 @@ func (r *v2Run) passive(i int, kind string, a map[string]any, started time.Time)
 		switch cond {
 		case "title_contains":
 			title := strings.ToLower(value.(string))
+			// From Run, the desktop or a folder the window of another program is
+			// what a caller waits for.
+			fromShell := computer.ShellWindow(r.scopeWin) && r.opts.expectedScope == "" && r.opts.expectedWindow == nil && !r.inBackground()
 			err = pollWindow(ctx, r.v.backend, func(w computer.Window) bool {
-				return r.inScope(w) && strings.Contains(strings.ToLower(w.Title), title)
+				return (r.inScope(w) || fromShell && r.v.checkScope(ctx, w) == nil) && strings.Contains(strings.ToLower(w.Title), title)
 			}, r.adopt)
 		case "window_change", "window_in_scope":
 			startID := r.scopeWin.WindowID
@@ -1010,6 +1138,11 @@ func (r *v2Run) passive(i int, kind string, a map[string]any, started time.Time)
 			}, func(w computer.Window) { r.adopt(w) })
 		case "region_change":
 			err = r.waitForRegionChange(ctx, value.(image.Rectangle))
+		case "text_visible":
+			patience := time.Duration(timeout) * time.Millisecond
+			if err = waitNamed(r.ctx, patience, func(ctx context.Context) error { return r.namedVisible(ctx, value.(string)) }); errors.Is(err, errNameMissing) {
+				err = context.DeadlineExceeded
+			}
 		case "text_in_region":
 			err = r.v.waitForSemanticText(ctx, r.scopeWin, value.(semanticTextCondition))
 		case "region_stable":
@@ -1065,7 +1198,7 @@ func (r *v2Run) listWindows(i int, started time.Time) bool {
 		r.stop(i, phaseBlocked, "blocked", desktopScopeCode(err, ctxCode(err)), err, started)
 		return false
 	}
-	active, activeErr := r.v.backend.ActiveWindow(r.ctx)
+	active := r.v.frontWindow(r.ctx)
 	listed, hidden := make([]map[string]any, 0, len(windows)), 0
 	for _, w := range windows {
 		if r.v.checkScope(r.ctx, w) != nil {
@@ -1077,7 +1210,7 @@ func (r *v2Run) listWindows(i int, started time.Time) bool {
 			break
 		}
 		entry := scopeSafeWindow(w, true)
-		entry["foreground"] = activeErr == nil && w.WindowID != "" && w.WindowID == active.WindowID
+		entry["foreground"] = w.WindowID != "" && w.WindowID == active.WindowID
 		listed = append(listed, entry)
 	}
 	rec["windows"] = listed
@@ -1243,6 +1376,9 @@ func (r *v2Run) response() map[string]any {
 	if r.stopCode != "" {
 		state["code"], state["failed_action"] = r.stopCode, r.failed
 	}
+	if r.inBackground() {
+		state["background"] = r.backgroundState()
+	}
 	state["summary"] = r.summary(status, completed)
 	isError := status == "blocked" || status == "verify_failed" || status == "outcome_unknown"
 	// Final observation, only inside the scope and never after an error stop.
@@ -1259,7 +1395,14 @@ func (r *v2Run) response() map[string]any {
 		}
 		state["window"] = window
 		state["window_scope"] = scopeSafeWindow(finalWin, in)
-		if in && !isError && status != "stopped" && r.opts.observe.Mode != "none" && (r.frame == nil || r.frameAfterInput) {
+		if in && !isError && status != "stopped" && needsControls(r.opts.observe) {
+			if r.controls == "" || r.controlsOld {
+				if err := r.observeControls(); err != nil {
+					state["observation_error"] = desktopScopeCode(err, "OBSERVATION_FAILED")
+				}
+			}
+			r.frame = nil
+		} else if in && !isError && status != "stopped" && r.opts.observe.Mode != "none" && (r.frame == nil || r.frameAfterInput) {
 			frame, err := r.finalObservation()
 			if err == nil && frame != nil {
 				r.frame, r.frameAfterInput = frame, false
@@ -1288,8 +1431,11 @@ func (r *v2Run) response() map[string]any {
 		state["scope_enforcement"] = true
 		state["scope_mode"] = "enforced"
 		if r.generation != r.v.scopes.Generation() || !haveFinal || !r.inScope(finalWin) {
-			r.frame = nil
+			r.frame, r.controls = nil, ""
 		}
+	}
+	if r.controls != "" && !isError && !r.controlsOld {
+		state["controls"] = r.controls
 	}
 	if r.frame != nil && !isError && !r.frameAfterInput {
 		mime := r.frame.mime

@@ -30,7 +30,12 @@ func (x11) ConsentStatus(ctx context.Context) ConsentStatus {
 	if !waylandSession() {
 		return ConsentStatus{Platform: "x11", State: "not_required", Reason: "X11 does not use the Wayland portal consent flow"}
 	}
-	status := ConsentStatus{Platform: "wayland", State: "unavailable"}
+	status := ConsentStatus{
+		Platform:      "wayland",
+		State:         "unavailable",
+		Desktop:       strings.TrimSpace(os.Getenv("XDG_CURRENT_DESKTOP")),
+		PortalService: portalDesktopName,
+	}
 	if os.Geteuid() == 0 {
 		status.Reason = "Wayland portal consent requires the active unprivileged desktop user"
 		return status
@@ -67,16 +72,21 @@ func (x11) ConsentStatus(ctx context.Context) ConsentStatus {
 		status.Reason = "xdg-desktop-portal ScreenCast is unavailable"
 		return status
 	}
+	status.ScreenCastVersion = screenVersion
+	status.ScreenCapturePortal = true
+
 	inputVersion, err := portalInterfaceVersion(ctx, conn, portalRemoteDesktopIface)
 	if err != nil || inputVersion == 0 {
-		status.ScreenCapturePortal = true
-		status.Reason = "xdg-desktop-portal RemoteDesktop is unavailable"
+		status.Reason = fmt.Sprintf("xdg-desktop-portal ScreenCast v%d is available; RemoteDesktop is unavailable", screenVersion)
 		return status
 	}
-	status.ScreenCapturePortal = true
+	status.RemoteDesktopVersion = inputVersion
 	status.InputPortal = true
 	status.State = "consent_required"
-	status.Reason = "Wayland ScreenCast and RemoteDesktop portals are available; the local user must approve the portal consent prompt before Computer Use can start"
+	status.Reason = fmt.Sprintf(
+		"Wayland desktop %q exposes ScreenCast v%d and RemoteDesktop v%d via %s; local user consent is required and this build has no qualified Wayland capture target kinds yet",
+		status.Desktop, screenVersion, inputVersion, status.PortalService,
+	)
 	return status
 }
 

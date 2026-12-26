@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"dotway.dev/desktop/internal/safeurl"
+	"errors"
 	"sync"
 	"time"
 )
@@ -20,7 +21,13 @@ func (s *UIService) GetUpdateStatus(context.Context) UpdateStatus {
 	s.updates.mu.RLock()
 	defer s.updates.mu.RUnlock()
 	if s.updates.status.Channel != channel {
-		return UpdateStatus{CurrentVersion: s.version, Channel: channel, ReleaseURL: releasePageURL}
+		status := UpdateStatus{CurrentVersion: s.version, Channel: channel}
+		if microsoftStoreEdition {
+			status.Error = storeManagedUpdateMessage
+		} else {
+			status.ReleaseURL = releasePageURL
+		}
+		return status
 	}
 	return s.updates.status
 }
@@ -44,11 +51,17 @@ func (s *UIService) CheckForUpdates(ctx context.Context) UpdateStatus {
 }
 
 func (s *UIService) OpenOfficialReleases(ctx context.Context) error {
+	if microsoftStoreEdition {
+		return errors.New(storeManagedUpdateMessage)
+	}
 	// URL is constructed only from the fixed repository and a strict version.
 	return safeurl.Open(s.GetUpdateStatus(ctx).ReleaseURL)
 }
 
 func (s *UIService) startUpdateChecks(ctx context.Context) {
+	if microsoftStoreEdition {
+		return
+	}
 	refresh := func() {
 		if s.prefs.Get().CheckUpdatesAutomatically {
 			s.CheckForUpdates(ctx)

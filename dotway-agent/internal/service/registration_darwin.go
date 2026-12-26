@@ -2,11 +2,19 @@
 
 package service
 
-import (
-	"context"
-	"errors"
-)
+import "context"
 
-func registeredConfig(context.Context) (Config, error) {
-	return Config{}, errors.New("registered profile discovery is supported on Windows and Linux")
+func registeredConfig(ctx context.Context) (Config, error) {
+	if err := ctx.Err(); err != nil {
+		return Config{}, err
+	}
+	path, err := launchdPath()
+	if err != nil {
+		return Config{}, err
+	}
+	raw, err := readRegistrationFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	return parseLaunchdRegistration(raw)
 }

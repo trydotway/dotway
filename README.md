@@ -3,22 +3,19 @@
 </p>
 
 <p align="center">
-  <strong>Give AI agents a secure, auditable path to your computer.</strong><br/>
-  Open-source local agent + desktop app for Windows, macOS and Linux. Built for MCP, computer use and managed Dotway Cloud.
+  <strong>Let the AI you choose work on your own computer, where you can see it and stop it.</strong><br/>
+  Open-source Agent, command line and desktop app for Windows, macOS and Linux. Works with MCP clients such as ChatGPT and Claude.
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-5B5BD6?style=flat-square"></a>
-  <a href="https://github.com/trydotway/dotway/releases/tag/v2.0.0-rc.8"><img alt="Release: v2.0.0-rc.8" src="https://img.shields.io/badge/release-v2.0.0--rc.8-orange?style=flat-square"></a>
-  <img alt="Windows" src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square&logo=windows11&logoColor=white">
-  <img alt="macOS" src="https://img.shields.io/badge/macOS-Intel%20%7C%20Apple%20Silicon-111111?style=flat-square&logo=apple&logoColor=white">
-  <img alt="Linux" src="https://img.shields.io/badge/Linux-x64-FCC624?style=flat-square&logo=linux&logoColor=111111">
-  <img alt="MCP" src="https://img.shields.io/badge/MCP-ready-8B5CF6?style=flat-square">
+  <a href="https://github.com/trydotway/dotway/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/trydotway/dotway?style=flat-square&color=orange"></a>
+  <a href="https://www.npmjs.com/package/dotway"><img alt="npm" src="https://img.shields.io/npm/v/dotway?style=flat-square"></a>
 </p>
 
 <p align="center">
   <a href="https://trydotway.com/">Website</a> ·
-  <a href="https://trydotway.com/portal/downloads">Downloads</a> ·
+  <a href="https://trydotway.com/en/download">Download</a> ·
   <a href="https://github.com/trydotway/dotway/releases">Releases</a> ·
   <a href="SECURITY.md">Security</a> ·
   <a href="CONTRIBUTING.md">Contributing</a>
@@ -26,143 +23,97 @@
 
 ---
 
-## What is Dotway?
+## What Dotway does
 
-**Dotway is the open-source device-side trust layer for AI agents.** It runs on a user's own computer and provides a controlled bridge between an AI client and local capabilities such as screen capture, keyboard, mouse, files and other approved tools.
+Dotway runs on your computer and gives the AI agents you connect a controlled way to work there: read and edit files, run commands, and see and control the screen.
 
-The local Agent and Desktop app are open source so users can inspect what runs on their machines, build it themselves, review security-sensitive changes and verify release provenance.
+- **You approve every computer** in the Dotway Portal, and you can take that back at any time.
+- **A badge on the screen** names what the AI does right now. Its Stop button ends it at once.
+- **Work side by side.** On Windows, an AI can click and draw in a window behind yours while your mouse, your keyboard and the window in front stay with you.
+- **Out of reach on purpose:** sign-in and permission windows, password managers, Windows Security, and programs that run as administrator while Dotway does not.
 
-The hosted **Dotway Cloud** remains a separate managed service for convenience, fleet management, authentication, policy, relay, billing and enterprise operations.
+Approving a computer gives broad access: agents act with the rights of your user account. Approve only computers and agents you trust.
 
-| What Dotway gives you | Why it matters |
+## Install
+
+### Command line
+
+```sh
+npm install -g dotway
+dotway up
+```
+
+Windows, macOS and Linux, x64 and arm64. You need Node.js 18 or newer to install it; the Agent itself is a native program. [All commands](bootstrap/npm/README.md)
+
+### Desktop app
+
+| System | Newest package |
 | --- | --- |
-| **Auditable local Agent** | Inspect the exact code that runs on the device. |
-| **Computer use** | Give authorized agents screen, keyboard, mouse and local-tool capabilities. |
-| **MCP-first integration** | Connect MCP-capable AI clients without building a device-control stack from scratch. |
-| **Cross-platform Desktop + CLI** | Use a desktop app or headless Agent on Windows, macOS and Linux. |
-| **Managed cloud optional** | Self-manage the client or connect it to Dotway Cloud for a ready-to-run experience. |
-| **Release provenance** | Verify checksums, SBOM and GitHub build provenance for official releases. |
+| **Windows x64** | [MSI](https://trydotway.com/downloads/desktop/latest/windows-x64) |
+| **Linux x64** | [DEB](https://trydotway.com/downloads/desktop/latest/linux-x64) |
+| **macOS, Apple silicon** | [App ZIP](https://trydotway.com/downloads/desktop/latest/macos-arm64) (2.0.0-rc.11) |
+| **macOS, Intel** | [App ZIP](https://trydotway.com/downloads/desktop/latest/macos-x64) (2.0.0-rc.11) |
 
-## How it works
+Dotway 2.0.0 is a release candidate. The Windows packages are not code signed yet and the macOS apps are not notarized, so your system may warn before the installation.
 
-```mermaid
-flowchart LR
-    AI["AI client<br/>ChatGPT · Claude · Gemini · IDE"] -->|MCP / approved tools| DW["Dotway Agent<br/>open source"]
-    DW --> PC["Your computer<br/>Windows · macOS · Linux"]
-    DW -. optional managed connection .-> CLOUD["Dotway Cloud<br/>Portal · fleet · policy · relay"]
+## What is open source and what is not
 
-    style DW fill:#5B5BD6,color:#fff,stroke:#8B8BFF,stroke-width:2px
-    style AI fill:#161823,color:#fff,stroke:#34384A
-    style PC fill:#161823,color:#fff,stroke:#34384A
-    style CLOUD fill:#221A38,color:#fff,stroke:#7C5CFC
-```
+| Open source in this repository, Apache-2.0 | Proprietary, offered as Dotway Cloud |
+| --- | --- |
+| The Agent: every tool that touches your computer | The server that connects AI clients with your computers |
+| The command line | Accounts, sign-in, policy and the Portal |
+| The desktop app | Teams, billing and enterprise operations |
+| The tools that build and package them | |
 
-**Local first:** sensitive device actions happen through the Agent running on the user's machine. Dotway Cloud is not required to understand or audit the device-side source.
-
-## Download Dotway
-
-Current public release: **v2.0.0-rc.8** · [release notes](https://github.com/trydotway/dotway/releases/tag/v2.0.0-rc.8) · [all releases](https://github.com/trydotway/dotway/releases) · [SHA-256 checksums](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/SHA256SUMS)
-
-| System | Desktop app | Agent CLI |
-| --- | --- | --- |
-| **Windows x64** | [Windows Installer (MSI)](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-2.0.0-rc.8-windows-amd64.msi) | [ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-windows-amd64.exe.zip) |
-| **Windows Arm64** | — | [ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-windows-arm64.exe.zip) |
-| **macOS Apple silicon** | [App ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-2.0.0-rc.8-darwin-arm64-app.zip) | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-darwin-arm64.tar.gz) |
-| **macOS Intel** | [App ZIP](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-2.0.0-rc.8-darwin-amd64-app.zip) | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-darwin-amd64.tar.gz) |
-| **Linux x64** | [DEB](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-2.0.0-rc.8-linux-amd64.deb) | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-linux-amd64.tar.gz) |
-| **Linux Arm64** | — | [TAR.GZ](https://github.com/trydotway/dotway/releases/download/v2.0.0-rc.8/dotway-agent-2.0.0-rc.8-linux-arm64.tar.gz) |
-
-> **RC notice:** v2.0.0-rc.8 is a pre-release connected to production for testing. Windows packages are currently unsigned and macOS apps are not notarized. Check release notes before deploying broadly.
-
-### Windows MSI upgrade
-
-Close the previous Dotway app, run the x64 MSI and launch Dotway from Start under the same Windows account. Installation is machine-wide; each user's profile, device identity and preferences remain separate. Keep the previous version until the upgraded client is verified.
-
-### Agent CLI setup
-
-Verify the archive, extract it and rename the executable to `dotway-agent` (`dotway-agent.exe` on Windows). Add its folder to `PATH`, then run:
-
-```bash
-dotway-agent version
-```
-
-Follow **Add Device** in the Dotway Portal to enroll the machine.
-
-## Open Core, with a clear trust boundary
-
-```text
-OPEN SOURCE — this repository          MANAGED DOTWAY CLOUD
-────────────────────────────          ─────────────────────────
-Agent / GoCore                         Portal
-Desktop app                            Control plane
-Computer-use client                    Managed relay
-CLI + bootstrap                        Organizations / policy
-Release tooling                        Billing / enterprise ops
-```
-
-The client stays open because it runs on your computer. The managed service is where Dotway provides operational convenience: hosted infrastructure, fleet management, authentication, policy and support.
-
-## Why this source is open
-
-Users should be able to:
-
-- inspect the code that can access their computer;
-- build the Agent and Desktop app themselves;
-- verify release artifacts and provenance;
-- review security-sensitive changes;
-- fork the client for their own environment;
-- integrate the device-side layer into a broader AI stack.
+The part that runs on your computer is open, so you can read it, build it and change it. The released client connects to Dotway Cloud. This repository does not contain a server to host yourself.
 
 ## Build from source
 
-### Agent
+The Go version is in `dotway-agent/go.mod`.
 
-```bash
+```sh
 cd dotway-agent
-go test ./...
 go vet ./...
+go test ./...
 go build ./cmd/dotway-agent
 ```
 
-The required Go toolchain is declared in `dotway-agent/go.mod`.
+**npm packages**, for all six platforms, from a clean commit:
 
-### Desktop
+```sh
+go run scripts/release/spec013-npm/main.go -version 2.0.0-rc.28 -out /absolute/new/directory
+```
 
-The Wails v3 desktop app bundles the native Agent. Use the Go toolchain declared by each module, **Wails CLI v3.0.0** and **Node 22**.
+**Desktop app**: Wails CLI 3.0.0 and Node.js 22, on Linux also the headers of GTK 4 and WebKitGTK 6.0. See [the build tool](scripts/release/spec001-desktop/README.md).
 
-- **Linux:** GTK4 and WebKitGTK 6.0 development headers.
-- **macOS:** macOS with Xcode command line tools.
-- **Windows:** use the repository release workflow and packaging configuration for native builds.
+### Check a release against this source
 
-The [release workflow](.github/workflows/release.yml) records the release build path and pinned actions.
+Builds are reproducible. The notes of a release name its source commit. For 2.0.0-rc.28 this gives the `dotway.exe` of the npm package `@trydotway/cli-win32-x64`:
 
-## Release integrity
+```sh
+cd dotway-agent
+B=dotway.dev/agent/internal/buildinfo
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOAMD64=v1 GOWORK=off GOFLAGS= go build -mod=readonly -trimpath -buildvcs=false \
+  -ldflags "-s -w -X $B.Version=2.0.0-rc.28 -X $B.Revision=1550b2c2150b334831acdbb6a00f8feaf7206f16 -X $B.BuiltAt=2026-12-25T19:53:22Z" \
+  -o dotway.exe ./cmd/dotway-agent
+sha256sum dotway.exe
+# 180b229023fcc4aa326f61f0f8d8e28f28c82c3a7f0037221bc2a47d0df4482b
+```
 
-Official releases are expected to publish:
+`Revision` is the commit of the internal repository the release was built from.
 
-- **SHA-256 checksums**;
-- **SBOM**;
-- **GitHub build provenance / attestation**;
-- **Sigstore bundle** when supplied;
-- platform signing/notarization status in the release notes.
+## Releases
 
-Stable releases are promoted only after the required UAT, reconnect, upgrade and rollback acceptance. Development and RC builds are never silently treated as stable.
+Every release has `SHA256SUMS` and SPDX component lists. 2.0.0-rc.28 was built outside of GitHub Actions, so it has no GitHub build attestation; use the check above. The tag `v2.0.0-rc.28` was made before this source was published and points to the source of 2.0.0-rc.11.
 
 ## Security
 
-Please **do not open a public issue for an unpatched vulnerability**. Follow [SECURITY.md](SECURITY.md) for the reporting process.
+Please do not open a public issue for a vulnerability. [SECURITY.md](SECURITY.md) says how to report one.
 
 ## Contributing
 
-Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md); behavior-changing work should begin with an issue or discussion so design, compatibility and security implications can be reviewed first.
+Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md), and open an issue first when you want to change behavior.
 
 ## License
 
-Dotway client source in this repository is licensed under the **Apache License 2.0**. See [LICENSE](LICENSE).
-
----
-
-<p align="center">
-  <strong>Dotway</strong> — open source where trust matters, managed where convenience matters.<br/>
-  <a href="https://trydotway.com/">trydotway.com</a>
-</p>
+Apache License 2.0, see [LICENSE](LICENSE). Notices of third-party components are in [third_party](third_party). The license does not cover the Dotway name and logo, or Dotway Cloud.

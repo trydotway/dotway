@@ -10,6 +10,32 @@ func TestRendererOriginApproval(t *testing.T) {
 	if !independentlyApprovedRenderer(parent, child, chromiumRendererClass, origin, granted) {
 		t.Fatal("content of the granted window was rejected")
 	}
+	// Elevated browser windows are legal when both native windows were
+	// independently verified as controllable under the same owner authority.
+	pHigh, cHigh := parent, child
+	pHigh.Elevated, cHigh.Elevated = true, true
+	if !independentlyApprovedRenderer(pHigh, cHigh, chromiumRendererClass, origin, granted) {
+		t.Fatal("owner-authorized elevated browser renderer was rejected")
+	}
+	// Chromium always starts its GPU process with a restricted token. In a
+	// session of the built-in Administrator the browser is elevated and that
+	// process is not (measured with Edge on Windows 11 on 2026-12-25).
+	cHigh.Elevated = false
+	if !independentlyApprovedRenderer(pHigh, cHigh, chromiumRendererClass, origin, granted) {
+		t.Fatal("the sandboxed renderer of an elevated browser was rejected")
+	}
+	// Fewer rights are no evidence: everything else still has to hold.
+	for name, o := range map[string]rendererOrigin{
+		"no evidence":       {},
+		"created elsewhere": {ownerStarted: 100, started: 200, spawnerPID: 12, sameUser: true, attached: true, capturable: true},
+		"other user":        {ownerStarted: 100, started: 200, spawnerPID: 10, attached: true, capturable: true},
+		"nested":            {ownerStarted: 100, started: 200, spawnerPID: 10, sameUser: true, capturable: true},
+		"protected":         {ownerStarted: 100, started: 200, spawnerPID: 10, sameUser: true, attached: true},
+	} {
+		if independentlyApprovedRenderer(pHigh, cHigh, chromiumRendererClass, o, granted) {
+			t.Errorf("elevated window, %s: approved a surface without full evidence", name)
+		}
+	}
 	// The rule follows the process tree, so no executable name is special.
 	for _, name := range []string{"msedge.exe", "Zalo.exe", "unheard-of.exe"} {
 		p, c := parent, child

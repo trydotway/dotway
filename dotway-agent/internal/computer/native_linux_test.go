@@ -224,8 +224,8 @@ func TestX11Fixture(t *testing.T) {
 			t.Fatalf("clipboard = %q, %v, want %q", received, err, text)
 		}
 	}
-	if err := backend.Type(ctx, "😀", 0); err == nil {
-		t.Fatal("missing layout character was accepted")
+	if err := backend.Type(ctx, "\a", 0); err == nil {
+		t.Fatal("control character was accepted")
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
@@ -564,7 +564,7 @@ func TestLinuxDesktopRuntimeBindingIsExact(t *testing.T) {
 }
 
 func TestXAuthorityAcceptsLocalGDMEmptyDisplay(t *testing.T) {
-	host := "dotb-dev5"
+	host := "test-host"
 	cookie := []byte("0123456789abcdef")
 	writeAuthority := func(t *testing.T, family uint16, address, display string) string {
 		t.Helper()

@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -248,12 +250,31 @@ func runNativeWindow(title string, stop <-chan struct{}, emit func(any) error) e
 	// messages; pumping only on a 10 ms ticker made every UIA call wait and
 	// the bounded 750 ms semantic walk time out on the Windows test host.
 	msgWait := user32.NewProc("MsgWaitForMultipleObjectsEx")
+	invalidateRect := user32.NewProc("InvalidateRect")
+	updateFixtureWindow := user32.NewProc("UpdateWindow")
 	const allInput, inputAvailable = 0x04FF, 0x0004 // QS_ALLINPUT, MWMO_INPUTAVAILABLE
+	nextDXGIRepaint := time.Now()
+	dxgiRepaintFor := 750 * time.Millisecond
+	if raw := strings.TrimSpace(os.Getenv("DOTWAY_NATIVE_FIXTURE_DXGI_REPAINT_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms >= 0 && ms <= 60000 {
+			dxgiRepaintFor = time.Duration(ms) * time.Millisecond
+		}
+	}
+	dxgiRepaintUntil := time.Now().Add(dxgiRepaintFor)
 	for {
 		select {
 		case <-stop:
 			return nil
 		default:
+		}
+		if os.Getenv("DOTWAY_NATIVE_FIXTURE_DXGI_CAPTURE") == "1" && time.Now().Before(dxgiRepaintUntil) && !time.Now().Before(nextDXGIRepaint) {
+			// Desktop Duplication reports pointer-only frames separately from
+			// desktop presents. Keep the synthetic known-color fixture repainting
+			// during the opt-in DXGI qualification so the test proves real pixel
+			// acquisition rather than depending on unrelated desktop activity.
+			invalidateRect.Call(hwnd, 0, 1)
+			updateFixtureWindow.Call(hwnd)
+			nextDXGIRepaint = time.Now().Add(40 * time.Millisecond)
 		}
 		msgWait.Call(0, 0, 10, allInput, inputAvailable)
 		for {

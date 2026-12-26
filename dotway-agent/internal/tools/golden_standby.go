@@ -16,9 +16,19 @@ const standbyDuration = computer.IndicatorStandby
 // in the pool. The connection lifetime channel is a cancellation signal.
 type presentationKey struct {
 	actor      desktopActor
+	sessionID  string
 	session    <-chan struct{}
 	generation uint64
 	epoch      uint64
+	work       string // the badge of a background window is not the one of the window in front
+}
+
+// sameOwner ignores only the MCP session. Some AI hosts open a new session for
+// every tool call; the waiting badge still belongs to the same owner on the
+// same connection. Reuse starts a new lease epoch and never carries a title.
+func (k presentationKey) sameOwner(other presentationKey) bool {
+	k.sessionID, other.sessionID = "", ""
+	return k == other
 }
 
 type parkedIndicator struct {
@@ -50,7 +60,7 @@ func (v *visionRuntime) presentationKey(ctx context.Context) presentationKey {
 	}
 	v.standby.mu.Lock()
 	defer v.standby.mu.Unlock()
-	return presentationKey{desktopActor{device: meta.DeviceID, actor: meta.Actor}, meta.SessionDone, v.scopes.Generation(), v.standby.epoch}
+	return presentationKey{actor: desktopActor{device: meta.DeviceID, actor: meta.Actor}, sessionID: meta.SessionID, session: meta.SessionDone, generation: v.scopes.Generation(), epoch: v.standby.epoch, work: computer.WorkWindow(ctx)}
 }
 
 func (v *visionRuntime) currentPresentation(ctx context.Context, k presentationKey, d computer.StandbyIndicator) bool {
@@ -65,12 +75,16 @@ func (v *visionRuntime) retireLocked(p *parkedIndicator) error {
 	}
 	v.standby.idle = nil
 	close(p.taken)
+	if v.taskContexts != nil {
+		v.taskContexts.RetireLease(p.display, "presentation_retired")
+	}
 	err := p.display.Close()
 	if signalled(p.display.Stopped()) {
 		if v.localStop != nil {
 			v.localStop()
 		}
 		v.stopAllWatches()
+		v.endSessions("the person pressed Stop")
 		v.standby.epoch++
 		return errors.Join(computer.ErrLocalStop, err)
 	}
@@ -82,17 +96,33 @@ func (v *visionRuntime) revokePresentation() {
 	defer v.standby.mu.Unlock()
 	v.standby.epoch++
 	_ = v.retireLocked(v.standby.idle)
+	if v.taskContexts != nil {
+		v.taskContexts.RetireAll("presentation_revoked")
+	}
 }
 
 func (v *visionRuntime) beginPresentation(ctx context.Context, k presentationKey, mode computer.ControlMode) (computer.ControlLease, error) {
 	pool := &v.standby
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
+	meta := engine.ExecutionMeta{Actor: k.actor.actor, DeviceID: k.actor.device, SessionID: k.sessionID}
+	title, label := "", taskLabelFrom(ctx)
+	if v.taskContexts != nil {
+		meta.TaskTitle = engine.ExecutionMetaFromContext(ctx).TaskTitle
+		v.taskContexts.Remember(meta)
+		title = v.taskContexts.Title(meta)
+	}
+	if title == "" {
+		title = label
+	}
 	if p := pool.idle; p != nil {
-		if k == p.key && time.Now().Before(p.until) && v.currentPresentation(ctx, k, p.display) {
+		if k.sameOwner(p.key) && time.Now().Before(p.until) && v.currentPresentation(ctx, k, p.display) {
 			if p.display.Present(ctx, mode) == nil {
 				pool.idle = nil
 				close(p.taken)
+				if v.taskContexts != nil {
+					_, _ = v.taskContexts.Activate(ctx, meta, p.display, label)
+				}
 				return p.display, nil
 			}
 			// A frame that cannot show the new mode is replaced, never used.
@@ -104,7 +134,11 @@ func (v *visionRuntime) beginPresentation(ctx context.Context, k presentationKey
 	if k.session != nil && (signalled(k.session) || k.epoch != pool.epoch || k.generation != v.scopes.Generation() || (v.blocked != nil && v.blocked())) {
 		return nil, computer.ErrComputerUseDisabled
 	}
-	return v.indicator.BeginControl(ctx, computer.ControlIndicatorRequest{Mode: mode})
+	lease, err := v.indicator.BeginControl(ctx, computer.ControlIndicatorRequest{Mode: mode, TaskTitle: title, Vietnamese: engine.ExecutionMetaFromContext(ctx).BadgeVietnamese})
+	if err == nil && v.taskContexts != nil {
+		_, _ = v.taskContexts.Activate(ctx, meta, lease, label)
+	}
+	return lease, err
 }
 
 // Only a successful controlling operation may move the waiting frame to the

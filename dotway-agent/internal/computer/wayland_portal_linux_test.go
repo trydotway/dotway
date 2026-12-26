@@ -35,6 +35,7 @@ func waylandPortalFixture(t *testing.T, screen, remote *uint32) {
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", address)
 	t.Setenv("XDG_SESSION_TYPE", "wayland")
 	t.Setenv("WAYLAND_DISPLAY", "wayland-spec006")
+	t.Setenv("XDG_CURRENT_DESKTOP", "GNOME")
 	t.Setenv("DISPLAY", "")
 
 	conn, err := dbus.Connect(address)
@@ -72,6 +73,8 @@ func TestWaylandPortalConsentStatusIsReadOnlyAndExplicit(t *testing.T) {
 		waylandPortalFixture(t, &screen, nil)
 		got := (x11{}).ConsentStatus(t.Context())
 		if got.State != "unavailable" || !got.ScreenCapturePortal || got.InputPortal ||
+			got.ScreenCastVersion != 5 || got.RemoteDesktopVersion != 0 ||
+			got.PortalService != portalDesktopName || len(got.QualifiedTargetKinds) != 0 ||
 			!strings.Contains(got.Reason, "RemoteDesktop") {
 			t.Fatalf("partial portal status=%+v", got)
 		}
@@ -90,7 +93,10 @@ func TestWaylandPortalConsentStatusIsReadOnlyAndExplicit(t *testing.T) {
 		waylandPortalFixture(t, &screen, &remote)
 		got := (x11{}).ConsentStatus(t.Context())
 		if got.Platform != "wayland" || got.State != "consent_required" ||
-			!got.ScreenCapturePortal || !got.InputPortal || !strings.Contains(got.Reason, "local user") {
+			!got.ScreenCapturePortal || !got.InputPortal ||
+			got.Desktop != "GNOME" || got.PortalService != portalDesktopName ||
+			got.ScreenCastVersion != 5 || got.RemoteDesktopVersion != 2 ||
+			len(got.QualifiedTargetKinds) != 0 || !strings.Contains(got.Reason, "local user") {
 			t.Fatalf("ready portal status=%+v", got)
 		}
 		err := (x11{}).CheckCaptureSession(t.Context())

@@ -190,7 +190,7 @@ async function renderMain() {
     );
     setText("#connection-state", t(intendedOn === null ? next.state : intendedOn ? "Connecting…" : "Disconnecting…"));
     setText("#device-meta", [next.deviceName, next.environment].filter(Boolean).join(" · "));
-    setText("#connection-detail", next.detail || (connected ? t("Securely connected and ready") : ""));
+    setText("#connection-detail", next.detail ? t(next.detail) : (connected ? t("Securely connected and ready") : ""));
     const attention = document.querySelector<HTMLElement>("#connection-attention")!;
     if (next.attention) {
       attention.hidden = false;
@@ -364,7 +364,7 @@ async function renderMain() {
 
   Events.On("dotway:enrollment", (event: { data?: EnrollmentEvent }) => {
     const result = event.data;
-    if (result?.message) showToast(result.message, result.ok ? "info" : "error");
+    if (result?.message) showToast(t(result.message), result.ok ? "info" : "error");
     void refresh();
   });
   Events.On("dotway:update-status", () => void refreshUpdateBadge());
@@ -524,7 +524,7 @@ async function renderSettings() {
         <div><span>${t("Environment")}</span><strong>${escapeHTML(snapshot.environment)}</strong></div>
         <div><span>${t("Enrollment")}</span><strong>${t(snapshot.enrolled ? "Enrolled" : "Not enrolled")}</strong></div>
       </div>
-      <p class="body-copy">${escapeHTML(snapshot.detail)}</p>
+      <p class="body-copy">${escapeHTML(t(snapshot.detail))}</p>
       <div class="settings-actions">
         <button id="open-portal" class="primary-button small icon-label" type="button">${icon("external-link")}<span>${t("Open Portal")}</span></button>
         <button id="logout-profile" class="secondary-button icon-label" type="button">${icon("logout")}<span>${t("Log out")}</span></button>

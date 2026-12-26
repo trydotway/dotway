@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/draw"
+	"os"
 	"runtime"
 	"strconv"
 	"sync"
@@ -17,7 +18,11 @@ import (
 	xd "golang.org/x/image/draw"
 )
 
-const sckRequestTimeout = 3 * time.Second
+const (
+	sckRequestTimeout          = 3 * time.Second
+	sckDisplayCaptureQualified = false
+	sckWindowCaptureQualified  = false
+)
 
 var (
 	loadScreenCaptureKit = sync.OnceValues(func() (bool, error) {
@@ -61,6 +66,40 @@ func screenCaptureKitAvailable() bool {
 	return err == nil && ok
 }
 
+func sckDisplayCaptureEnabled() bool {
+	return sckDisplayCaptureQualified || os.Getenv("DOTWAY_NATIVE_FIXTURE_SCK_DISPLAY") == "1"
+}
+
+func sckWindowCaptureEnabled() bool {
+	return sckWindowCaptureQualified || os.Getenv("DOTWAY_NATIVE_FIXTURE_SCK_WINDOW") == "1"
+}
+
+// DisplayCaptureBackend reports the preferred macOS display pixel route
+// without acquiring pixels or requesting consent. ScreenCaptureKit is primary
+// once qualified; CoreGraphics/CGWindow remains the native compatibility path.
+func (quartzDesktop) DisplayCaptureBackend(ctx context.Context) string {
+	if ctx.Err() != nil {
+		return "none"
+	}
+	if sckDisplayCaptureEnabled() && sckDisplayCaptureAvailable() {
+		return "screencapturekit"
+	}
+	return "coregraphics_cgwindow"
+}
+
+func sckDisplayCaptureAvailable() bool {
+	if !screenCaptureKitAvailable() {
+		return false
+	}
+	content := objc.ID(objc.GetClass("SCShareableContent"))
+	filter := objc.ID(objc.GetClass("SCContentFilter"))
+	return content != 0 && filter != 0 &&
+		objc.Send[bool](content, objc.RegisterName("respondsToSelector:"),
+			objc.RegisterName("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:")) &&
+		objc.Send[bool](filter, objc.RegisterName("instancesRespondToSelector:"),
+			objc.RegisterName("initWithDisplay:excludingWindows:"))
+}
+
 func (quartzDesktop) CaptureFeatures(ctx context.Context) (string, string) {
 	if ctx.Err() != nil {
 		return "none", "none"
@@ -69,7 +108,8 @@ func (quartzDesktop) CaptureFeatures(ctx context.Context) (string, string) {
 	if sckStreamStatusEnabled() && screenCaptureStreamAvailable() {
 		damage = "scstream_status"
 	}
-	if screenCaptureKitAvailable() {
+	if (sckDisplayCaptureEnabled() && sckDisplayCaptureAvailable()) ||
+		(sckWindowCaptureEnabled() && screenCaptureKitAvailable()) {
 		return "screencapturekit", damage
 	}
 	q, err := beginQuartz(ctx)
@@ -139,6 +179,59 @@ func (q *quartzAPI) captureSCKWindow(ctx context.Context, windowID uint32, windo
 	out := image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
 	draw.Draw(out, out.Bounds(), full, crop.Min, draw.Src)
 	return out, nil
+}
+
+func (q *quartzAPI) captureSCKDisplay(ctx context.Context, displayID uint32, displayBounds image.Rectangle, outputWidth, outputHeight int) (image.Image, error) {
+	if !sckDisplayCaptureAvailable() || outputWidth <= 0 || outputHeight <= 0 {
+		return nil, ErrUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, sckRequestTimeout)
+	defer cancel()
+	select {
+	case sckRequestSlot <- struct{}{}:
+		defer func() { <-sckRequestSlot }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	runtime.LockOSThread()
+	pool := objc.Send[objc.ID](objc.ID(objc.GetClass("NSAutoreleasePool")), objc.RegisterName("new"))
+	defer func() {
+		if pool != 0 {
+			objc.Send[uintptr](pool, objc.RegisterName("drain"))
+		}
+		runtime.UnlockOSThread()
+	}()
+
+	filter, err := sckFilterForDisplay(ctx, displayID)
+	if err != nil {
+		return nil, err
+	}
+	defer objc.Send[uintptr](filter, objc.RegisterName("release"))
+
+	configClass := objc.ID(objc.GetClass("SCStreamConfiguration"))
+	config := objc.Send[objc.ID](configClass, objc.RegisterName("new"))
+	if config == 0 {
+		return nil, fmt.Errorf("%w: ScreenCaptureKit configuration allocation failed", ErrUnavailable)
+	}
+	defer objc.Send[uintptr](config, objc.RegisterName("release"))
+	if !sckConfigureScreenshot(config, outputWidth, outputHeight) {
+		return nil, fmt.Errorf("%w: ScreenCaptureKit configuration selectors are unavailable", ErrUnavailable)
+	}
+
+	screenshot, err := q.sckScreenshot(ctx, filter, config)
+	if err != nil {
+		return nil, err
+	}
+	defer q.release(screenshot)
+	img, err := q.cgImageRGBA(ctx, screenshot, outputWidth, outputHeight)
+	if err != nil {
+		return nil, err
+	}
+	if displayBounds.Empty() || img.Bounds().Dx() != outputWidth || img.Bounds().Dy() != outputHeight {
+		return nil, fmt.Errorf("%w: ScreenCaptureKit display frame geometry mismatch", ErrWindowChanging)
+	}
+	return img, nil
 }
 
 type sckContentResult struct {
@@ -239,50 +332,7 @@ func sckFilterForDisplay(ctx context.Context, displayID uint32) (objc.ID, error)
 	return initialized, nil
 }
 
-func (q *quartzAPI) captureSCKDisplay(ctx context.Context, displayID uint32, width, height int) (image.Image, error) {
-	if !screenCaptureKitAvailable() || width <= 0 || height <= 0 {
-		return nil, ErrUnavailable
-	}
-	ctx, cancel := context.WithTimeout(ctx, sckRequestTimeout)
-	defer cancel()
-	select {
-	case sckRequestSlot <- struct{}{}:
-		defer func() { <-sckRequestSlot }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	runtime.LockOSThread()
-	pool := objc.Send[objc.ID](objc.ID(objc.GetClass("NSAutoreleasePool")), objc.RegisterName("new"))
-	defer func() {
-		if pool != 0 {
-			objc.Send[uintptr](pool, objc.RegisterName("drain"))
-		}
-		runtime.UnlockOSThread()
-	}()
-
-	filter, err := sckFilterForDisplay(ctx, displayID)
-	if err != nil {
-		return nil, err
-	}
-	defer objc.Send[uintptr](filter, objc.RegisterName("release"))
-	configClass := objc.ID(objc.GetClass("SCStreamConfiguration"))
-	config := objc.Send[objc.ID](configClass, objc.RegisterName("new"))
-	if config == 0 {
-		return nil, fmt.Errorf("%w: ScreenCaptureKit configuration allocation failed", ErrUnavailable)
-	}
-	defer objc.Send[uintptr](config, objc.RegisterName("release"))
-	if !sckConfigureScreenshot(config, width, height) {
-		return nil, fmt.Errorf("%w: ScreenCaptureKit display configuration selectors are unavailable", ErrUnavailable)
-	}
-	screenshot, err := q.sckScreenshot(ctx, filter, config)
-	if err != nil {
-		return nil, err
-	}
-	defer q.release(screenshot)
-	return q.cgImageRGBA(ctx, screenshot, width, height)
-}
-
-func (q *quartzAPI) captureSCKDesktop(ctx context.Context, rect image.Rectangle, displays []Display) (image.Image, error) {
+func (q *quartzAPI) captureSCKDesktop(ctx context.Context, rect image.Rectangle, displays []Display, nativeSize bool) (image.Image, error) {
 	if rect.Empty() {
 		return nil, ErrUnavailable
 	}
@@ -298,7 +348,7 @@ func (q *quartzAPI) captureSCKDesktop(ctx context.Context, rect image.Rectangle,
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid macOS display identity", ErrUnavailable)
 		}
-		frame, err := q.captureSCKDisplay(ctx, uint32(id64), db.Dx(), db.Dy())
+		frame, err := q.captureSCKDisplay(ctx, uint32(id64), db, db.Dx(), db.Dy())
 		if err != nil {
 			return nil, err
 		}
@@ -314,7 +364,7 @@ func (q *quartzAPI) captureSCKDesktop(ctx context.Context, rect image.Rectangle,
 		return nil, fmt.Errorf("%w: ScreenCaptureKit found no display pixels for capture", ErrUnavailable)
 	}
 	w, h := CaptureSize(rect)
-	if w == canvas.Bounds().Dx() && h == canvas.Bounds().Dy() {
+	if nativeSize || w == canvas.Bounds().Dx() && h == canvas.Bounds().Dy() {
 		return canvas, nil
 	}
 	out := image.NewRGBA(image.Rect(0, 0, w, h))

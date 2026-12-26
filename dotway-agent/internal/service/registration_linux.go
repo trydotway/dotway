@@ -5,7 +5,6 @@ package service
 import (
 	"context"
 	"errors"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,7 +26,7 @@ func registeredConfig(ctx context.Context) (Config, error) {
 	// Check the effective manager registration before adopting the file's
 	// profile. Drop-ins or a stale loaded unit could otherwise select another
 	// profile even though the generated file still looks valid.
-	out, err := exec.CommandContext(ctx, "systemctl", "--user", "show", Name+".service",
+	out, err := userSystemctl(ctx, "show", Name+".service",
 		"--no-pager", "--property=FragmentPath,DropInPaths,NeedDaemonReload").Output()
 	if err != nil {
 		if ctx.Err() != nil {

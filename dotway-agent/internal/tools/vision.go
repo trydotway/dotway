@@ -36,6 +36,16 @@ type desktopFrame struct {
 	bound         bool
 }
 
+func (v *visionRuntime) inputBackend() computer.Backend {
+	if v != nil && v.udr != nil {
+		_, input := v.udr.UDRFeatures()
+		if input {
+			return v.udr
+		}
+	}
+	return v.backend
+}
+
 type desktopActor struct {
 	device string
 	actor  string
@@ -59,14 +69,19 @@ type desktopWatch struct {
 }
 
 type visionRuntime struct {
+	readable      sync.Map // see fieldWatch
 	standby       standbyPool
+	sessions      taskSessions
 	blocked       func() bool
 	backend       computer.Backend
 	indicator     computer.ControlIndicator
+	udr           *computer.UDRAdapter
+	udrState      udrFeatureState
 	scopes        desktopGrants
 	legacyDesktop bool
 	calls         chan struct{}
 	localStop     func()
+	taskContexts  *TaskContextRegistry
 	stateRevision func() int64
 	epoch         uint64 // Local input generation; it does not track external user or application changes.
 
@@ -78,21 +93,37 @@ type visionRuntime struct {
 	frame      *desktopFrame
 	watches    map[desktopActor]*desktopWatch
 	space      *spaceRecord // geometry of the latest contract-v2 observation
+	controls   *controlList // the numbers of the last list of controls
 	semantic   *semanticBatch
+
+	actMu       sync.Mutex // desktop.act (Spec 014)
+	act         *actView
+	actTimer    *time.Timer
+	actPlatform string // tests only
 }
 
 // deviceGrant authorizes every controllable application once the device
 // owner has turned on Computer Use in the Dotway Portal. The Gateway asserts
 // that grant on each request frame; guard refuses desktop work without it.
-// Uncontrollable windows (Dotway itself, the desktop shell, elevated, secure
-// or unidentified windows) stay masked and refused by checkScope.
+// Uncontrollable windows (Dotway itself, sign-in and consent, password managers,
+// programs with more rights than the Agent, unidentified windows and, except on
+// Windows, the desktop shell) stay masked and refused by checkScope.
 type deviceGrant struct{}
 
 func (deviceGrant) Allows(scopeID string) bool { return scopeID != "" }
 func (deviceGrant) Generation() uint64         { return 0 }
 
-func registerVision(r *engine.Registry, ctx context.Context, _ string) {
+func registerVision(r *engine.Registry, ctx context.Context, stateDir string) {
+	registerVisionWithTaskContext(r, ctx, stateDir, nil)
+}
+
+func registerVisionWithTaskContext(r *engine.Registry, ctx context.Context, _ string, taskContexts *TaskContextRegistry) {
 	legacy := os.Getenv("DOTWAY_LEGACY_DESKTOP_USE") == "1"
+	native := computer.New()
+	// The badge and its Stop belong to the native backend even when the display
+	// runtime wraps it.
+	indicator, _ := native.(computer.ControlIndicator)
+	backend, udrAdapter, udr := desktopBackendForSession(ctx, native)
 	if ctx != nil {
 		mode := "device_grant"
 		if computerUseBlocked() {
@@ -101,11 +132,18 @@ func registerVision(r *engine.Registry, ctx context.Context, _ string) {
 			mode = "legacy_opt_in"
 		}
 		if manager, err := policy.Global(); err == nil {
-			manager.Audit(policy.DesktopModeEvent, "success", map[string]any{"scope_mode": mode})
+			manager.Audit(policy.DesktopModeEvent, "success", map[string]any{
+				"scope_mode":            mode,
+				"udr_capture_requested": udr.CaptureRequested,
+				"udr_capture_active":    udr.CaptureActive,
+				"udr_input_requested":   udr.InputRequested,
+				"udr_input_active":      udr.InputActive,
+			})
 		}
 	}
 	_ = registerVisionRuntime(r, &visionRuntime{
-		backend: computer.New(), scopes: deviceGrant{}, legacyDesktop: legacy, blocked: computerUseBlocked,
+		backend: backend, udr: udrAdapter, udrState: udr, indicator: indicator,
+		scopes: deviceGrant{}, legacyDesktop: legacy, blocked: computerUseBlocked, taskContexts: taskContexts,
 	})
 }
 
@@ -162,6 +200,9 @@ func registerVisionRuntime(r *engine.Registry, vision *visionRuntime) error {
 		"desktop.read_clipboard":   vision.readDesktopClipboard,
 		"desktop.write_clipboard":  vision.writeDesktopClipboard,
 	}
+	if desktopActEnabled() {
+		handlers["desktop.act"] = vision.desktopAct
+	}
 	for name, handler := range handlers {
 		// Capabilities only reports state, so it explains a missing grant
 		// instead of failing; every other desktop tool needs the grant.
@@ -186,6 +227,15 @@ func desktopControlMode(name string, args map[string]any) (computer.ControlMode,
 		return computer.ControlObserving, true
 	case "desktop.click", "desktop.type", "desktop.write_clipboard":
 		return computer.ControlControlling, true
+	case "desktop.act":
+		raw, _ := args["steps"].([]any)
+		for _, item := range raw {
+			step, _ := item.(map[string]any)
+			if kind, _ := step["action"].(string); kind != "wait" && kind != "zoom" {
+				return computer.ControlControlling, true
+			}
+		}
+		return computer.ControlObserving, true
 	case "desktop.use":
 		raw, ok := args["actions"].([]any)
 		if !ok || len(raw) == 0 {
@@ -230,7 +280,14 @@ func localStopResult(result any) (any, bool) {
 
 func (v *visionRuntime) withControlIndicator(ctx context.Context, name string, args map[string]any, handler engine.Handler) (any, error) {
 	mode, active := desktopControlMode(name, args)
-	if !active || v.indicator == nil {
+	if !active {
+		return handler(ctx, args)
+	}
+	ctx = v.workContext(ctx, name, args)
+	if v.indicator == nil {
+		if err := v.keepLit(ctx); err != nil {
+			return nil, err
+		}
 		return handler(ctx, args)
 	}
 	// Do not flash or create an inaccessible overlay for a locked, detached or
@@ -239,8 +296,12 @@ func (v *visionRuntime) withControlIndicator(ctx context.Context, name string, a
 		v.revokePresentation()
 		return nil, err
 	}
+	if err := v.keepLit(ctx); err != nil {
+		v.revokePresentation()
+		return nil, err
+	}
 	key := v.presentationKey(ctx)
-	lease, err := v.beginPresentation(ctx, key, mode)
+	lease, err := v.beginPresentation(withTaskLabel(ctx, name, args), key, mode)
 	if err != nil {
 		return nil, fmt.Errorf("%w: Dotway Agent indicator could not be shown", errors.Join(computer.ErrUnavailable, err))
 	}
@@ -249,6 +310,9 @@ func (v *visionRuntime) withControlIndicator(ctx context.Context, name string, a
 	released := false
 	defer func() {
 		if !released {
+			if v.taskContexts != nil {
+				v.taskContexts.RetireLease(lease, "call_cleanup")
+			}
 			_ = lease.Close()
 		}
 	}()
@@ -260,7 +324,11 @@ func (v *visionRuntime) withControlIndicator(ctx context.Context, name string, a
 		if v.localStop != nil {
 			v.localStop()
 		}
+		if v.taskContexts != nil {
+			v.taskContexts.RetireAll("local_stop")
+		}
 		v.stopAllWatches()
+		v.endSessions("the person pressed Stop")
 	}
 	finished := make(chan struct{})
 	joined := make(chan struct{})
@@ -289,6 +357,9 @@ func (v *visionRuntime) withControlIndicator(ctx context.Context, name string, a
 	if callErr == nil && cause == nil && payload["isError"] != true && !signalled(lease.Stopped()) && v.parkPresentation(ctx, key, lease, mode) {
 		released = true
 	} else {
+		if v.taskContexts != nil {
+			v.taskContexts.RetireLease(lease, "call_finished")
+		}
 		closeErr = lease.Close()
 		released = true
 		if signalled(lease.Stopped()) && !errors.Is(cause, computer.ErrLocalStop) {
@@ -305,6 +376,22 @@ func (v *visionRuntime) withControlIndicator(ctx context.Context, name string, a
 	return result, errors.Join(callErr, closeErr)
 }
 
+// keepLit wakes the display and keeps it on. On a sleeping display programs do
+// not paint, so pictures would show an old state, and input would hit something
+// nobody can see.
+func (v *visionRuntime) keepLit(ctx context.Context) error {
+	keeper, ok := v.backend.(computer.DisplayKeeper)
+	if !ok || v.backend.CheckCaptureSession(ctx) != nil {
+		return nil // the tool itself reports a locked desktop
+	}
+	woken, err := keeper.KeepDisplayOn(ctx)
+	if err != nil || !woken {
+		return err
+	}
+	v.invalidateFrame()
+	return v.backend.CheckCaptureSession(ctx) // Windows may ask for the sign-in now
+}
+
 func (v *visionRuntime) guard(handler engine.Handler, name string, needsGrant bool) engine.Handler {
 	return func(ctx context.Context, args map[string]any) (any, error) {
 		if v.backend == nil {
@@ -313,6 +400,7 @@ func (v *visionRuntime) guard(handler engine.Handler, name string, needsGrant bo
 		blocked := v.computerUseBlocked()
 		if !computerUseGranted(ctx) || blocked {
 			v.revokePresentation()
+			v.endSessions("Computer Use was turned off")
 		}
 		if needsGrant && blocked {
 			return nil, fmt.Errorf("%w: Computer Use is off for this device; the owner must re-enable it in the Dotway Portal or Desktop App", computer.ErrUnavailable)
@@ -327,6 +415,11 @@ func (v *visionRuntime) guard(handler engine.Handler, name string, needsGrant bo
 		if _, err := policy.Global(); err != nil {
 			v.revokePresentation()
 			return nil, errors.New("desktop policy is unavailable")
+		}
+		if step := sessionStep(name, args); step != nil {
+			// A player that waits must not keep the other one from moving. The
+			// session takes the slot below itself, for each move and look.
+			return v.desktopSession(computer.WithShellSurfaces(ctx, computerUseShowShell()), step)
 		}
 		// Serialize desktop work. In particular, concurrent input cannot
 		// interrupt a native down/up pair or interleave text with a click.
@@ -405,6 +498,24 @@ func (v *visionRuntime) captureWithOptions(ctx context.Context, region *image.Re
 	}
 	defer release()
 	return v.captureWithOptionsHeld(ctx, region, opts, previous)
+}
+
+const standaloneCaptureBound = 1200 * time.Millisecond
+
+// captureStandalone serves screen_capture and screen_capture_region. It looks
+// again for a short time while windows open, close or move. It sends no input
+// and reports every other error at once.
+func (v *visionRuntime) captureStandalone(ctx context.Context, region *image.Rectangle, opts screenCaptureOptions) (*desktopFrame, error) {
+	deadline := time.Now().Add(standaloneCaptureBound)
+	for {
+		frame, err := v.captureWithOptions(ctx, region, opts, nil)
+		if err == nil || !errors.Is(err, computer.ErrWindowChanging) || time.Now().After(deadline) {
+			return frame, err
+		}
+		if sleepCtx(ctx, 80*time.Millisecond) != nil {
+			return nil, err
+		}
+	}
 }
 
 func (v *visionRuntime) captureWithOptionsHeld(ctx context.Context, region *image.Rectangle, opts screenCaptureOptions, previous *desktopFrame) (*desktopFrame, error) {
@@ -557,7 +668,7 @@ func (v *visionRuntime) screenCapture(ctx context.Context, args map[string]any) 
 		return nil, err
 	}
 	ctx = withFullDisplayCapture(ctx)
-	frame, err := v.captureWithOptions(ctx, nil, opts, nil)
+	frame, err := v.captureStandalone(ctx, nil, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -614,7 +725,7 @@ func (v *visionRuntime) screenCaptureRegion(ctx context.Context, args map[string
 		return nil, err
 	}
 	rect := image.Rectangle{Min: point, Max: point.Add(image.Pt(w, h))}
-	frame, err := v.captureWithOptions(ctx, &rect, opts, nil)
+	frame, err := v.captureStandalone(ctx, &rect, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -629,6 +740,7 @@ const (
 )
 
 func (v *visionRuntime) stopAllWatches() {
+	v.dropActView()
 	v.watchMu.Lock()
 	defer v.watchMu.Unlock()
 	for actor, watch := range v.watches {
@@ -1088,6 +1200,31 @@ func (v *visionRuntime) invalidateFrame() {
 		}
 	}
 	v.watchMu.Unlock()
+	if v.udr != nil {
+		v.udr.InvalidateObservation()
+	}
+	v.epoch++
+}
+
+// invalidateInputFrame clears the externally visible observation cache before
+// dispatch while preserving the UDR FrameID just long enough for the selected
+// UDR input primitive to validate and consume it. The adapter invalidates that
+// FrameID itself after any completed or outcome-unknown effect.
+func (v *visionRuntime) invalidateInputFrame() {
+	v.watchMu.Lock()
+	v.frame = nil
+	for _, watch := range v.watches {
+		if watch != nil {
+			watch.frame = nil
+		}
+	}
+	v.watchMu.Unlock()
+	if v.udr != nil {
+		_, input := v.udr.UDRFeatures()
+		if !input {
+			v.udr.InvalidateObservation()
+		}
+	}
 	v.epoch++
 }
 
@@ -1105,8 +1242,8 @@ func (v *visionRuntime) desktopClick(ctx context.Context, args map[string]any) (
 	if err != nil {
 		return nil, err
 	}
-	v.invalidateFrame()
-	if err := v.backend.Click(ctx, p, button, double); err != nil {
+	v.invalidateInputFrame()
+	if err := v.inputBackend().Click(ctx, p, button, double); err != nil {
 		return nil, err
 	}
 	return desktopResult("Click completed", map[string]any{"x": p.X, "y": p.Y, "button": button, "double": double, "state_epoch": v.epoch}), nil
@@ -1127,8 +1264,8 @@ func (v *visionRuntime) desktopType(ctx context.Context, args map[string]any) (a
 		return nil, err
 	}
 	target, targetErr := v.backend.ActiveWindow(ctx)
-	v.invalidateFrame()
-	if err := v.backend.Type(ctx, value, time.Duration(interval)*time.Millisecond); err != nil {
+	v.invalidateInputFrame()
+	if err := v.inputBackend().Type(ctx, value, time.Duration(interval)*time.Millisecond); err != nil {
 		return nil, err
 	}
 	state := map[string]any{"characters": count, "interval_ms": interval, "state_epoch": v.epoch}

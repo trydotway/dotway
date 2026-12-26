@@ -11,6 +11,10 @@ func RegisterCore(r *engine.Registry, stateDir string) error {
 }
 
 func RegisterCoreForSession(ctx context.Context, r *engine.Registry, stateDir string) error {
+	return RegisterCoreForSessionWithTaskContext(ctx, r, stateDir, nil)
+}
+
+func RegisterCoreForSessionWithTaskContext(ctx context.Context, r *engine.Registry, stateDir string, taskContexts *TaskContextRegistry) error {
 	pairs := map[string]engine.Handler{
 		"read_file":           readFile,
 		"read_multiple_files": readMultipleFiles,
@@ -30,7 +34,7 @@ func RegisterCoreForSession(ctx context.Context, r *engine.Registry, stateDir st
 	registerProcess(r)
 	registerState(r)
 	checkpointStore{stateDir: stateDir}.register(r)
-	registerVision(r, ctx, stateDir)
+	registerVisionWithTaskContext(r, ctx, stateDir, taskContexts)
 	registerPDF(r)
 	if err := registerPrivileged(r); err != nil {
 		return err

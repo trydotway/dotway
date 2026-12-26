@@ -24,11 +24,28 @@ func (v *visionRuntime) desktopCapabilities(ctx context.Context, _ map[string]an
 		"masking": false, "keys": false, "drag": false, "semantic": false, "semantic_invoke": false, "available": false,
 		"device_grant": granted, "blocked_locally": computerUseBlocked(),
 		"shell_surfaces": computer.ShellSurfacesMasked,
-		"golden_control": false, "local_stop": false,
+		"click_by_text":  false, "control_list": false, "press": false, "golden_control": false, "local_stop": false,
+		"udr_capture_requested": v.udrState.CaptureRequested,
+		"udr_capture_active":    v.udrState.CaptureActive,
+		"udr_input_requested":   v.udrState.InputRequested,
+		"udr_input_active":      v.udrState.InputActive,
 	}
-	if _, ok := v.backend.(computer.ControlIndicator); ok {
+	_, indicator := v.backend.(computer.ControlIndicator)
+	if indicator || v.indicator != nil {
 		state["golden_control"] = true
 		state["local_stop"] = true
+	}
+	if v.udrState.Reason != "" {
+		state["udr_reason"] = v.udrState.Reason
+	}
+	if v.udr != nil {
+		if caps, err := v.udr.RuntimeCapabilities(ctx); err == nil {
+			state["udr_display_ready"] = caps.DisplayReady
+			state["udr_display_backend"] = caps.DisplayBackend
+			state["udr_input_ready"] = caps.InputReady
+			state["udr_input_backend"] = caps.InputBackend
+			state["udr_session_state"] = caps.SessionState
+		}
 	}
 	if computerUseShowShell() {
 		state["shell_surfaces"] = computer.ShellSurfacesVisible
@@ -97,13 +114,37 @@ func (v *visionRuntime) desktopCapabilities(ctx context.Context, _ map[string]an
 			semantic = semantic && reporter.SemanticAvailable(ctx)
 		}
 		state["semantic"] = semantic && masking
+		_, finder := v.backend.(computer.ControlFinder)
+		_, presser := v.backend.(computer.ControlPresser)
+		state["click_by_text"], state["control_list"], state["press"] = finder, finder, finder && presser
 		// Semantic invoke is exposed only after native qualification (T902).
 		_, invoke := v.backend.(computer.SemanticInvoker)
 		state["semantic_invoke"] = invoke && semantic && masking
+		v.describeDesktop(ctx, state)
 	}
 	raw, err := json.Marshal(state)
 	if err != nil {
 		return nil, err
 	}
 	return desktopResult(string(raw), state), nil
+}
+
+// describeDesktop adds what screen_get_displays and screen_get_active_window
+// answer, under the same rules, so that a session starts with one call. A part
+// that cannot be read is left out: the capabilities themselves still hold.
+func (v *visionRuntime) describeDesktop(ctx context.Context, state map[string]any) {
+	if displays, err := v.backend.Displays(ctx); err == nil {
+		state["displays"] = numberedDisplays(displays) // display 1 is the first
+	}
+	_, state["move_window"] = v.backend.(computer.WindowPlacer)
+	_, state["background"] = v.backend.(computer.WindowFinder)
+	window, err := v.backend.ActiveWindow(ctx)
+	if err != nil {
+		return
+	}
+	if v.scoped(ctx) {
+		state["active_window"] = scopeSafeWindow(window, v.checkScope(ctx, window) == nil)
+		return
+	}
+	state["active_window"] = window
 }

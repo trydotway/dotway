@@ -108,7 +108,7 @@ func unpack(path, dir, version, revision, channel string) error {
 			return errors.New("corrupt payload")
 		}
 	}
-	data, err := root.ReadFile("payload.json")
+	data, err := os.ReadFile(filepath.Join(dir, "payload.json"))
 	if err != nil {
 		return err
 	}

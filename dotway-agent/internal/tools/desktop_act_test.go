@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/jpeg"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -223,7 +224,8 @@ func TestDesktopActClickTypeAndReport(t *testing.T) {
 	act(t, v, nil)
 	state, text, picture := act(t, v, actStepsArg(actClickButton(),
 		map[string]any{"action": "press", "text": "Primary + A"}, map[string]any{"action": "type", "text": "xin chào"}))
-	if got := strings.Join(d.events, "|"); got != "click left 1 (410,340)|key ctrl+a" {
+	all, _ := parseActChord("Primary + A", runtime.GOOS) // Command on a Mac
+	if got := strings.Join(d.events, "|"); got != "click left 1 (410,340)|key "+all.String() {
 		t.Fatalf("events = %s", got)
 	}
 	// Select all in an empty box shows nothing, so the text must not follow.

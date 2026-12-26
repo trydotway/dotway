@@ -21,15 +21,18 @@ jobs:
         with:
           go-version-file: dotway-agent/go.mod
           cache-dependency-path: dotway-agent/go.sum
-      # The first command of Windows PowerShell on a fresh runner reads every
-      # installed module and can take longer than the tests wait.
+      # The Agent starts commands with a small environment. Windows PowerShell
+      # then does not find the module list of the runner image, reads every
+      # module again and needs longer than the tests wait. This writes the list
+      # to the usual place.
       - name: Prepare Windows PowerShell
         if: runner.os == 'Windows'
         shell: cmd
         run: |
           set PSModulePath=
-          powershell.exe -NoProfile -Command "$t = Get-Date; Write-Output ready; Start-Sleep -Seconds 15; Write-Output ((Get-Date) - $t).TotalSeconds"
-          powershell.exe -NoProfile -Command "Write-Output ready"
+          set PSModuleAnalysisCachePath=
+          powershell.exe -NoProfile -Command "Write-Output ready; Start-Sleep -Seconds 20"
+          powershell.exe -NoProfile -Command "Write-Output again"
       - name: Test
         working-directory: dotway-agent
         run: go test ./...

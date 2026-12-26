@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,5 +132,84 @@ func TestRunnerCancellationDuringReconnectPersistsStoppedStatus(t *testing.T) {
 	}
 	if lifecycle.State != "stopped" || lifecycle.Details["reason"] != "agent_stopped" {
 		t.Fatalf("final lifecycle diagnostic = %+v, want stopped/agent_stopped", lifecycle)
+	}
+}
+
+// A computer that the plan does not cover waits and comes back by itself; it is
+// neither signed out nor asked to sign in again.
+func TestPausedByPlanWaitsAndComesBack(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	old := suspendedRetry
+	suspendedRetry = 40 * time.Millisecond
+	defer func() { suspendedRetry = old }()
+	stateDir := t.TempDir()
+	identity, err := LoadOrCreateIdentity(stateDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paused atomic.Bool
+	var asked atomic.Int32
+	paused.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		switch {
+		case r.URL.Path == "/agent/v3/connect" && paused.Load():
+			w.WriteHeader(http.StatusLocked)
+		case paused.Load():
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"device access suspended","code":"DEVICE_SUSPENDED"}`))
+		case r.URL.Path == "/api/v3/enrollment/status":
+			_, _ = w.Write([]byte(`{"request_id":"request","status":"approved"}`))
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer server.Close()
+	if err = SavePairing(stateDir, Pairing{Server: server.URL, DeviceID: identity.DeviceID, RequestID: "request", ApprovalStatus: "approved"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{ServerURL: server.URL, StateDir: stateDir, MaxBackoff: time.Second}
+	client, err := NewClient(cfg, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry, err := engine.NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, err := NewRunner(cfg, identity, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, wait := range map[string]func(context.Context) error{"start": client.WaitUntilApproved, "connection": runner.Run} {
+		paused.Store(true)
+		asked.Store(0)
+		done := make(chan error, 1)
+		go func() { done <- wait(t.Context()) }()
+		deadline := time.Now().Add(5 * time.Second)
+		for asked.Load() < 3 {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: asked %d times", name, asked.Load())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if lifecycle, _ := ReadLifecycle(stateDir); lifecycle.State != "suspended" || lifecycle.Details["reason"] != "plan_limit" {
+			t.Fatalf("%s: %+v", name, lifecycle)
+		}
+		paused.Store(false)
+		select {
+		case err = <-done: // the server above ends the connection with a lost approval
+			if name == "start" && err != nil || name == "connection" && !errors.Is(err, ErrRevoked) {
+				t.Fatalf("%s: %v", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not go on", name)
+		}
+	}
+	if pairing, err := LoadPairing(stateDir); err != nil || pairing.ApprovalStatus != "approved" {
+		t.Fatalf("the approval was lost: %+v %v", pairing, err)
+	}
+	if AuthenticationFailure(ErrSuspended) {
+		t.Fatal("a pause would sign the computer out")
 	}
 }

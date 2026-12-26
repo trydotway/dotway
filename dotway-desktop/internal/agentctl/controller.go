@@ -80,6 +80,13 @@ func (s Status) AgentPID() (int, bool) {
 	return 0, false
 }
 
+// PausedByPlan is the state of an approved computer that the plan of the account
+// does not cover. The Agent keeps asking and connects by itself.
+const (
+	PausedByPlan = "Paused by your plan"
+	pausedDetail = "Free covers one computer. In the Portal under Plan & Billing, upgrade if needed and press Restore. This computer then connects by itself."
+)
+
 func (s Status) Presentation() (string, string) {
 	// Durable authorization errors survive a missing/invalid pairing cache.
 	switch s.Lifecycle.State {
@@ -96,6 +103,8 @@ func (s Status) Presentation() (string, string) {
 	}
 	running := s.AgentRunning || s.Service.Running
 	switch s.Lifecycle.State {
+	case "suspended":
+		return PausedByPlan, pausedDetail
 	case "ready":
 		if running {
 			return "Connected", "Agent is running and connected to the Gateway."
@@ -185,6 +194,8 @@ func ActionErrorMessage(err error) string {
 			return "This computer needs a new approval. Turn the switch on to sign in."
 		case "connect_timeout":
 			return "Dotway runs but cannot reach the Gateway. Check the network."
+		case "plan_limit":
+			return pausedDetail
 		case "service_unavailable", "start_failed":
 			return "The background Agent could not start. Open Diagnostics for the reason."
 		case "busy":

@@ -176,6 +176,8 @@ func collectDiagnostics(in diagnosticsInput) diagnosticsReport {
 	if lifecycle, err := remote.ReadLifecycle(in.stateDir); err == nil {
 		rep.Lifecycle = lifecycle.State
 		switch lifecycle.State {
+		case "suspended":
+			attend("The plan of the account does not cover this computer; in the Portal under Plan & Billing, upgrade if needed and restore it.")
 		case "degraded", "failed", "revoked":
 			attend(fmt.Sprintf("The Agent last reported lifecycle state %q; check `dotway-agent status`.", lifecycle.State))
 		}

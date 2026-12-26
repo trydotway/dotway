@@ -190,8 +190,12 @@ func (c *Client) postJSON(ctx context.Context, route string, input any, output a
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var payload struct {
 			Error string `json:"error"`
+			Code  string `json:"code"`
 		}
 		_ = json.Unmarshal(raw, &payload)
+		if payload.Code == "DEVICE_SUSPENDED" {
+			return ErrSuspended
+		}
 		kind := strings.TrimSpace(payload.Error)
 		if kind == "" {
 			kind = "http_error"
@@ -334,6 +338,9 @@ func (c *Client) Status(ctx context.Context, pairing Pairing) (string, Pairing, 
 	}
 	if pairing.EnrollmentBinding != "" && response.EnrollmentBinding != pairing.EnrollmentBinding {
 		return "", pairing, fmt.Errorf("%w: enrollment generation changed", ErrIdentityMismatch)
+	}
+	if response.Status == "suspended" { // a Gateway before 27 December 2026
+		return "", pairing, ErrSuspended
 	}
 	pairing.AuthContext = firstValue(pairing.AuthContext, response.AuthContext)
 	pairing.OwnerBinding = firstValue(pairing.OwnerBinding, response.OwnerBinding)

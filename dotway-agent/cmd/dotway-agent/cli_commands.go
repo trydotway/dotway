@@ -360,6 +360,7 @@ func (c *cli) home() error {
 		c.next("dotway up", tr("connect this computer"))
 	case !state.Service.Running:
 		c.next("dotway up", tr("turn Dotway on"))
+	case state.Suspended(): // printStatus says what to do
 	default:
 		c.next("dotway doctor", tr("find out what is wrong"))
 	}
@@ -424,6 +425,8 @@ func headline(state control.State) (string, cliui.Tone) {
 		return tr("Sign in again"), cliui.Warn
 	case !state.Wanted:
 		return tr("Off"), cliui.Muted
+	case state.Suspended():
+		return tr("Paused by your plan"), cliui.Warn
 	case !state.Service.Running:
 		return tr("Offline"), cliui.Bad
 	case state.Lifecycle.State == "reconnecting":
@@ -468,6 +471,10 @@ func (c *cli) printStatus(profile control.Profile, state control.State) {
 		version.Tone = cliui.Warn
 	}
 	t.Rows(append(rows, version))
+	if state.Wanted && state.Suspended() {
+		t.Println("")
+		c.planHelp(profile.Server)
+	}
 }
 
 // foreground keeps the Agent in this window. It is the fallback where no

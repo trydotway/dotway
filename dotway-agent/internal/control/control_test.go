@@ -402,3 +402,27 @@ func TestAnotherGatewayNeedsALogoutFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPlanLimitKeepsTheAgentAndTheApproval(t *testing.T) {
+	f := newFixture(t)
+	f.host.behaviour[cliNew] = lifecycle("suspended")
+	_, err := f.up(t, UpOptions{})
+	wantCode(t, err, CodePlanLimit)
+	if !f.host.running || f.host.signIns != 1 {
+		t.Fatalf("running %v, signIns %d", f.host.running, f.host.signIns)
+	}
+
+	g := connectedWith(t, cliNew)
+	_ = remote.WriteLifecycle(g.state, "suspended", nil)
+	g.host.behaviour[cliNew] = lifecycle("suspended")
+	before := g.host.signIns
+	_, err = g.up(t, UpOptions{})
+	wantCode(t, err, CodePlanLimit)
+	if !g.host.running || g.host.signIns != before {
+		t.Fatalf("running %v, asked for a new approval %v", g.host.running, g.host.signIns != before)
+	}
+	g.host.behaviour[cliNew] = connects // the owner has restored it
+	if _, err = g.up(t, UpOptions{}); err != nil || g.host.signIns != before {
+		t.Fatalf("%v, asked for a new approval %v", err, g.host.signIns != before)
+	}
+}

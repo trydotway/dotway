@@ -20,6 +20,7 @@ var lifecycleStates = map[string]bool{
 	"healthy": true, "degraded": true, "updating": true,
 	"expected_reboot": true, "expected_shutdown": true,
 	"auth_required": true, "revoked": true, "failed": true,
+	"suspended": true, // approved, but not covered by the plan of the account
 }
 
 func DefaultStateDir() (string, error) {

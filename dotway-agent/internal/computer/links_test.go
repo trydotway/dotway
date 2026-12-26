@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -64,6 +65,9 @@ func TestNormalizeLinkRefuses(t *testing.T) {
 
 func linkFixture(t *testing.T) (linuxDesktopConfig, string, func(name, content string)) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no executable files in the sense of a Linux application entry")
+	}
 	root := t.TempDir()
 	write := func(name, content string) {
 		path := filepath.Join(root, name)

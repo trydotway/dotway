@@ -137,13 +137,16 @@ func TestToolRequestsAreRefused(t *testing.T) {
 	if _, err := c.Ask(t.Context(), "t1", "low", "", "x", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.request(t.Context(), "model/list", map[string]any{}, nil); err != nil {
-		t.Fatal(err)
-	}
-	for _, m := range *seen {
-		if m["id"] == float64(77) && m["error"] != nil {
-			return
+	for range 100 {
+		if err := c.request(t.Context(), "model/list", map[string]any{}, nil); err != nil {
+			t.Fatal(err)
 		}
+		for _, m := range *seen {
+			if m["id"] == float64(77) && m["error"] != nil {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("the request was not refused")
 }

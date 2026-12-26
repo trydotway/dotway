@@ -41,7 +41,7 @@ test('only a real release number reaches npm', () => {
 
 test('a copy that npm -g does not own is not updated in place', () => {
   const found = (stdout, status = 0) => () => ({ status, stdout });
-  const realpath = (value) => value.replace('/link', '/real');
+  const realpath = (value) => value.replace('link', 'real');
   const home = path.join('/real', 'dotway');
   assert.equal(installedGlobally({ npm: found('/link\n'), realpath, home }), true);
   assert.equal(installedGlobally({ npm: found('/other\n'), realpath, home }), false);

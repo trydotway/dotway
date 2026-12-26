@@ -141,7 +141,7 @@ func actCheckInput(ctx context.Context, p image.Point) error {
 }
 
 func newActRuntime(d *actDesktop) *visionRuntime {
-	return &visionRuntime{backend: d, scopes: deviceGrant{}, blocked: func() bool { return false }, stateRevision: func() int64 { return 1 }}
+	return &visionRuntime{backend: d, scopes: deviceGrant{}, blocked: func() bool { return false }, stateRevision: func() int64 { return 1 }, actPlatform: "linux"}
 }
 
 func act(t *testing.T, v *visionRuntime, args map[string]any) (state map[string]any, text string, picture image.Image) {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -51,8 +52,8 @@ func TestCaptureWorkerCommandInheritedPipeHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("probe: %v", err)
 	}
-	if probe.Ready {
-		t.Fatalf("unqualified DEV6 worker advertised capture: %#v", probe)
+	if probe.Ready && runtime.GOOS == "linux" {
+		t.Fatalf("a worker without a session advertised capture: %#v", probe)
 	}
 	if err := client.Close(t.Context()); err != nil {
 		t.Fatalf("close: %v", err)

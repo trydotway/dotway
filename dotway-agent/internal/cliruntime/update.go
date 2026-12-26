@@ -188,10 +188,14 @@ func unpack(archive, dir string) error {
 	if err != nil {
 		return errors.New("the download could not be opened")
 	}
-	wanted := map[string]os.FileMode{
-		"package/bin/" + commandName():    0o755,
-		"package/LICENSE":                 0o644,
-		"package/THIRD_PARTY_NOTICES.txt": 0o644,
+	type file struct {
+		name string
+		mode os.FileMode
+	}
+	wanted := map[string]file{
+		"package/bin/" + commandName():    {commandName(), 0o755},
+		"package/LICENSE":                 {"LICENSE", 0o644},
+		"package/THIRD_PARTY_NOTICES.txt": {"THIRD_PARTY_NOTICES.txt", 0o644},
 	}
 	found := false
 	for files := tar.NewReader(plain); ; {
@@ -202,12 +206,11 @@ func unpack(archive, dir string) error {
 		if err != nil {
 			return errors.New("the download could not be opened")
 		}
-		mode, ok := wanted[header.Name]
+		target, ok := wanted[header.Name]
 		if !ok || header.Typeflag != tar.TypeReg {
 			continue
 		}
-		name := header.Name[strings.LastIndexByte(header.Name, '/')+1:]
-		out, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		out, err := os.OpenFile(filepath.Join(dir, target.name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, target.mode)
 		if err != nil {
 			return err
 		}
@@ -218,7 +221,7 @@ func unpack(archive, dir string) error {
 		if err != nil {
 			return err
 		}
-		found = found || name == commandName()
+		found = found || target.name == commandName()
 	}
 	if !found {
 		return errors.New("the download has no program for this computer")

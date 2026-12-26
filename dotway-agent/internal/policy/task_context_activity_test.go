@@ -13,6 +13,7 @@ func TestTaskContextRetiredIsShareSafe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer m.Close() // Windows cannot remove an open file
 	m.AuditTaskContextRetired("local_stop", 5, 2, 3, 1, 9, 12*time.Millisecond)
 	m.AuditTaskContextRetired("Private wording", 0, 0, 0, 0, 0, 0)
 	page, err := ReadActivity(path, ActivityQuery{Limit: 10, Event: TaskContextEvent})

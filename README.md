@@ -88,7 +88,7 @@ go run scripts/release/spec013-npm/main.go -version 2.0.0-rc.28 -out /absolute/n
 
 ### Check a release against this source
 
-Builds are reproducible. This gives the `dotway.exe` of the npm package `@trydotway/cli-win32-x64@2.0.0-rc.28`:
+Builds are reproducible. The notes of a release name its source commit. For 2.0.0-rc.28 this gives the `dotway.exe` of the npm package `@trydotway/cli-win32-x64`:
 
 ```sh
 cd dotway-agent

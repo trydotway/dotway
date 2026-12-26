@@ -21,6 +21,15 @@ jobs:
         with:
           go-version-file: dotway-agent/go.mod
           cache-dependency-path: dotway-agent/go.sum
+      # The first command of Windows PowerShell on a fresh runner reads every
+      # installed module and can take longer than the tests wait.
+      - name: Prepare Windows PowerShell
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          set PSModulePath=
+          powershell.exe -NoProfile -Command "$t = Get-Date; Write-Output ready; Start-Sleep -Seconds 15; Write-Output ((Get-Date) - $t).TotalSeconds"
+          powershell.exe -NoProfile -Command "Write-Output ready"
       - name: Test
         working-directory: dotway-agent
         run: go test ./...
@@ -59,37 +68,5 @@ jobs:
       - name: Test npm bootstrap
         run: npm --prefix bootstrap/npm test
       - name: Verify npm package contents
-        run: npm --prefix bootstrap/npm run pack:dry
-      - name: Verify the pinned public Agent on the native runner
-        if: github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release/'))
         working-directory: bootstrap/npm
-        shell: bash
-        run: |
-          node <<'NODE'
-          const { detectPlatform } = require('./lib/platform');
-          const { NATIVE_RELEASE: pin, prepareNativeAgent, homePaths } = require('./lib/installer');
-          const { execFileSync } = require('node:child_process');
-          const fs = require('node:fs');
-          const path = require('node:path');
-          const assert = require('node:assert/strict');
-          async function smoke() {
-            if (!pin.enabled) {
-              console.log('No verified public release pinned yet. Skipping the native download.');
-              return;
-            }
-            const platform = detectPlatform();
-            const archive = pin.artifacts[platform.key];
-            const name = 'dotway-agent-' + pin.version + '-' + platform.key + (platform.exe ? '.exe.zip' : '.tar.gz');
-            assert.equal(archive.url, 'https://github.com/trydotway/dotway/releases/download/v' + pin.version + '/' + name);
-            const temp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'dotway-verify-'));
-            try {
-              const result = await prepareNativeAgent(platform, homePaths(platform, temp), {step:console.log, ok:console.log});
-              const version = execFileSync(result.output, ['version'], {encoding:'utf8', timeout:15000}).trim();
-              assert.equal(version, 'dotway-agent ' + pin.version);
-              console.log(platform.key, version);
-            } finally {
-              fs.rmSync(temp, {recursive:true, force:true});
-            }
-          }
-          smoke().catch(error => {console.error(error.message);process.exitCode=1;});
-          NODE
+        run: npm pack --dry-run

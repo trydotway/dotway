@@ -34,11 +34,17 @@ const (
 )
 
 type observeSpec struct {
-	Mode    string
-	MaxEdge int
-	Format  string
-	Region  image.Rectangle
-	Auto    desktopAutoPolicy
+	Mode     string
+	MaxEdge  int
+	Format   string
+	Region   image.Rectangle
+	Auto     desktopAutoPolicy
+	Controls bool // the numbered list comes with the picture
+	// A part of the window can be named by a place in the last picture, by a
+	// number of the last list or by words, see partRect.
+	Image   bool
+	Control int
+	Text    string
 }
 
 // spaceRecord remembers the geometry of the latest v2 observation so later
@@ -75,7 +81,7 @@ var v2Fields = map[string]map[string]bool{
 	"scroll":   {"type": true, "x": true, "y": true, "dx": true, "dy": true, "space": true, "scope_id": true, "settle": true, "verify": true},
 	"drag":     {"type": true, "from": true, "to": true, "space": true, "steps": true, "hold_ms": true, "scope_id": true, "settle": true, "verify": true},
 	"wait_for": {"type": true, "condition": true, "timeout_ms": true, "scope_id": true},
-	"observe":  {"type": true, "mode": true, "max_edge": true, "format": true, "region": true, "deadline_ms": true, "target_bytes": true, "readability": true, "scope_id": true},
+	"observe":  {"type": true, "mode": true, "controls": true, "control": true, "text": true, "space": true, "max_edge": true, "format": true, "region": true, "deadline_ms": true, "target_bytes": true, "readability": true, "scope_id": true},
 	"verify":   {"type": true, "condition": true, "scope_id": true},
 	"invoke":   {"type": true, "element_ref": true, "scope_id": true, "settle": true, "verify": true},
 	// list_windows is passive: it reports top-level windows so a caller can
@@ -200,14 +206,45 @@ func parseObserve(m map[string]any) (observeSpec, error) {
 	if spec.Auto, err = parseDesktopAutoPolicy(m, spec.Format); err != nil {
 		return spec, err
 	}
-	if spec.Mode == "region" {
+	if raw, ok := m["controls"]; ok {
+		if spec.Controls, ok = raw.(bool); !ok {
+			return spec, errors.New("controls must be a boolean")
+		}
+		spec.Controls = spec.Controls && spec.Mode != "none" && spec.Mode != "controls"
+	}
+	return parseObservedPart(m, spec)
+}
+
+// parseObservedPart reads which part of the window mode region means.
+func parseObservedPart(m map[string]any, spec observeSpec) (observeSpec, error) {
+	_, region := m["region"]
+	_, control := m["control"]
+	_, text := m["text"]
+	_, space := m["space"]
+	if spec.Mode != "region" {
+		if region || control || text || space {
+			return spec, errors.New("region, control, text and space are only valid with mode region")
+		}
+		return spec, nil
+	}
+	if control && (region || text || space) || text && (region || space) {
+		return spec, errors.New("name the part by region, or by control, or by text")
+	}
+	var err error
+	switch {
+	case control:
+		spec.Control, err = v2Int(m, "control", 0, 1, listedControls)
+	case text:
+		spec.Text, err = parseNamedText(m["text"], "text")
+	default:
 		if spec.Region, err = parseRegion(m["region"]); err != nil {
 			return spec, err
 		}
-	} else if _, ok := m["region"]; ok {
-		return spec, errors.New("region is only valid with mode region")
+		var from string
+		from, err = v2String(m, "space", "screen", "screen", "image")
+		spec.Image = from == "image"
 	}
-	return spec, nil
+	return spec, err
 }
 
 func parseCondition(raw any, wait bool) (string, any, error) {

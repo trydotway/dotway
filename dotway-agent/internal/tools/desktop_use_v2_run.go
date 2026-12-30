@@ -61,6 +61,7 @@ type v2Run struct {
 	named          computer.Control // the target of a click by text, until the click has settled
 	controls       string           // the last list of controls of this batch
 	controlsOld    bool             // something was sent since
+	controlsCode   string           // why a picture came without its list
 
 	stopStatus string
 	stopCode   string
@@ -1100,6 +1101,9 @@ func (r *v2Run) passive(i int, kind string, a map[string]any, started time.Time)
 		}
 		if err != nil {
 			code := desktopScopeCode(err, "OBSERVATION_FAILED")
+			if named, ok := namedCode(err); ok {
+				code = named
+			}
 			if errors.Is(err, errDesktopFocusChanged) {
 				code = "FOCUS_CHANGED"
 			}
@@ -1111,6 +1115,9 @@ func (r *v2Run) passive(i int, kind string, a map[string]any, started time.Time)
 			rec["hash"], rec["captured_at"] = frame.hash, frame.capturedAt.UTC().Format(time.RFC3339Nano)
 			rec["observation_mode"] = frame.mode
 			r.frame, r.frameAfterInput = frame, false
+		}
+		if spec.Controls {
+			r.addControls()
 		}
 		return true
 	case "wait_for":
@@ -1273,7 +1280,9 @@ func (r *v2Run) observeFrame(spec observeSpec, remember bool) (*desktopFrame, co
 	case "full":
 		rect = r.v.virtualDesktopRect(r.ctx)
 	case "region":
-		rect = spec.Region
+		if rect, err = r.partRect(spec, w); err != nil {
+			return nil, w, err
+		}
 	}
 	if rect.Empty() {
 		return nil, w, errors.New("nothing to capture")
@@ -1401,7 +1410,7 @@ func (r *v2Run) response() map[string]any {
 					state["observation_error"] = desktopScopeCode(err, "OBSERVATION_FAILED")
 				}
 			}
-			r.frame = nil
+			// A picture that a step of this batch asked for goes out with the list.
 		} else if in && !isError && status != "stopped" && r.opts.observe.Mode != "none" && (r.frame == nil || r.frameAfterInput) {
 			frame, err := r.finalObservation()
 			if err == nil && frame != nil {
@@ -1422,6 +1431,12 @@ func (r *v2Run) response() map[string]any {
 				}
 			}
 		}
+	}
+	if haveFinal && r.inScope(finalWin) && !isError && status != "stopped" && r.opts.observe.Controls && (r.controls == "" || r.controlsOld) {
+		r.addControls()
+	}
+	if r.controlsCode != "" && !isError {
+		state["controls_error"] = r.controlsCode
 	}
 	if r.stopCode == "CAPTURE_INVALID" {
 		state["recovery"] = "Check that the intended window is visible and in scope, then issue an observe-only request with its expected window. Verify any prior effects before sending further input."

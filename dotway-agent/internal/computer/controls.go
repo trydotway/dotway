@@ -12,11 +12,15 @@ import (
 type Control struct {
 	ID     string // stays the same while the control exists
 	Role   string // like SemanticElement.Role
-	Name   string // the label, cut to SemanticMaxLabelBytes
+	Name   string // the label; ControlFinder gives up to ControlMaxNameBytes
 	Bounds image.Rectangle
 	PID    int
 	Hidden bool // only from ControlFinder: not in the visible part of its window
 }
+
+// ControlMaxNameBytes is what ControlFinder reads of one label. A link around a
+// whole article, or a paragraph, has far more than SemanticMaxLabelBytes.
+const ControlMaxNameBytes = 4096
 
 // ControlLimit bounds one question to the accessibility service.
 const ControlLimit = 400 * time.Millisecond

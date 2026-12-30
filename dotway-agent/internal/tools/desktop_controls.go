@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -20,9 +21,15 @@ import (
 const (
 	listedControls = 120
 	listedTexts    = 60
-	listedName     = 80  // runes of a control
-	listedText     = 160 // runes of a text
+	listedName     = 80   // runes of a control
+	listedText     = 400  // runes of a text
+	listedWords    = 6000 // runes of all texts together
 	pressPatience  = 5 * time.Second
+	listPatience   = 1200 * time.Millisecond
+
+	partMargin = 24 // screen pixels around a control that is looked at
+	partWidth  = 480
+	partHeight = 240
 )
 
 // controlList is the last list of one caller. Its numbers stay valid while the
@@ -72,7 +79,7 @@ func listable(all []computer.Control) (lines []controlLine, numbered []bool) {
 		case c.Hidden || c.Bounds.Empty():
 		case keep[c.ID] && !seen[c.Bounds]:
 			seen[c.Bounds] = true
-			lines, numbered = append(lines, controlLine{c.Name, all[i]}), append(numbered, true)
+			lines, numbered = append(lines, controlLine{wordsOn(c, labels), all[i]}), append(numbered, true)
 		case c.Role == "text" && plainLabel(c.Name) != "":
 			if slices.ContainsFunc(pressable, func(p computer.Control) bool {
 				return c.Bounds.In(p.Bounds) && strings.Contains(plainLabel(p.Name), plainLabel(c.Name))
@@ -85,17 +92,64 @@ func listable(all []computer.Control) (lines []controlLine, numbered []bool) {
 	return lines, numbered
 }
 
+// wordsOn is the label of a control for the list. The label of a link around a
+// whole article begins with the description of its picture, so the headline fell
+// off at the end. The words in sight on the control say it better.
+func wordsOn(c computer.Control, all []computer.Control) string {
+	if len([]rune(oneLine(c.Name, 2*listedName))) <= listedName {
+		return c.Name
+	}
+	name, last := plainLabel(c.Name), ""
+	var words []string
+	for _, t := range all {
+		label := plainLabel(t.Name)
+		if t.Role == "text" && !t.Hidden && !t.Bounds.Empty() && label != "" && label != last && t.Bounds.In(c.Bounds) && strings.Contains(name, label) {
+			words, last = append(words, t.Name), label
+		}
+	}
+	if len(words) == 0 {
+		return c.Name
+	}
+	return strings.Join(words, " · ")
+}
+
+// webBrowsers build the tree of a page only after the first question for it.
+var webBrowsers = []string{"msedge.exe", "chrome.exe", "brave.exe", "ego.exe", "vivaldi.exe", "opera.exe", "firefox.exe"}
+
+// pageMissing tells whether the list has the browser around a page and nothing of
+// the page itself yet.
+func pageMissing(process string, all []computer.Control) bool {
+	page := false
+	for _, c := range all {
+		if c.Role != "document" || c.Hidden || c.Bounds.Empty() {
+			continue
+		}
+		page = true
+		if slices.ContainsFunc(all, func(o computer.Control) bool {
+			return o.ID != c.ID && o.Role != "document" && !o.Bounds.Empty() && o.Bounds.In(c.Bounds) && plainLabel(o.Name) != ""
+		}) {
+			return false
+		}
+	}
+	return page || slices.Contains(webBrowsers, strings.ToLower(process))
+}
+
+var errPageMissing = errors.New("the page has not named its controls yet")
+
 // listControls reads the window in front, remembers the numbers and returns the
 // list as text.
-func (r *v2Run) listControls() (string, error) {
+func (r *v2Run) listControls(pageCanWait bool) (string, error) {
 	all, err := r.namedLook(r.ctx, "")
 	if err != nil {
 		return "", err
 	}
+	if pageCanWait && pageMissing(r.scopeWin.ProcessName, all) {
+		return "", errPageMissing
+	}
 	lines, numbered := listable(all)
 	list := &controlList{owner: r.actor(), generation: r.generation, windowID: r.scopeWin.WindowID}
 	var out strings.Builder
-	texts, moreControls, moreTexts := 0, 0, 0
+	texts, words, moreControls, moreTexts := 0, 0, 0, 0
 	for i, line := range lines {
 		switch {
 		case numbered[i] && len(list.items) < listedControls:
@@ -107,9 +161,11 @@ func (r *v2Run) listControls() (string, error) {
 			fmt.Fprintf(&out, "%d %s %s\n", len(list.items), line.raw.Role, name)
 		case numbered[i]:
 			moreControls++
-		case texts < listedTexts:
+		case texts < listedTexts && words < listedWords:
 			texts++
-			fmt.Fprintf(&out, "- %s\n", oneLine(line.label, listedText))
+			text := oneLine(line.label, listedText)
+			words += len([]rune(text))
+			fmt.Fprintf(&out, "- %s\n", text)
 		default:
 			moreTexts++
 		}
@@ -126,19 +182,90 @@ func (r *v2Run) listControls() (string, error) {
 
 // observeControls is listControls for a window that may still be changing.
 func (r *v2Run) observeControls() error {
-	for until := time.Now().Add(1200 * time.Millisecond); ; {
-		text, err := r.listControls()
+	for until := time.Now().Add(listPatience); ; {
+		text, err := r.listControls(time.Now().Before(until))
 		if err == nil {
 			r.controls, r.controlsOld = text, false
 			return nil
 		}
-		if !errors.Is(err, computer.ErrWindowChanging) && !errors.Is(err, computer.ErrSemanticStale) || time.Now().After(until) {
+		if errors.Is(err, errPageMissing) {
+			// the next look may find it, the last one takes what there is
+		} else if !errors.Is(err, computer.ErrWindowChanging) && !errors.Is(err, computer.ErrSemanticStale) || time.Now().After(until) {
 			return err
 		}
 		if sleepErr := sleepCtx(r.ctx, 100*time.Millisecond); sleepErr != nil {
 			return err
 		}
 	}
+}
+
+// addControls puts the list next to a picture. The picture is what was asked for,
+// so a window that names no controls, or answers late, costs only the list.
+func (r *v2Run) addControls() {
+	whole := r.ctx
+	ctx, cancel := context.WithTimeout(whole, listPatience+400*time.Millisecond)
+	defer cancel()
+	r.ctx = ctx
+	err := r.observeControls()
+	r.ctx, r.controlsCode = whole, ""
+	if err != nil {
+		r.controls, r.controlsCode = "", desktopScopeCode(err, "OBSERVATION_FAILED")
+	}
+}
+
+// partRect is the part of the window that a look at region means, in screen
+// pixels. Nothing outside the window comes into the picture that way.
+func (r *v2Run) partRect(spec observeSpec, w computer.Window) (image.Rectangle, error) {
+	view := r.v.desktopCaptureRect(r.ctx, w)
+	switch {
+	case spec.Image:
+		rec := r.v.space
+		if rec == nil || rec.space == nil || rec.scope != r.scope || rec.window != w.Bounds ||
+			r.v.scoped(r.ctx) && (rec.generation != r.generation || rec.owner != r.actor() || rec.windowID != w.WindowID) {
+			return image.Rectangle{}, errStaleImageFrame
+		}
+		from, ok := rec.space.toScreen(spec.Region.Min)
+		to, also := rec.space.toScreen(spec.Region.Max.Sub(image.Pt(1, 1)))
+		if !ok || !also {
+			return image.Rectangle{}, errors.New("this part is outside the last picture")
+		}
+		return image.Rectangle{Min: from, Max: to.Add(image.Pt(1, 1))}.Intersect(view), nil
+	case spec.Control > 0 || spec.Text != "":
+		var c computer.Control
+		err := waitNamed(r.ctx, namedPatience, func(ctx context.Context) error {
+			found, err := r.namedLook(ctx, "")
+			if err != nil {
+				return err
+			}
+			if spec.Control == 0 {
+				c, err = pickNamed(found, spec.Text)
+				return err
+			}
+			want, err := r.numberedControl(spec.Control)
+			if err == nil {
+				c, err = pickNumbered(found, want)
+			}
+			return err
+		})
+		if err != nil {
+			return image.Rectangle{}, err
+		}
+		return partAround(c.Bounds, view), nil
+	}
+	return spec.Region, nil
+}
+
+// partAround leaves some room around a control, so that a small one comes with
+// what stands next to it.
+func partAround(b, view image.Rectangle) image.Rectangle {
+	b = b.Inset(-partMargin)
+	if short := partWidth - b.Dx(); short > 0 {
+		b.Min.X, b.Max.X = b.Min.X-short/2, b.Max.X+short/2
+	}
+	if short := partHeight - b.Dy(); short > 0 {
+		b.Min.Y, b.Max.Y = b.Min.Y-short/2, b.Max.Y+short/2
+	}
+	return b.Intersect(view)
 }
 
 // numberedControl returns the control a step names by its number.

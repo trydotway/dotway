@@ -82,30 +82,30 @@ go build ./cmd/dotway-agent
 **npm packages**, for all six platforms, from a clean commit:
 
 ```sh
-go run scripts/release/spec013-npm/main.go -version 2.0.0-rc.30 -out /absolute/new/directory
+go run scripts/release/spec013-npm/main.go -version 2.0.0-rc.31 -out /absolute/new/directory
 ```
 
 **Desktop app**: Wails CLI 3.0.0 and Node.js 22, on Linux also the headers of GTK 4 and WebKitGTK 6.0. See [the build tool](scripts/release/spec001-desktop/README.md).
 
 ### Check a release against this source
 
-Builds are reproducible. The notes of a release name its source commit. For 2.0.0-rc.30 this gives the `dotway.exe` of the npm package `@trydotway/cli-win32-x64`:
+Builds are reproducible. The notes of a release name its source commit. For 2.0.0-rc.31 this gives the `dotway.exe` of the npm package `@trydotway/cli-win32-x64`:
 
 ```sh
 cd dotway-agent
 B=dotway.dev/agent/internal/buildinfo
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOAMD64=v1 GOWORK=off GOFLAGS= go build -mod=readonly -trimpath -buildvcs=false \
-  -ldflags "-s -w -X $B.Version=2.0.0-rc.30 -X $B.Revision=ebbd43e044717a6b7910bbd829aa1552958cacd9 -X $B.BuiltAt=2026-12-26T20:19:43Z" \
+  -ldflags "-s -w -X $B.Version=2.0.0-rc.31 -X $B.Revision=cdf30106b227da748e899b067710e6b705294df3 -X $B.BuiltAt=2026-12-28T18:50:35Z" \
   -o dotway.exe ./cmd/dotway-agent
 sha256sum dotway.exe
-# 500cb2eddad80f1d8154b38cbc8a8bbb557c5d4cb25e26c6040db4b2501c73e0
+# 2cf45697d3a77beabcc1367e6467a25f0f5d3ae66ec7a9771782666130ff3672
 ```
 
 `Revision` is the commit of the internal repository the release was built from.
 
 ## Releases
 
-Every release has `SHA256SUMS` and SPDX component lists. 2.0.0-rc.28 to 2.0.0-rc.30 were built outside of GitHub Actions, so they have no GitHub build attestation; use the check above. The tag `v2.0.0-rc.28` was made before this source was published and points to the source of 2.0.0-rc.11.
+Every release has `SHA256SUMS` and SPDX component lists. 2.0.0-rc.28 to 2.0.0-rc.31 were built outside of GitHub Actions, so they have no GitHub build attestation; use the check above. The tag `v2.0.0-rc.28` was made before this source was published and points to the source of 2.0.0-rc.11.
 
 ## Security
 

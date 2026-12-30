@@ -319,8 +319,8 @@ func cachedControl(ctx context.Context, o *uiaObject, text string) (Control, err
 		return c, err
 	}
 	c.PID, c.Role = int(pid), controlRole(kind)
-	c.Name, err = o.cachedString(ctx, uiaPropName, SemanticMaxLabelBytes)
-	if errors.Is(err, errUIAStringLimit) { // a paragraph with these words
+	c.Name, err = o.cachedString(ctx, uiaPropName, ControlMaxNameBytes)
+	if errors.Is(err, errUIAStringLimit) { // a very long text with these words
 		c.Name, err = "… "+text+" …", nil
 	}
 	return c, err

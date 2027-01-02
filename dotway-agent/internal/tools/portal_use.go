@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -160,7 +159,10 @@ func (v *visionRuntime) parsePortalBatch(args map[string]any) (*portalBatch, err
 		case "key", "type":
 			a.devices = computer.InputKeyboard
 			if a.kind == "key" {
-				chord, _ := parseKeys(raw["keys"].(string))
+				chord, keyErr := computer.ParseKeyChord(raw["keys"].(string))
+				if keyErr != nil {
+					return nil, refuse(i, a.kind, keyErr.Error())
+				}
 				if portalSystemKey(chord) {
 					return nil, fmt.Errorf("action %d, key %s: SYSTEM_SHORTCUT: %w", i+1, chord, errSystemKey)
 				}
@@ -681,9 +683,12 @@ func (r *portalRun) rest(a portalAction, d time.Duration) error {
 }
 
 func (r *portalRun) keys(ctx context.Context, a portalAction, rec map[string]any) error {
-	chord, _ := parseKeys(a.raw["keys"].(string))
+	chord, err := computer.ParseKeyChord(a.raw["keys"].(string))
+	if err != nil {
+		return err
+	}
 	shortcuts, _ := a.raw["platform_shortcuts"].(bool)
-	chord = chord.PlatformShortcut(runtime.GOOS, shortcuts)
+	chord = chord.PlatformShortcut("linux", shortcuts)
 	repeat, _ := v2Int(a.raw, "repeat", 1, 1, 100)
 	rec["keys"] = chord.String()
 	for range repeat {

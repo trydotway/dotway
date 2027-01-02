@@ -4,6 +4,6 @@ package release
 
 const (
 	StableVersion      = "2.0.0"
-	RCVersion          = "2.0.0-rc.30"
+	RCVersion          = "2.0.0-rc.32"
 	DevelopmentVersion = StableVersion + "-dev"
 )

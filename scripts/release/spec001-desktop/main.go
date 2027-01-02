@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/sha256"
+	"debug/elf"
 	"embed"
 	"encoding/binary"
 	"encoding/hex"
@@ -110,10 +111,13 @@ var installerTemplate embed.FS
 
 const (
 	whiteIcon         = "assets/brand/dotway-logo-white.png"
+	colourIcon        = "assets/brand/dotway-logo.png"
 	thirdPartyNotices = "third_party/THIRD_PARTY_NOTICES.txt"
 	coreNotices       = "third_party/CORE_THIRD_PARTY_NOTICES.txt"
 	sbomTool          = "scripts/release/spec001-sbom/main.go"
+	macSealTool       = "scripts/release/spec001-desktop/macos-seal/main.go"
 	releaseSourcePath = "release/dotway-release.json"
+	linuxAgentImage   = "scripts/release/spec001-desktop/linux-agent.Dockerfile"
 )
 
 var versionRE = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
@@ -189,6 +193,9 @@ func buildWithOriginsAndEdition(revision, version, out, requestedTargets, gatewa
 		if object, err := exec.Command("git", "cat-file", "-t", revision+":"+whiteIcon).Output(); err != nil || strings.TrimSpace(string(object)) != "blob" {
 			return fmt.Errorf("required white desktop icon %s is missing at %s", whiteIcon, revision)
 		}
+		if object, err := exec.Command("git", "cat-file", "-t", revision+":"+colourIcon).Output(); err != nil || strings.TrimSpace(string(object)) != "blob" {
+			return fmt.Errorf("required colour icon %s is missing at %s", colourIcon, revision)
+		}
 	}
 	if object, err := exec.Command("git", "cat-file", "-t", revision+":"+thirdPartyNotices).Output(); err != nil || strings.TrimSpace(string(object)) != "blob" {
 		return fmt.Errorf("required third-party notice %s is missing at %s", thirdPartyNotices, revision)
@@ -206,7 +213,7 @@ func buildWithOriginsAndEdition(revision, version, out, requestedTargets, gatewa
 	sourceZip := filepath.Join(work, "source.zip")
 	archivePaths := []string{"dotway-agent", "release", thirdPartyNotices, coreNotices, sbomTool}
 	if buildDesktop {
-		archivePaths = append(archivePaths, "dotway-desktop", whiteIcon)
+		archivePaths = append(archivePaths, "dotway-desktop", whiteIcon, colourIcon, macSealTool, linuxAgentImage)
 	}
 	gitArgs := append([]string{"archive", "--format=zip", "-o", sourceZip, revision}, archivePaths...)
 	git := exec.Command("git", gitArgs...)
@@ -225,10 +232,8 @@ func buildWithOriginsAndEdition(revision, version, out, requestedTargets, gatewa
 	} else if gateway != "" || portal != "" {
 		return errors.New("packaged gateway/portal origins currently require the desktop or all edition; headless enrollment uses the explicit CLI server")
 	}
-	var icon []byte
 	if buildDesktop {
-		icon, err = stageDesktopIcon(source)
-		if err != nil {
+		if _, err = stageDesktopIcon(source); err != nil {
 			return err
 		}
 	}
@@ -295,9 +300,9 @@ func buildWithOriginsAndEdition(revision, version, out, requestedTargets, gatewa
 				bin := filepath.Join(work, "windows-payload")
 				binaries = append(binaries, filepath.Join(bin, "dotway-agent.exe"), filepath.Join(bin, "dotway.exe"))
 			case "darwin":
-				item, err = buildMac(source, work, stage, identity, arch, icon, noticePath, corePath)
-				bin := filepath.Join(work, "mac-"+arch, "dotway.app", "Contents", "MacOS")
-				binaries = append(binaries, filepath.Join(bin, "dotway-agent"), filepath.Join(bin, "dotway"))
+				item, err = buildMac(source, work, stage, identity, arch, noticePath, corePath)
+				bundle := filepath.Join(work, "mac-"+arch, "dotway.app")
+				binaries = append(binaries, filepath.Join(bundle, macAgentProgram), filepath.Join(bundle, "Contents", "MacOS", "dotway"))
 			case "linux":
 				item, err = buildLinux(source, work, stage, identity, arch)
 				bin := filepath.Join(work, "linux-"+arch, "usr", "lib", "dotway")
@@ -564,7 +569,70 @@ func buildWindows(source, work, stage string, identity releaseIdentity, noticePa
 
 }
 
-func buildMac(source, work, stage string, identity releaseIdentity, arch string, icon []byte, noticePath, corePath string) (artifact, error) {
+// The Agent is a bundle of its own inside the App. macOS keeps a permission for
+// one exact program and shows its name and icon next to it; a plain program
+// next to the App's own one has neither.
+const (
+	macAgentBundle  = "Contents/Helpers/Dotway Agent.app"
+	macAgentProgram = macAgentBundle + "/Contents/MacOS/dotway-agent"
+	macAgentID      = "app.dotway.agent"
+	macIconFile     = "Dotway.icns"
+)
+
+func macInfoPlist(identity releaseIdentity, entries string) []byte {
+	marketingVersion, _, _ := strings.Cut(identity.Version, "-")
+	return []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+%s<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>%s</string>
+<key>CFBundleVersion</key><string>%s</string>
+<key>DotwayProductVersion</key><string>%s</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+`, entries, marketingVersion, strconv.FormatUint(identity.BuildNumber, 10), identity.Version))
+}
+
+// stageMacIcon gives the App and the Agent the same colour icon. macOS lists
+// Screen Recording under the App and Accessibility under the Agent.
+func stageMacIcon(source, resources string) error {
+	logo, err := os.ReadFile(filepath.Join(source, colourIcon))
+	if err != nil {
+		return err
+	}
+	icon, err := macColourIcon(logo)
+	if err != nil {
+		return fmt.Errorf("%s: %w", colourIcon, err)
+	}
+	return os.WriteFile(filepath.Join(resources, macIconFile), icon, 0o400)
+}
+
+func stageMacAgent(source, appRoot string, identity releaseIdentity, arch string) error {
+	contents := filepath.Join(appRoot, macAgentBundle, "Contents")
+	for _, dir := range []string{"MacOS", "Resources"} {
+		if err := os.MkdirAll(filepath.Join(contents, dir), 0o700); err != nil {
+			return err
+		}
+	}
+	if err := goBuild(filepath.Join(source, "dotway-agent"), "./cmd/dotway-agent",
+		filepath.Join(appRoot, macAgentProgram), "darwin", arch, agentReleaseLDFlags(identity)); err != nil {
+		return err
+	}
+	if err := stageMacIcon(source, filepath.Join(contents, "Resources")); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(contents, "Info.plist"), macInfoPlist(identity, `<key>CFBundleName</key><string>Dotway Agent</string>
+<key>CFBundleDisplayName</key><string>Dotway Agent</string>
+<key>CFBundleIdentifier</key><string>`+macAgentID+`</string>
+<key>CFBundleExecutable</key><string>dotway-agent</string>
+<key>CFBundleIconFile</key><string>`+macIconFile+`</string>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
+<key>LSUIElement</key><true/>
+<key>NSScreenCaptureUsageDescription</key><string>Dotway shows this screen to your AI only while you allow Computer Use. You can stop it at any time.</string>
+`), 0o400)
+}
+
+func buildMac(source, work, stage string, identity releaseIdentity, arch string, noticePath, corePath string) (artifact, error) {
 	appRoot := filepath.Join(work, "mac-"+arch, "dotway.app")
 	macos := filepath.Join(appRoot, "Contents", "MacOS")
 	resources := filepath.Join(appRoot, "Contents", "Resources")
@@ -574,14 +642,13 @@ func buildMac(source, work, stage string, identity releaseIdentity, arch string,
 	if err := os.MkdirAll(resources, 0o700); err != nil {
 		return artifact{}, err
 	}
-	if err := goBuild(filepath.Join(source, "dotway-agent"), "./cmd/dotway-agent",
-		filepath.Join(macos, "dotway-agent"), "darwin", arch, agentReleaseLDFlags(identity)); err != nil {
+	if err := stageMacAgent(source, appRoot, identity, arch); err != nil {
 		return artifact{}, err
 	}
 	if err := wailsBuildDesktop(source, filepath.Join(macos, "dotway"), "darwin", arch, identity.Version); err != nil {
 		return artifact{}, err
 	}
-	if err := os.WriteFile(filepath.Join(resources, "dotway-logo-white.icns"), macIcon(icon), 0o400); err != nil {
+	if err := stageMacIcon(source, resources); err != nil {
 		return artifact{}, err
 	}
 	if err := copyFile(noticePath, filepath.Join(resources, "THIRD_PARTY_NOTICES.txt"), 0o400); err != nil {
@@ -590,25 +657,21 @@ func buildMac(source, work, stage string, identity releaseIdentity, arch string,
 	if err := copyFile(corePath, filepath.Join(resources, "CORE_THIRD_PARTY_NOTICES.txt"), 0o400); err != nil {
 		return artifact{}, err
 	}
-	marketingVersion, _, _ := strings.Cut(identity.Version, "-")
-	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleName</key><string>Dotway</string>
+	if err := os.WriteFile(filepath.Join(appRoot, "Contents", "Info.plist"), macInfoPlist(identity, `<key>CFBundleName</key><string>Dotway</string>
 <key>CFBundleDisplayName</key><string>Dotway</string>
 <key>CFBundleIdentifier</key><string>app.dotway.desktop</string>
 <key>CFBundleExecutable</key><string>dotway</string>
-<key>CFBundleIconFile</key><string>dotway-logo-white.icns</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>%s</string>
-<key>CFBundleVersion</key><string>%s</string>
-<key>DotwayProductVersion</key><string>%s</string>
+<key>CFBundleIconFile</key><string>`+macIconFile+`</string>
 <key>LSUIElement</key><false/>
-<key>NSHighResolutionCapable</key><true/>
-</dict></plist>
-`, marketingVersion, strconv.FormatUint(identity.BuildNumber, 10), identity.Version)
-	if err := os.WriteFile(filepath.Join(appRoot, "Contents", "Info.plist"), []byte(plist), 0o400); err != nil {
+`), 0o400); err != nil {
 		return artifact{}, err
+	}
+	// Ad-hoc only: it names nobody, and the package stays an unsigned one.
+	seal := exec.Command("go", "run", filepath.Join(source, macSealTool), "-app", appRoot)
+	seal.Dir = filepath.Join(source, "dotway-agent")
+	seal.Stdout, seal.Stderr = os.Stdout, os.Stderr
+	if err := seal.Run(); err != nil {
+		return artifact{}, fmt.Errorf("seal the macOS bundle: %w", err)
 	}
 	name := "dotway-" + identity.Version + "-darwin-" + arch + "-app.zip"
 	target := filepath.Join(stage, name)
@@ -874,18 +937,34 @@ func copyFile(source, dest string, mode fs.FileMode) error {
 }
 
 func stageDesktopIcon(source string) ([]byte, error) {
-	raw, err := os.ReadFile(filepath.Join(source, whiteIcon))
+	raw, err := os.ReadFile(filepath.Join(source, filepath.FromSlash(appIcon)))
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", whiteIcon, err)
+		return nil, fmt.Errorf("read %s: %w", appIcon, err)
 	}
 	icon, err := nativeDesktopIcon(raw)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", whiteIcon, err)
+		return nil, fmt.Errorf("%s: %w", appIcon, err)
 	}
 	// Wails owns Windows/macOS/Linux application resources. The release
 	// builder only validates and returns the canonical PNG for the macOS
 	// bundle assembled below; it must never recreate the removed Native Go UI.
 	return icon, nil
+}
+
+// appIcon is the colour logo in a square, from scripts/brand/desktop-icons.
+const appIcon = "dotway-desktop/build/appicon.png"
+
+// meanColour is the average of an area of at least one pixel.
+func meanColour(im image.Image, area image.Rectangle) color.Color {
+	area.Max.X, area.Max.Y = max(area.Max.X, area.Min.X+1), max(area.Max.Y, area.Min.Y+1)
+	var r, g, b, a, n uint32
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		for x := area.Min.X; x < area.Max.X; x++ {
+			pr, pg, pb, pa := im.At(x, y).RGBA() // premultiplied
+			r, g, b, a, n = r+pr>>8, g+pg>>8, b+pb>>8, a+pa>>8, n+1
+		}
+	}
+	return color.RGBA{R: uint8(r / n), G: uint8(g / n), B: uint8(b / n), A: uint8(a / n)}
 }
 
 func nativeDesktopIcon(raw []byte) ([]byte, error) {
@@ -897,7 +976,7 @@ func nativeDesktopIcon(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var transparent, visible bool
+	var transparent, coloured bool
 	for y := 0; y < cfg.Height; y++ {
 		for x := 0; x < cfg.Width; x++ {
 			pixel := color.NRGBAModel.Convert(im.At(x, y)).(color.NRGBA)
@@ -905,14 +984,11 @@ func nativeDesktopIcon(raw []byte) ([]byte, error) {
 				transparent = true
 				continue
 			}
-			if pixel.R != 255 || pixel.G != 255 || pixel.B != 255 {
-				return nil, errors.New("all visible pixels must be white")
-			}
-			visible = true
+			coloured = coloured || max(pixel.R, pixel.G, pixel.B)-min(pixel.R, pixel.G, pixel.B) > 120
 		}
 	}
-	if !transparent || !visible {
-		return nil, errors.New("expected visible white artwork on a transparent background")
+	if !transparent || !coloured {
+		return nil, errors.New("expected the colour logo on a transparent background")
 	}
 	if cfg.Width == 256 && cfg.Height == 256 {
 		return raw, nil
@@ -925,7 +1001,7 @@ func nativeDesktopIcon(raw []byte) ([]byte, error) {
 	icon := image.NewNRGBA(image.Rect(0, 0, size, size))
 	for y := 0; y < height; y++ {
 		for x := 0; x < width; x++ {
-			icon.Set(left+x, top+y, im.At(x*cfg.Width/width, y*cfg.Height/height))
+			icon.Set(left+x, top+y, meanColour(im, image.Rect(x*cfg.Width/width, y*cfg.Height/height, (x+1)*cfg.Width/width, (y+1)*cfg.Height/height)))
 		}
 	}
 	var buf bytes.Buffer
@@ -933,12 +1009,60 @@ func nativeDesktopIcon(raw []byte) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
-func macIcon(png []byte) []byte {
-	// ICNS ic08 stores a 256-by-256 PNG.
-	out := binary.BigEndian.AppendUint32([]byte("icns"), uint32(len(png)+16))
-	out = append(out, "ic08"...)
-	out = binary.BigEndian.AppendUint32(out, uint32(len(png)+8))
-	return append(out, png...)
+// macColourIcon draws the unchanged colour logo in the sizes that System
+// Settings and the Finder ask for.
+func macColourIcon(raw []byte) ([]byte, error) {
+	logo, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	if b := logo.Bounds(); max(b.Dx(), b.Dy()) < 512 || b.Dy() > b.Dx() {
+		return nil, errors.New("expected the wide colour logo of at least 512 pixels")
+	}
+	pictures := map[int][]byte{}
+	var body []byte
+	for _, entry := range []struct {
+		kind string
+		size int
+	}{{"ic11", 32}, {"ic12", 64}, {"ic07", 128}, {"ic13", 256}, {"ic08", 256}, {"ic14", 512}, {"ic09", 512}} {
+		if pictures[entry.size] == nil {
+			var out bytes.Buffer
+			if err = png.Encode(&out, shrinkCentred(logo, entry.size)); err != nil {
+				return nil, err
+			}
+			pictures[entry.size] = out.Bytes()
+		}
+		body = append(body, entry.kind...)
+		body = binary.BigEndian.AppendUint32(body, uint32(len(pictures[entry.size])+8))
+		body = append(body, pictures[entry.size]...)
+	}
+	return append(binary.BigEndian.AppendUint32([]byte("icns"), uint32(len(body)+8)), body...), nil
+}
+
+// shrinkCentred averages the source pixels that each target pixel covers.
+func shrinkCentred(src image.Image, size int) *image.NRGBA {
+	b := src.Bounds()
+	height := max(1, (size*b.Dy()+b.Dx()/2)/b.Dx())
+	top := (size - height) / 2
+	out := image.NewNRGBA(image.Rect(0, 0, size, size))
+	for y := range height {
+		y0, y1 := float64(y)*float64(b.Dy())/float64(height), float64(y+1)*float64(b.Dy())/float64(height)
+		for x := range size {
+			x0, x1 := float64(x)*float64(b.Dx())/float64(size), float64(x+1)*float64(b.Dx())/float64(size)
+			var red, green, blue, alpha, area float64
+			for sy := int(y0); sy < b.Dy() && float64(sy) < y1; sy++ {
+				for sx := int(x0); sx < b.Dx() && float64(sx) < x1; sx++ {
+					part := (min(y1, float64(sy+1)) - max(y0, float64(sy))) * (min(x1, float64(sx+1)) - max(x0, float64(sx)))
+					r, g, bl, a := src.At(b.Min.X+sx, b.Min.Y+sy).RGBA() // premultiplied
+					red, green, blue, alpha, area = red+part*float64(r), green+part*float64(g), blue+part*float64(bl), alpha+part*float64(a), area+part
+				}
+			}
+			if alpha > 0 && area > 0 {
+				out.SetNRGBA(x, top+y, color.NRGBA{R: uint8(255*red/alpha + .5), G: uint8(255*green/alpha + .5), B: uint8(255*blue/alpha + .5), A: uint8(alpha/area/257 + .5)})
+			}
+		}
+	}
+	return out
 }
 
 func validVersion(version string) bool {
@@ -1091,6 +1215,99 @@ func writeLinuxSandboxPackaging(root string) error {
 	return nil
 }
 
+// The Agent of the .deb needs these two libraries of the system. Ubuntu Desktop
+// has both; a server without them keeps the static Agent of npm.
+const (
+	linuxGlibc   = "2.35" // Ubuntu 22.04
+	linuxDepends = "dbus-user-session, libc6 (>= " + linuxGlibc + "), libgtk-4-1, libpipewire-0.3-0t64 | libpipewire-0.3-0 (>= 0.3.48), libwebkitgtk-6.0-4"
+)
+
+// buildLinuxAgent builds the Agent with the PipeWire reader, in a container of
+// the oldest supported Ubuntu. Names and users are resolved by Go itself, as in
+// the static Agent, so nothing else changes with cgo.
+func buildLinuxAgent(source, out, copyright, arch, ldflags string) error {
+	dir := filepath.Join(source, "dotway-agent")
+	dockerfile, err := os.ReadFile(filepath.Join(source, filepath.FromSlash(linuxAgentImage)))
+	if err != nil {
+		return err
+	}
+	run := func(name string, stdin []byte, args ...string) error {
+		cmd := exec.Command(name, args...)
+		cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = dir, bytes.NewReader(stdin), os.Stdout, os.Stderr
+		cmd.Env = append(os.Environ(), "GOTOOLCHAIN=auto", "GOENV=off", "GOWORK=off", "GOFLAGS=")
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("build the Linux Agent: %s %s: %w", name, args[0], err)
+		}
+		return nil
+	}
+	if err := run("go", nil, "mod", "download"); err != nil {
+		return err
+	}
+	env := exec.Command("go", "env", "GOROOT", "GOMODCACHE")
+	env.Dir = dir
+	raw, err := env.Output()
+	if err != nil {
+		return fmt.Errorf("read the Go toolchain: %w", err)
+	}
+	goroot, cache, _ := strings.Cut(strings.TrimSpace(string(raw)), "\n")
+	image := fmt.Sprintf("dotway-linux-agent-%s:%.12x", arch, sha256.Sum256(dockerfile))
+	platform := "linux/" + arch
+	if err := run("docker", dockerfile, "build", "--platform", platform, "-t", image, "-"); err != nil {
+		return err
+	}
+	target := filepath.Dir(out)
+	const script = `cp /usr/share/doc/libpipewire-0.3-dev/copyright "/out/copyright" && exec /goroot/bin/go build -p=2 -mod=readonly -trimpath -buildvcs=false -tags pipewire,netgo,osusergo -ldflags "$1" -o "/out/$2" ./cmd/dotway-agent`
+	if err := run("docker", nil, "run", "--rm", "--platform", platform, "--network", "none", "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+		"-v", goroot+":/goroot:ro", "-v", cache+":/gomod:ro", "-v", dir+":/src:ro", "-v", target+":/out", "-w", "/src",
+		"-e", "HOME=/tmp", "-e", "GOROOT=/goroot", "-e", "GOMODCACHE=/gomod", "-e", "GOCACHE=/tmp/go-build", "-e", "GOTOOLCHAIN=local", "-e", "GOENV=off", "-e", "GOWORK=off", "-e", "GOFLAGS=",
+		"-e", "GOPROXY=off", "-e", "GOMAXPROCS=2", "-e", "CGO_ENABLED=1", image, "sh", "-c", script, "sh", ldflags, filepath.Base(out)); err != nil {
+		return err
+	}
+	if err := os.Rename(filepath.Join(target, "copyright"), copyright); err != nil {
+		return err
+	}
+	return checkLinuxAgent(out)
+}
+
+// checkLinuxAgent refuses an Agent that would not start where the package can be
+// installed.
+func checkLinuxAgent(path string) error {
+	f, err := elf.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	libraries, err := f.ImportedLibraries()
+	if err != nil {
+		return err
+	}
+	sort.Strings(libraries)
+	if got := strings.Join(libraries, " "); got != "libc.so.6 libpipewire-0.3.so.0" {
+		return fmt.Errorf("the Linux Agent needs %q, which the package does not name", got)
+	}
+	symbols, err := f.ImportedSymbols()
+	if err != nil {
+		return err
+	}
+	for _, symbol := range symbols {
+		if version, ok := strings.CutPrefix(symbol.Version, "GLIBC_"); ok && newerGlibc(version, linuxGlibc) {
+			return fmt.Errorf("the Linux Agent needs glibc %s for %s, the package promises %s", version, symbol.Name, linuxGlibc)
+		}
+	}
+	return nil
+}
+
+func newerGlibc(a, b string) bool {
+	number := func(s string) int {
+		major, minor, _ := strings.Cut(s, ".")
+		x, _ := strconv.Atoi(major)
+		minor, _, _ = strings.Cut(minor, ".")
+		y, _ := strconv.Atoi(minor)
+		return x*1000 + y
+	}
+	return number(a) > number(b)
+}
+
 func buildLinux(source, work, stage string, identity releaseIdentity, arch string) (artifact, error) {
 	root := filepath.Join(work, "linux-"+arch)
 	bin := filepath.Join(root, "usr", "lib", "dotway")
@@ -1105,7 +1322,7 @@ func buildLinux(source, work, stage string, identity releaseIdentity, arch strin
 		return artifact{}, err
 	}
 	agent, desktop := filepath.Join(bin, "dotway-agent"), filepath.Join(bin, "dotway")
-	if err := goBuild(filepath.Join(source, "dotway-agent"), "./cmd/dotway-agent", agent, "linux", arch, agentReleaseLDFlags(identity)); err != nil {
+	if err := buildLinuxAgent(source, agent, filepath.Join(doc, "PIPEWIRE-COPYRIGHT.txt"), arch, agentReleaseLDFlags(identity)); err != nil {
 		return artifact{}, err
 	}
 	if err := wailsBuildDesktop(source, desktop, "linux", arch, identity.Version); err != nil {
@@ -1122,8 +1339,8 @@ func buildLinux(source, work, stage string, identity releaseIdentity, arch strin
 	if err := stageLinuxLauncher(source, root); err != nil {
 		return artifact{}, err
 	}
-	control := fmt.Sprintf("Package: dotway-desktop\nVersion: %s\nSection: utils\nPriority: optional\nArchitecture: %s\nMaintainer: Dotway\nDepends: dbus-user-session, libgtk-4-1, libwebkitgtk-6.0-4\nDescription: Dotway desktop and native Go Agent\n Engineering package for GTK4 and WebKitGTK 6.0.\n",
-		strings.Replace(identity.Version, "-", "~", 1)+"-"+strconv.FormatUint(identity.BuildNumber, 10), arch)
+	control := fmt.Sprintf("Package: dotway-desktop\nVersion: %s\nSection: utils\nPriority: optional\nArchitecture: %s\nMaintainer: Dotway\nDepends: %s\nDescription: Dotway desktop and native Go Agent\n Engineering package for GTK4 and WebKitGTK 6.0.\n",
+		strings.Replace(identity.Version, "-", "~", 1)+"-"+strconv.FormatUint(identity.BuildNumber, 10), arch, linuxDepends)
 	if err := os.WriteFile(filepath.Join(root, "DEBIAN", "control"), []byte(control), 0o644); err != nil {
 		return artifact{}, err
 	}

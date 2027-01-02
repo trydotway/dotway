@@ -10,7 +10,7 @@ import (
 )
 
 func TestW12PipeWireTargetPrefersPortalSerial(t *testing.T) {
-	target, err := waylandPipeWireTarget(waylandScreenCastStream{
+	serial, node, err := waylandPipeWireTarget(waylandScreenCastStream{
 		NodeID: 77,
 		Properties: map[string]dbus.Variant{
 			"pipewire-serial": dbus.MakeVariant(uint64(9001)),
@@ -19,16 +19,20 @@ func TestW12PipeWireTargetPrefersPortalSerial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if target != "9001" {
-		t.Fatalf("target=%q want portal serial 9001", target)
+	if serial != "9001" || node != 0 {
+		t.Fatalf("target=%q/%d want portal serial 9001", serial, node)
 	}
 
-	target, err = waylandPipeWireTarget(waylandScreenCastStream{NodeID: 77})
+	// target.object takes a serial or a name, never a node ID.
+	serial, node, err = waylandPipeWireTarget(waylandScreenCastStream{NodeID: 77})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if target != "77" {
-		t.Fatalf("legacy target=%q want node id 77", target)
+	if serial != "" || node != 77 {
+		t.Fatalf("legacy target=%q/%d want node id 77", serial, node)
+	}
+	if _, _, err = waylandPipeWireTarget(waylandScreenCastStream{}); err == nil {
+		t.Fatal("a stream without identity was accepted")
 	}
 }
 

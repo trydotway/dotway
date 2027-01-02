@@ -629,12 +629,12 @@ func scopedWindowsChildSnapshot(item windowsScopeLayer, allow func(Window) bool)
 		approved := false
 		// Do not inspect other applications' pixels or treat ownership alone
 		// as approval. The narrow renderer case is independently authorized.
-		if allow != nil && windowsClassName(entry.hwnd) == chromiumRendererClass {
+		if class := windowsClassName(entry.hwnd); allow != nil && slices.Contains(rendererClasses, class) {
 			child, err := describeWindowsWindow(entry.hwnd, false)
 			if err == nil && child.PID == int(entry.pid) && child.WindowID == windowHandleID(entry.hwnd, entry.pid, entry.tid) &&
 				child.Bounds == BoundsOf(entry.rect) && child.ScopeID == item.window.ScopeID {
 				origin := windowsRendererOrigin(item, entry)
-				if independentlyApprovedRenderer(item.window, child, chromiumRendererClass, origin, allow) {
+				if independentlyApprovedRenderer(item.window, child, class, origin, allow) {
 					result.approved = append(result.approved, approvedRendererChild{entry: entry, window: child, started: origin.started})
 					approved = true
 				}

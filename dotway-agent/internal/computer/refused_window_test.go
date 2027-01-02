@@ -73,7 +73,7 @@ func TestBadgeShowsVietnameseTitles(t *testing.T) {
 	if shown := drawableTitle(brush.titleFace, title); hasLetters(complete, "ạơệ") && shown != title {
 		t.Errorf("%q", shown)
 	}
-	// The built-in font is the last way: no boxes, but still words.
+	// The embedded Inter font retains Vietnamese and omits unsupported emoji.
 	plain, err := badgeFont()
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +82,7 @@ func TestBadgeShowsVietnameseTitles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if shown := drawableTitle(face, "Tạo đơn hàng 🙂"); shown != "Tao đơn hàng" && shown != "Tao đon hàng" && shown != "Tao don hàng" {
+	if shown := drawableTitle(face, "Tạo đơn hàng 🙂"); shown != "Tạo đơn hàng" {
 		t.Errorf("%q", shown)
 	}
 }

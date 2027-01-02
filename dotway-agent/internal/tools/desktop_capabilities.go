@@ -62,6 +62,19 @@ func (v *visionRuntime) desktopCapabilities(ctx context.Context, _ map[string]an
 			}
 		}
 	}
+	if permission := v.screenPermissionStatus(ctx); permission != nil {
+		state["screen_permission"] = permission
+	}
+	if permission := v.inputPermissionStatus(ctx); permission != nil {
+		state["input_permission"] = permission
+	}
+	if v.portalCapabilities(ctx, state, granted) {
+		raw, err := json.Marshal(state)
+		if err != nil {
+			return nil, err
+		}
+		return desktopResult(string(raw), state), nil
+	}
 	if computerUseBlocked() {
 		state["code"], state["reason"] = "UNAVAILABLE", "Computer Use is turned off locally on this device"
 	} else if !granted {
@@ -107,6 +120,7 @@ func (v *visionRuntime) desktopCapabilities(ctx context.Context, _ map[string]an
 			}
 		}
 		state["available"], state["masking"], state["keys"], state["drag"] = true, masking, keys, drag
+		describeInputScope(v.backend, state)
 		if state["damage_signal"] == "none" {
 			state["damage_signal"] = "hash"
 		}
@@ -127,6 +141,25 @@ func (v *visionRuntime) desktopCapabilities(ctx context.Context, _ map[string]an
 		return nil, err
 	}
 	return desktopResult(string(raw), state), nil
+}
+
+// describeInputScope reports what the operating system lets input reach. A
+// backend that could send keys is no answer when the system drops them.
+func describeInputScope(backend any, state map[string]any) {
+	reporter, ok := backend.(computer.InputScopeReporter)
+	if !ok {
+		return
+	}
+	scope := reporter.InputScope()
+	state["input_scope"] = scope
+	switch scope {
+	case computer.ControlAllApps:
+	case computer.ControlChosenApps:
+		state["input_scope_note"] = "macOS lets Dotway Agent control only the apps that the person chose; input to any other app answers CONSENT_REQUIRED"
+	default:
+		state["keys"], state["drag"] = false, false
+		state["input_scope_note"] = "macOS does not let Dotway Agent use the mouse and keyboard; the person at the Mac can allow it in Settings > Permissions"
+	}
 }
 
 // describeDesktop adds what screen_get_displays and screen_get_active_window

@@ -24,10 +24,9 @@ var version = "2.0.0-dev"
 //go:embed all:frontend/dist
 var frontendAssets embed.FS
 
-//go:embed frontend/public/dotway-logo-white.png
-var trayIcon []byte
-
-//go:embed frontend/public/dotway-logo.png
+// appIcon is the colour logo in a square: a wide picture is stretched by Windows.
+//
+//go:embed build/appicon.png
 var appIcon []byte
 
 type EnrollmentEvent struct {
@@ -67,6 +66,9 @@ func runApp() error {
 		}
 	}
 
+	if err := checkWebSandbox(); err != nil {
+		return err
+	}
 	if len(os.Args) == 1 {
 		if err := prepareMachineLaunch(); err != nil {
 			return err
@@ -106,6 +108,9 @@ func runApp() error {
 		},
 		Linux: application.LinuxOptions{
 			ProgramName: "dotway",
+			// GNOME finds the name and the icon of a window by this id, through
+			// StartupWMClass in build/linux/dotway.desktop.
+			ApplicationID: "app.dotway.desktop",
 		},
 		Mac: application.MacOptions{
 			ActivationPolicy: application.ActivationPolicyRegular,
@@ -143,6 +148,9 @@ func runApp() error {
 	} else {
 		tray.SetIcon(trayIcon)
 	}
+	if runtime.GOOS == "linux" {
+		tray.SetLabel("Dotway") // the name that the bar tells; it was "Wails"
+	}
 	tray.SetTooltip("Dotway")
 	// A primary click on the tray icon must reopen the app on every desktop OS.
 	// Right-click/context-menu behaviour remains owned by the tray menu below.
@@ -153,9 +161,6 @@ func runApp() error {
 	})
 	menu.Add("Settings...").OnClick(func(*application.Context) {
 		windows.OpenSettings("general")
-	})
-	menu.Add("Computer Use…").OnClick(func(*application.Context) {
-		go openComputerScope(app, controller, portalURL, func() { windows.OpenSettings("privacy") })
 	})
 	menu.Add("Open Portal").OnClick(func(*application.Context) {
 		if strings.TrimSpace(portalURL) != "" {
@@ -235,5 +240,22 @@ func defaultAgentPath() string {
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
+	if runtime.GOOS == "darwin" {
+		if helper := macAgentPath(exe); isRegular(helper) {
+			return helper
+		}
+	}
 	return filepath.Join(filepath.Dir(exe), name)
+}
+
+// macAgentPath: the Agent has a bundle of its own inside the App, because
+// macOS shows the name and the icon of a bundle next to a permission, and a
+// plain program without either.
+func macAgentPath(exe string) string {
+	return filepath.Join(filepath.Dir(filepath.Dir(exe)), "Helpers", "Dotway Agent.app", "Contents", "MacOS", "dotway-agent")
+}
+
+func isRegular(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular()
 }

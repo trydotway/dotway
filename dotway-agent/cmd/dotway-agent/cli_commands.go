@@ -358,7 +358,7 @@ func (c *cli) home() error {
 		c.next("dotway help", tr("every command"))
 	case state.NeedsSignIn():
 		c.next("dotway up", tr("connect this computer"))
-	case !state.Service.Running:
+	case !state.Running():
 		c.next("dotway up", tr("turn Dotway on"))
 	case state.Suspended(): // printStatus says what to do
 	default:
@@ -427,7 +427,7 @@ func headline(state control.State) (string, cliui.Tone) {
 		return tr("Off"), cliui.Muted
 	case state.Suspended():
 		return tr("Paused by your plan"), cliui.Warn
-	case !state.Service.Running:
+	case !state.Running():
 		return tr("Offline"), cliui.Bad
 	case state.Lifecycle.State == "reconnecting":
 		return tr("Reconnecting"), cliui.Warn
@@ -447,6 +447,8 @@ func (c *cli) printStatus(profile control.Profile, state control.State) {
 	rows := []cliui.Row{{Label: tr("Computer"), Value: computer}, {Label: tr("Gateway"), Value: hostOf(profile.Server)}}
 	background := tr("not set up")
 	switch {
+	case state.InTerminal():
+		background = tr("Dotway runs in a terminal and ends with it")
 	case state.Service.Running && state.Service.Enabled:
 		background = tr("running, starts when you sign in")
 	case state.Service.Running:
@@ -493,6 +495,9 @@ func (c *cli) foreground(args []string) error {
 	if state.Service.Running {
 		return errors.New("the background Agent is already running; run dotway down first")
 	}
+	if state.Working {
+		return anotherAgent(state.Agent)
+	}
 	human := c.human(profile)
 	defer human.progress.Close()
 	if state.NeedsSignIn() {
@@ -538,6 +543,12 @@ func (c *cli) computerUse(args []string) error {
 		action = args[0]
 	}
 	switch action {
+	case "help", "-h", "--help":
+		fmt.Fprintln(c.out, "dotway computer-use status | on | off | shell masked | shell visible")
+		if gnomePermissionHelp != "" {
+			fmt.Fprintln(c.out, gnomePermissionHelp)
+		}
+		return nil
 	case "on", "enable":
 		if len(args) > 1 {
 			return usageError{"dotway computer-use on takes no other arguments"}
@@ -546,6 +557,10 @@ func (c *cli) computerUse(args []string) error {
 	case "off":
 		args = []string{"disable"}
 	case "status", "disable", "shell", "status-json":
+	case "screen":
+		return screenShareCommand(args[1:], c.out)
+	case "input":
+		return inputShareCommand(args[1:], c.out)
 	default:
 		return usageError{"use dotway computer-use on, off, status, shell masked or shell visible"}
 	}

@@ -426,3 +426,113 @@ func TestPlanLimitKeepsTheAgentAndTheApproval(t *testing.T) {
 		t.Fatalf("%v, asked for a new approval %v", err, g.host.signIns != before)
 	}
 }
+
+// inTerminal says that the person started "dotway run" and that it connected.
+func (f *fixture) inTerminal(t *testing.T) *bool {
+	t.Helper()
+	working := true
+	look, end := workingAgent, endAgent
+	t.Cleanup(func() { workingAgent, endAgent = look, end })
+	workingAgent = func(string) (service.AgentProcess, bool) {
+		if working {
+			return service.AgentProcess{PID: 4711}, true
+		}
+		return service.AgentProcess{PID: 4712, Background: true}, f.host.running
+	}
+	endAgent = func(context.Context, string) error {
+		if working {
+			f.host.calls = append(f.host.calls, "end terminal")
+			working = false
+			return remote.WriteLifecycle(f.state, "offline", nil)
+		}
+		return nil
+	}
+	pair(t, f.state)
+	if err := remote.WriteLifecycle(f.state, "ready", nil); err != nil {
+		t.Fatal(err)
+	}
+	return &working
+}
+
+func TestAnAgentInATerminalIsConnected(t *testing.T) {
+	f := newFixture(t)
+	working := f.inTerminal(t)
+	state := f.control.State(f.state)
+	if !state.Connected() || !state.Running() || !state.InTerminal() || state.Service.Running {
+		t.Fatalf("%+v", state)
+	}
+	*working = false
+	if state = f.control.State(f.state); state.Connected() || state.Running() {
+		t.Fatalf("connected without any Agent: %+v", state)
+	}
+}
+
+func TestUpMovesATerminalAgentToTheBackground(t *testing.T) {
+	f := newFixture(t)
+	f.inTerminal(t)
+	if _, err := f.up(t, UpOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Never two at the same time.
+	if !slices.Equal(f.host.calls, []string{"end terminal", "install new", "start new"}) {
+		t.Fatalf("calls %v", f.host.calls)
+	}
+	if state := f.control.State(f.state); !state.Connected() || state.InTerminal() || f.host.signIns != 0 {
+		t.Fatalf("%+v, %d sign-ins", state, f.host.signIns)
+	}
+}
+
+func TestUpStartsTheAgentThatWaitedAnew(t *testing.T) {
+	f := connectedWith(t, cliNew)
+	f.inTerminal(t)
+	if _, err := f.up(t, UpOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.host.calls, []string{"end terminal", "stop", "start new"}) {
+		t.Fatalf("calls %v", f.host.calls)
+	}
+}
+
+func TestDownEndsATerminalAgentToo(t *testing.T) {
+	f := connectedWith(t, cliNew)
+	f.inTerminal(t)
+	profile, err := f.control.Profile(t.Context(), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.control.Down(profile); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.host.calls, []string{"stop", "end terminal"}) {
+		t.Fatalf("calls %v", f.host.calls)
+	}
+	if state := f.control.State(f.state); state.Running() || state.Wanted || state.Lifecycle.State != "stopped" {
+		t.Fatalf("%+v", state)
+	}
+}
+
+func TestUpWritesARegistrationOfAnEarlierVersionAgain(t *testing.T) {
+	f := connectedWith(t, cliNew)
+	stale := true
+	former := outdated
+	defer func() { outdated = former }()
+	outdated = func(cfg service.Config) bool {
+		if cfg != f.host.registered {
+			t.Errorf("asked about %+v", cfg)
+		}
+		return stale
+	}
+	if _, err := f.up(t, UpOptions{Keep: true}); err != nil || len(f.host.calls) != 0 {
+		t.Fatalf("an older command changed the registration of a newer one: %v %v", f.host.calls, err)
+	}
+	if _, err := f.up(t, UpOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.host.calls, []string{"stop", "install new", "start new"}) {
+		t.Fatalf("calls %v", f.host.calls)
+	}
+	stale, f.host.calls = false, nil
+	if result, err := f.up(t, UpOptions{}); err != nil || !result.Already || len(f.host.calls) != 0 {
+		t.Fatalf("%+v %v %v", result, err, f.host.calls)
+	}
+}

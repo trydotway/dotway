@@ -274,8 +274,18 @@ func pack(out string, folders []string, version, revision string) error {
 		entries = append(entries, entry{packed[0].Name, packed[0].Filename, sum, packed[0].Integrity, size})
 		fmt.Printf("%-32s %6.1f MB  %s\n", packed[0].Name, float64(size)/1e6, sum)
 	}
+	// This is local pack evidence, not publication or approval. The release
+	// publisher must independently compare the registry digests for every platform.
+	platformIntegrity := map[string]string{}
+	for _, e := range entries {
+		for suffix, alias := range map[string]string{"win32-x64": "windows-x64", "win32-arm64": "windows-arm64", "darwin-x64": "macos-x64", "darwin-arm64": "macos-arm64", "linux-x64": "linux-x64", "linux-arm64": "linux-arm64"} {
+			if e.Name == "@trydotway/cli-"+suffix {
+				platformIntegrity[alias] = e.Integrity
+			}
+		}
+	}
 	return writeJSON(filepath.Join(out, "release.json"), map[string]any{
-		"schema": 1, "version": version, "source_revision": revision, "publish_order": entries,
+		"schema": 1, "version": version, "source_revision": revision, "publish_order": entries, "platform_integrity": platformIntegrity,
 	})
 }
 

@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"runtime"
 	"strings"
 
 	"dotway.dev/agent/internal/computer"
@@ -87,9 +88,11 @@ func taskLabel(name string, args map[string]any, vietnamese bool) string {
 }
 
 // followsSystem tells whether a shortcut is one that Windows itself takes,
-// like Win+R. It brings another window to the front, which is its purpose.
+// like Win+R. It brings another window to the front, which is its purpose. On a
+// Mac the shortcuts of the app itself use Command and are not among them.
 func followsSystem(chord computer.KeyChord) bool {
-	return chord.Mods&computer.ModMeta != 0 ||
-		chord.Mods&computer.ModAlt != 0 && (chord.Key == "tab" || chord.Key == "escape") ||
-		chord.Mods&computer.ModCtrl != 0 && chord.Key == "escape"
+	return computer.SystemShortcut(shortcutPlatform, chord)
 }
+
+// shortcutPlatform is a variable for the tests of the other systems.
+var shortcutPlatform = runtime.GOOS

@@ -1,65 +1,123 @@
 package computer
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"image"
-	"image/png"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ebitengine/purego/objc"
 )
 
 func (d quartzDesktop) BeginControl(ctx context.Context, r ControlIndicatorRequest) (ControlLease, error) {
+	if r.Prompt != nil && !questionFitsBadge(r.Prompt.prompt) {
+		return nil, ErrQuestionTooLong
+	}
 	return beginBadge(ctx, d, r, runPanelHelper)
 }
 
-// AX metadata only, without asking for the title or a screen capture.
+const nativeBadgeQuestions = true
+
+// AskOwnQuestion shows one question of Dotway itself, such as the permissions
+// that macOS still has to give. It reads no window and no pixel, so it works
+// before any permission exists, and it stands for no capture and no input.
+func AskOwnQuestion(ctx context.Context, title string, vietnamese *atomic.Bool, prompt *PromptDecision) (OwnQuestion, error) {
+	if prompt == nil {
+		return nil, ErrUnavailable
+	}
+	q, err := beginQuartz(ctx)
+	if err != nil {
+		return nil, err
+	}
+	displays, _, err := q.displays()
+	if err != nil {
+		return nil, err
+	}
+	at, known := pointerPosition()
+	shown := displays[0]
+	for _, d := range displays {
+		if d.Primary {
+			shown = d
+		}
+	}
+	for _, d := range displays {
+		if known && at.In(badgeBounds(d.Bounds)) {
+			shown = d
+		}
+	}
+	l := newNativeBadge(quartzDesktop{}, Window{}, []Display{shown}, ControlIndicatorRequest{TaskTitle: title, Vietnamese: vietnamese, Prompt: prompt})
+	l.ownQuestion = true
+	if l, err = startBadge(ctx, l, ControlStandby, runPanelHelper); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+// CollapsePrompt takes an answered question away. The compact badge stays
+// until the caller closes it.
+func (l *nativeBadge) CollapsePrompt(ctx context.Context) error {
+	if l.prompt == nil {
+		return ErrUnavailable
+	}
+	if _, answered := l.prompt.Result(); !answered {
+		return ErrUnavailable
+	}
+	return l.send(ctx, badgeUpdate{mode: ControlStandby, collapse: true})
+}
+
+var _ PromptCollapseLease = (*nativeBadge)(nil)
+
+// pointerPosition is in the global coordinates of Quartz, from the top left of
+// the main display.
+func pointerPosition() (image.Point, bool) {
+	q, err := loadQuartz()
+	if err != nil {
+		return image.Point{}, false
+	}
+	defer panelPool()()
+	at := objc.Send[cgPoint](panelClass("NSEvent"), objc.RegisterName("mouseLocation"))
+	return image.Pt(int(math.Floor(at.X)), int(math.Floor(q.displayBounds(q.mainDisplay()).Size.Height-at.Y))), true
+}
+
+// The app in front and the place of its window, from the window server alone.
+// The badge says that Dotway looks or acts, it allows neither, so it needs no
+// Accessibility: a picture is possible with Screen Recording only. Titles and
+// pixels stay unread.
 func (quartzDesktop) badgeForeground(ctx context.Context) (Window, error) {
 	q, err := beginQuartz(ctx)
 	if err != nil {
 		return Window{}, err
 	}
-	if !q.axTrusted() {
-		return Window{}, ErrUnavailable
+	pid, err := q.frontPID()
+	if err != nil {
+		return Window{}, err
 	}
-	system := q.makeAXSystem()
-	if system == 0 {
-		return Window{}, ErrUnavailable
+	items, err := q.cgWindows(ctx, cgWindowListOnScreenOnly|cgWindowListExcludeDesktopElements, false)
+	if err != nil {
+		return Window{}, fmt.Errorf("%w: the list of windows is unavailable", err)
 	}
-	defer q.release(system)
-	app := q.attribute(system, "AXFocusedApplication")
-	if app == 0 {
-		return Window{}, ErrUnavailable
-	}
-	defer q.release(app)
-	win := q.attribute(app, "AXFocusedWindow")
-	if win == 0 {
-		return Window{}, ErrUnavailable
-	}
-	defer q.release(win)
-	var pid, wpid int32
-	if q.axPID(app, &pid) != 0 || pid <= 0 || q.axPID(win, &wpid) != 0 || wpid != pid {
-		return Window{}, ErrUnavailable
+	w := Window{PID: int(pid), WindowID: windowIdentity("badge", strconv.Itoa(int(pid)))}
+	if bounds, ok := frontWindowBounds(items, pid); ok {
+		w.Bounds = BoundsOf(bounds)
+	} else {
+		w.Bounds = BoundsOf(q.displayBounds(q.mainDisplay()).image()) // the one with the menu bar
 	}
 	path := q.processPath(pid)
-	bundle, e := q.runningAppBundleID(pid)
-	b, err := q.axBounds(win)
-	hash := q.cfHash(win)
-	if e != nil || err != nil || b.Empty() || path == "" || hash == 0 {
-		return Window{}, ErrUnavailable
+	if bundle, err := q.runningAppBundleID(pid); err == nil && path != "" {
+		w.ScopeID = DarwinAppScopeID(bundle)
+		w.RootOwnerID = windowIdentity("darwin-app", strconv.Itoa(int(pid)), path, strings.ToLower(bundle))
+		w.Controllable = pid != int32(os.Getpid()) && !protectedDarwinProcess(path)
 	}
-	return Window{Bounds: BoundsOf(b), PID: int(pid), ScopeID: DarwinAppScopeID(bundle),
-		WindowID:     windowIdentity("badge", strconv.Itoa(int(pid)), strconv.FormatUint(uint64(hash), 10)),
-		RootOwnerID:  windowIdentity("darwin-app", strconv.Itoa(int(pid)), path, strings.ToLower(bundle)),
-		Controllable: pid != int32(os.Getpid()) && !protectedDarwinProcess(path)}, nil
+	return w, nil
 }
 
 // AppKit must run on the process's initial thread. Run the same signed
@@ -72,6 +130,10 @@ type panelCommand struct {
 	Mode      ControlMode
 	TaskTitle string
 	Monitors  []Display
+	// The question is fixed for the life of the badge.
+	Prompt      *BadgePrompt `json:",omitempty"`
+	OwnQuestion bool         `json:",omitempty"`
+	Collapse    bool         `json:",omitempty"`
 }
 
 func init() {
@@ -128,6 +190,14 @@ func runPanelHelper(l *nativeBadge, mode ControlMode, ready chan<- error) error 
 				l.fence()
 				return
 			}
+			if l.prompt != nil && (b[0] == panelDeclined || b[0] >= '0' && b[0] <= '9') {
+				if b[0] == panelDeclined {
+					l.prompt.DeclineLocal()
+				} else {
+					l.prompt.SelectLocal(int(b[0] - '0'))
+				}
+				continue
+			}
 			select {
 			case signal <- b[0]:
 			case <-l.quit:
@@ -137,8 +207,12 @@ func runPanelHelper(l *nativeBadge, mode ControlMode, ready chan<- error) error 
 	}()
 	enc := json.NewEncoder(input)
 	taskTitle := l.taskTitle
-	update := func(m ControlMode, d []Display) error {
-		if e := enc.Encode(panelCommand{Mode: m, English: l.vietnamese != nil && !l.vietnamese.Load(), TaskTitle: taskTitle, Monitors: d}); e != nil {
+	update := func(m ControlMode, d []Display, collapse bool) error {
+		command := panelCommand{Mode: m, English: l.vietnamese != nil && !l.vietnamese.Load(), TaskTitle: taskTitle, Monitors: d, Collapse: collapse}
+		if len(d) > 0 && l.prompt != nil {
+			command.Prompt, command.OwnQuestion = &l.prompt.prompt, l.ownQuestion
+		}
+		if e := enc.Encode(command); e != nil {
 			return e
 		}
 		select {
@@ -152,7 +226,7 @@ func runPanelHelper(l *nativeBadge, mode ControlMode, ready chan<- error) error 
 		}
 		return ErrUnavailable
 	}
-	if err = update(mode, l.displays); err != nil {
+	if err = update(mode, l.displays, false); err != nil {
 		return err
 	}
 	ready <- nil
@@ -169,199 +243,14 @@ func runPanelHelper(l *nativeBadge, mode ControlMode, ready chan<- error) error 
 			if u.title != nil {
 				taskTitle = *u.title
 			}
-			e := update(mode, nil)
+			if u.collapse {
+				taskTitle = ""
+			}
+			e := update(mode, nil, u.collapse)
 			u.ack <- e
 			if e != nil {
 				return e
 			}
 		}
-	}
-}
-
-type macBadge struct {
-	window, view objc.ID
-	g            goldenLayout
-	brush        *badgePainter
-	at           image.Point
-}
-
-func panelSend(o objc.ID, name string, args ...any) objc.ID {
-	return objc.Send[objc.ID](o, objc.RegisterName(name), args...)
-}
-func panelClass(name string) objc.ID { return objc.ID(objc.GetClass(name)) }
-func panelPool() func() {
-	p := panelSend(panelClass("NSAutoreleasePool"), "new")
-	return func() { panelSend(p, "drain") }
-}
-func (p *macBadge) display(mode ControlMode, taskTitle string, started, waiting time.Time, reduced bool) error {
-	im := p.brush.paintTask(mode, time.Since(started), badgeElapsed(waiting), taskTitle, false, reduced)
-	var buffer bytes.Buffer
-	if e := png.Encode(&buffer, im); e != nil {
-		return e
-	}
-	data := buffer.Bytes()
-	raw := panelSend(panelClass("NSData"), "dataWithBytes:length:", &data[0], uintptr(len(data)))
-	picture := panelSend(panelSend(panelClass("NSImage"), "alloc"), "initWithData:", raw)
-	if picture == 0 {
-		return ErrUnavailable
-	}
-	panelSend(p.view, "setImage:", picture)
-	panelSend(picture, "release")
-	panelSend(p.window, "display")
-	if !objc.Send[bool](p.window, objc.RegisterName("isVisible")) {
-		return ErrUnavailable
-	}
-	return nil
-}
-func panelMain() error {
-	q, e := loadQuartz()
-	if e != nil {
-		return e
-	}
-	defer panelPool()()
-	app := panelSend(panelClass("NSApplication"), "sharedApplication")
-	if app == 0 {
-		return ErrUnavailable
-	}
-	panelSend(app, "setActivationPolicy:", 2)
-	panelSend(app, "finishLaunching")
-	mainHeight := int(q.displayBounds(q.mainDisplay()).Size.Height)
-	modeName := q.cfString("kCFRunLoopDefaultMode")
-	defer q.release(modeName)
-	reduced := objc.Send[bool](panelSend(panelClass("NSWorkspace"), "sharedWorkspace"), objc.RegisterName("accessibilityDisplayShouldReduceMotion"))
-	input := make(chan panelCommand)
-	go func() {
-		defer close(input)
-		dec := json.NewDecoder(os.Stdin)
-		for {
-			var cmd panelCommand
-			if dec.Decode(&cmd) != nil {
-				return
-			}
-			input <- cmd
-		}
-	}()
-	var badges []*macBadge
-	var mode ControlMode
-	var taskTitle string
-	var started, waiting time.Time
-	var dragged *macBadge
-	var anchor image.Point
-	ticker := time.NewTicker(12 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		cmd, ok, update := panelCommand{}, true, false
-		select {
-		case cmd, ok = <-input:
-			update = true
-		case <-ticker.C:
-		}
-		if !ok {
-			return nil
-		}
-		drain := panelPool()
-		if update {
-			mode = cmd.Mode
-			taskTitle = cmd.TaskTitle
-			for _, b := range badges {
-				b.brush.forceEnglish = cmd.English
-			}
-			if mode != ControlStandby && mode != ControlObserving && mode != ControlControlling {
-				return ErrUnavailable
-			}
-			if len(badges) == 0 {
-				if len(cmd.Monitors) == 0 || len(cmd.Monitors) > 64 {
-					return ErrUnavailable
-				}
-				for _, d := range cmd.Monitors {
-					g, valid := goldenLayoutFor(badgeBounds(d.Bounds), 96)
-					if !valid {
-						return ErrUnavailable
-					}
-					origin := g.clamp(g.chip.Min.Add(image.Pt(0, 20)))
-					rect := cgRect{cgPoint{float64(origin.X), float64(mainHeight - origin.Y - g.chip.Dy())}, cgSize{float64(g.chip.Dx()), float64(g.chip.Dy())}}
-					w := panelSend(panelSend(panelClass("NSPanel"), "alloc"), "initWithContentRect:styleMask:backing:defer:", rect, uintptr(1<<7), uintptr(2), false)
-					if w == 0 {
-						return ErrUnavailable
-					}
-					panelSend(w, "setOpaque:", false)
-					panelSend(w, "setBackgroundColor:", panelSend(panelClass("NSColor"), "clearColor"))
-					panelSend(w, "setLevel:", int64(25))
-					panelSend(w, "setHidesOnDeactivate:", false)
-					panelSend(w, "setCollectionBehavior:", uintptr(1|16|256))
-					panelSend(w, "setHasShadow:", false)
-					panelSend(w, "setSharingType:", uintptr(1))
-					rect.Origin = cgPoint{}
-					v := panelSend(panelSend(panelClass("NSImageView"), "alloc"), "initWithFrame:", rect)
-					if v == 0 {
-						return ErrUnavailable
-					}
-					panelSend(v, "setImageScaling:", uintptr(1))
-					panelSend(w, "setContentView:", v)
-					brush, e := newBadge(192)
-					if e != nil {
-						return e
-					}
-					brush.forceEnglish = cmd.English
-					panelSend(w, "orderFrontRegardless")
-					badges = append(badges, &macBadge{w, v, g, brush, origin})
-				}
-				started = time.Now()
-			}
-			waiting = time.Time{}
-			if mode == ControlStandby {
-				waiting = time.Now()
-			}
-		}
-		if len(badges) > 0 && (update || badgeAnimating(started, waiting, reduced)) {
-			for _, p := range badges {
-				if e := p.display(mode, taskTitle, started, waiting, reduced); e != nil {
-					return e
-				}
-			}
-			if update {
-				if _, e := os.Stdout.Write([]byte("V")); e != nil {
-					return e
-				}
-			}
-		}
-		for i := 0; i < 48; i++ {
-			ev := panelSend(app, "nextEventMatchingMask:untilDate:inMode:dequeue:", ^uintptr(0), panelSend(panelClass("NSDate"), "distantPast"), objc.ID(modeName), true)
-			if ev == 0 {
-				break
-			}
-			kind := int(panelSend(ev, "type"))
-			win := panelSend(ev, "window")
-			if kind != 1 && kind != 2 && kind != 6 {
-				panelSend(app, "sendEvent:", ev)
-				continue
-			}
-			for _, p := range badges {
-				if win != p.window {
-					continue
-				}
-				pt := objc.Send[cgPoint](ev, objc.RegisterName("locationInWindow"))
-				local := image.Pt(int(pt.X), p.g.chip.Dy()-1-int(pt.Y))
-				switch kind {
-				case 1:
-					if local.In(p.g.stop) {
-						_, _ = os.Stdout.Write([]byte("S"))
-						return nil
-					}
-					if p.g.contains(local) {
-						dragged = p
-						anchor = local
-					}
-				case 2:
-					dragged = nil
-				case 6:
-					if dragged == p {
-						p.at = p.g.clamp(p.at.Add(local.Sub(anchor)))
-						panelSend(p.window, "setFrameOrigin:", cgPoint{float64(p.at.X), float64(mainHeight - p.at.Y - p.g.chip.Dy())})
-					}
-				}
-			}
-		}
-		drain()
 	}
 }

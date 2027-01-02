@@ -85,6 +85,7 @@ func (v *visionRuntime) retireLocked(p *parkedIndicator) error {
 		}
 		v.stopAllWatches()
 		v.endSessions("the person pressed Stop")
+		go v.dropScreenPermission(context.Background()) // it takes locks of its own
 		v.standby.epoch++
 		return errors.Join(computer.ErrLocalStop, err)
 	}
@@ -119,6 +120,7 @@ func (v *visionRuntime) beginPresentation(ctx context.Context, k presentationKey
 	if p := pool.idle; p != nil {
 		if k.sameOwner(p.key) && time.Now().Before(p.until) && v.currentPresentation(ctx, k, p.display) {
 			if p.display.Present(ctx, mode) == nil {
+				v.portal.shown(p.display, false)
 				pool.idle = nil
 				close(p.taken)
 				if v.taskContexts != nil {
@@ -136,8 +138,11 @@ func (v *visionRuntime) beginPresentation(ctx context.Context, k presentationKey
 		return nil, computer.ErrComputerUseDisabled
 	}
 	lease, err := v.indicator.BeginControl(ctx, computer.ControlIndicatorRequest{Mode: mode, TaskTitle: title, Vietnamese: engine.ExecutionMetaFromContext(ctx).BadgeVietnamese})
-	if err == nil && v.taskContexts != nil {
-		_, _ = v.taskContexts.Activate(ctx, meta, lease, label)
+	if err == nil {
+		v.portal.shown(lease, true)
+		if v.taskContexts != nil {
+			_, _ = v.taskContexts.Activate(ctx, meta, lease, label)
+		}
 	}
 	return lease, err
 }

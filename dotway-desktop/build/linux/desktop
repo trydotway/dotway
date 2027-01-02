@@ -8,4 +8,4 @@ Terminal=false
 Type=Application
 Icon=dotway
 Categories=Network;Utility;
-StartupWMClass=dotway
+StartupWMClass=app.dotway.desktop

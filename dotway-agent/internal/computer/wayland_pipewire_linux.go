@@ -14,7 +14,6 @@ package computer
 
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
-#include <spa/param/video/raw-utils.h>
 
 struct dotway_pw_capture {
 	struct pw_main_loop *main_loop;
@@ -26,6 +25,7 @@ struct dotway_pw_capture {
 	struct spa_source *cancel_event;
 	struct spa_video_info_raw format;
 	int have_format;
+	int window; // of one window, not of a display
 	int result;
 	char error[256];
 	uint8_t *frame;
@@ -132,6 +132,21 @@ static void dotway_pw_on_param_changed(void *userdata, uint32_t id, const struct
 		return;
 	}
 	d->have_format = 1;
+	if (!d->window)
+		return;
+
+	// The stream of one window is as large as a display. The crop says which
+	// part of it is the window.
+	uint8_t buffer[256];
+	struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+	const struct spa_pod *params[1];
+	params[0] = spa_pod_builder_add_object(&builder,
+		SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+		SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoCrop),
+		SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_region)));
+	int rc = pw_stream_update_params(d->stream, params, 1);
+	if (rc < 0)
+		dotway_pw_set_error(d, rc, "PipeWire refused the crop of the screen stream");
 }
 
 static void dotway_pw_on_process(void *userdata) {
@@ -149,14 +164,21 @@ static void dotway_pw_on_process(void *userdata) {
 	}
 
 	struct spa_data *sd = &buf->datas[0];
+	// Mutter queues buffers without a picture (size 0, marked corrupted) for
+	// example when only the pointer moved. They are not a frame: wait on.
+	if (sd->chunk != NULL && (sd->chunk->size == 0 ||
+			(sd->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) != 0)) {
+		pw_stream_queue_buffer(d->stream, pwbuf);
+		return;
+	}
 	if (sd->data == NULL || sd->chunk == NULL) {
 		pw_stream_queue_buffer(d->stream, pwbuf);
 		dotway_pw_set_error(d, -ENOTSUP, "PipeWire supplied an unmapped screen buffer");
 		return;
 	}
-	const uint32_t width = d->format.size.width;
-	const uint32_t height = d->format.size.height;
-	const size_t row_bytes = (size_t)width * 4u;
+	uint32_t width = d->format.size.width;
+	uint32_t height = d->format.size.height;
+	size_t row_bytes = (size_t)width * 4u;
 	int32_t stride = sd->chunk->stride;
 	if (stride == 0)
 		stride = (int32_t)row_bytes;
@@ -173,6 +195,25 @@ static void dotway_pw_on_process(void *userdata) {
 		return;
 	}
 
+	const uint8_t *src = (const uint8_t*)sd->data + sd->chunk->offset;
+	size_t left = available;
+	const struct spa_meta_region *crop = spa_buffer_find_meta_data(buf, SPA_META_VideoCrop, sizeof(*crop));
+	if (crop != NULL && spa_meta_region_is_valid(crop)) {
+		const struct spa_region *r = &crop->region;
+		if (r->position.x < 0 || r->position.y < 0 || r->size.width > width || r->size.height > height ||
+				(uint32_t)r->position.x > width - r->size.width || (uint32_t)r->position.y > height - r->size.height) {
+			pw_stream_queue_buffer(d->stream, pwbuf);
+			dotway_pw_set_error(d, -EINVAL, "PipeWire screen buffer has an invalid crop");
+			return;
+		}
+		const size_t skip = (size_t)r->position.y * (size_t)stride + (size_t)r->position.x * 4u;
+		src += skip;
+		left -= skip;
+		width = r->size.width;
+		height = r->size.height;
+		row_bytes = (size_t)width * 4u;
+	}
+
 	const size_t frame_size = row_bytes * (size_t)height;
 	uint8_t *frame = malloc(frame_size);
 	if (frame == NULL) {
@@ -180,8 +221,7 @@ static void dotway_pw_on_process(void *userdata) {
 		dotway_pw_set_error(d, -ENOMEM, "could not allocate PipeWire screen frame");
 		return;
 	}
-	const uint8_t *src = (const uint8_t*)sd->data + sd->chunk->offset;
-	int convert = dotway_pw_convert_rgba(d->format.format, src, available,
+	int convert = dotway_pw_convert_rgba(d->format.format, src, left,
 		width, height, stride, frame, frame_size);
 	if (convert < 0) {
 		free(frame);
@@ -224,8 +264,12 @@ static void dotway_pw_init_once(void) {
 
 static void dotway_pw_capture_destroy(struct dotway_pw_capture *d);
 
-static struct dotway_pw_capture *dotway_pw_capture_new(int fd, const char *target) {
-	if (fd < 0 || target == NULL || target[0] == 0) {
+// serial names the stream by object.serial (portal v6 and later). Without it,
+// node is the PipeWire node ID of the portal; target.object does not accept
+// node IDs, so it is passed the way the portal documents it.
+static struct dotway_pw_capture *dotway_pw_capture_new(int fd, const char *serial, uint32_t node, int window) {
+	const int by_serial = serial != NULL && serial[0] != 0;
+	if (fd < 0 || (!by_serial && (node == 0 || node == PW_ID_ANY))) {
 		if (fd >= 0)
 			close(fd);
 		errno = EINVAL;
@@ -237,6 +281,7 @@ static struct dotway_pw_capture *dotway_pw_capture_new(int fd, const char *targe
 		return NULL;
 	}
 	d->result = -EINPROGRESS;
+	d->window = window;
 	d->main_loop = pw_main_loop_new(NULL);
 	if (d->main_loop == NULL) {
 		close(fd);
@@ -260,13 +305,18 @@ static struct dotway_pw_capture *dotway_pw_capture_new(int fd, const char *targe
 		PW_KEY_MEDIA_TYPE, "Video",
 		PW_KEY_MEDIA_CATEGORY, "Capture",
 		PW_KEY_MEDIA_ROLE, "Screen",
-		PW_KEY_TARGET_OBJECT, target,
+		// Never another source: no fallback when the granted one is missing
+		// and no move when it goes away.
+		PW_KEY_NODE_DONT_RECONNECT, "true",
+		"node.dont-fallback", "true",
 		NULL);
 	if (props == NULL) {
 		dotway_pw_set_error(d, -ENOMEM, "could not allocate PipeWire stream properties");
 		dotway_pw_capture_destroy(d);
 		return NULL;
 	}
+	if (by_serial)
+		pw_properties_set(props, PW_KEY_TARGET_OBJECT, serial);
 	d->stream = pw_stream_new(d->core, "dotway-wayland-screen", props);
 	if (d->stream == NULL) {
 		// pw_stream_new takes ownership of props.
@@ -305,8 +355,8 @@ static struct dotway_pw_capture *dotway_pw_capture_new(int fd, const char *targe
 
 	int rc = pw_stream_connect(d->stream,
 		PW_DIRECTION_INPUT,
-		PW_ID_ANY,
-		PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
+		by_serial ? PW_ID_ANY : node,
+		PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_DONT_RECONNECT,
 		params, 1);
 	if (rc < 0) {
 		dotway_pw_set_error(d, rc, "could not connect PipeWire screen stream");
@@ -412,23 +462,25 @@ func newWaylandPipeWireFrameSource() waylandPipeWireFrameSource {
 	return pipeWireFrameSource{}
 }
 
-func waylandPipeWireTarget(stream waylandScreenCastStream) (string, error) {
+// waylandPipeWireTarget prefers the serial, which is never reused. Portals
+// before version 6 (Ubuntu 24.04 has 5) name the stream by node ID only.
+func waylandPipeWireTarget(stream waylandScreenCastStream) (serial string, node uint32, err error) {
 	if raw, ok := stream.Properties["pipewire-serial"]; ok {
 		switch serial := raw.Value().(type) {
 		case uint64:
 			if serial != 0 {
-				return strconv.FormatUint(serial, 10), nil
+				return strconv.FormatUint(serial, 10), 0, nil
 			}
 		case uint32:
 			if serial != 0 {
-				return strconv.FormatUint(uint64(serial), 10), nil
+				return strconv.FormatUint(uint64(serial), 10), 0, nil
 			}
 		}
 	}
 	if stream.NodeID == 0 {
-		return "", fmt.Errorf("%w: portal ScreenCast stream has no target identity", ErrUnavailable)
+		return "", 0, fmt.Errorf("%w: portal ScreenCast stream has no target identity", ErrUnavailable)
 	}
-	return strconv.FormatUint(uint64(stream.NodeID), 10), nil
+	return "", stream.NodeID, nil
 }
 
 func (pipeWireFrameSource) ReadFrame(ctx context.Context, remote *os.File, streams []waylandScreenCastStream) (image.Image, error) {
@@ -438,7 +490,7 @@ func (pipeWireFrameSource) ReadFrame(ctx context.Context, remote *os.File, strea
 	if remote == nil || len(streams) != 1 {
 		return nil, fmt.Errorf("%w: expected exactly one portal-granted monitor stream", ErrUnavailable)
 	}
-	target, err := waylandPipeWireTarget(streams[0])
+	serial, node, err := waylandPipeWireTarget(streams[0])
 	if err != nil {
 		return nil, err
 	}
@@ -448,9 +500,13 @@ func (pipeWireFrameSource) ReadFrame(ctx context.Context, remote *os.File, strea
 		return nil, fmt.Errorf("%w: duplicate portal PipeWire fd: %v", ErrUnavailable, err)
 	}
 	waylandPipeWireInit.Do(func() { C.dotway_pw_init_once() })
-	ctarget := C.CString(target)
-	capture := C.dotway_pw_capture_new(C.int(dupFD), ctarget)
-	C.free(unsafe.Pointer(ctarget))
+	cserial := C.CString(serial)
+	window := C.int(0)
+	if windowStream(ctx) {
+		window = 1
+	}
+	capture := C.dotway_pw_capture_new(C.int(dupFD), cserial, C.uint32_t(node), window)
+	C.free(unsafe.Pointer(cserial))
 	if capture == nil {
 		// dotway_pw_capture_new takes ownership of dupFD on every path.
 		return nil, fmt.Errorf("%w: initialize portal PipeWire capture", ErrUnavailable)

@@ -197,6 +197,9 @@ func activitySummary(raw []byte) (string, error) {
 }
 
 func (s Status) ServiceSummary() string {
+	if s.InTerminal() {
+		return "Agent: running in a terminal"
+	}
 	if s.Service.Manager == "" {
 		return "Background Agent status is unavailable."
 	}

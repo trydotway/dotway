@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"image"
 	"os"
@@ -22,10 +23,12 @@ const (
 	portalSessionIface = "org.freedesktop.portal.Session"
 
 	waylandSourceMonitor = uint32(1)
+	waylandSourceWindow  = uint32(2)
 	waylandCursorHidden  = uint32(1)
 
-	// Native Wayland routing stays fail-closed until T011-058/T011-060 record
-	// a real compositor/portal/PipeWire qualification cohort.
+	// The display runtime with a worker of its own stays closed on Wayland
+	// until T011-058/T011-060. screen_capture and desktop_use do not go through
+	// it there: see wayland_desktop_linux.go.
 	waylandCaptureQualified = false
 )
 
@@ -99,6 +102,9 @@ func waylandPortalPair(value any) (int, int, bool) {
 		return 0, 0, false
 	}
 	read := func(v reflect.Value) (int, bool) {
+		if v.Kind() == reflect.Interface {
+			v = v.Elem() // a pair from the bus is a list of any
+		}
 		switch v.Kind() {
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 			return int(v.Int()), true
@@ -231,6 +237,9 @@ type waylandScreenCastGrant struct {
 	Session dbus.ObjectPath
 	Streams []waylandScreenCastStream
 	Remote  *os.File
+	// Restore is the new token of a consent that the person let the desktop
+	// remember. Empty: this consent ends with the session.
+	Restore string
 
 	mu        sync.Mutex
 	released  bool
@@ -295,6 +304,32 @@ func (g *waylandScreenCastGrant) setRemote(remote *os.File) bool {
 	}
 	g.Remote = remote
 	return true
+}
+
+// renewRemote opens the stream of the same consent again: a connection to
+// PipeWire is good for one reader.
+func (g *waylandScreenCastGrant) renewRemote(ctx context.Context) error {
+	var fd dbus.UnixFD
+	if err := g.conn.Object(portalDesktopName, portalDesktopPath).
+		CallWithContext(ctx, portalScreenCastIface+".OpenPipeWireRemote", 0, g.Session, map[string]dbus.Variant{}).Store(&fd); err != nil {
+		return fmt.Errorf("%w: ScreenCast.OpenPipeWireRemote: %v", ErrUnavailable, err)
+	}
+	remote := os.NewFile(uintptr(fd), "dotway-wayland-pipewire")
+	g.mu.Lock()
+	old := g.Remote
+	if !g.released {
+		g.Remote = remote
+		remote = nil
+	}
+	g.mu.Unlock()
+	if remote != nil {
+		_ = remote.Close()
+		return fmt.Errorf("%w: Wayland ScreenCast session revoked", ErrUnavailable)
+	}
+	if old != nil {
+		_ = old.Close()
+	}
+	return nil
 }
 
 func (g *waylandScreenCastGrant) snapshot() (*os.File, []waylandScreenCastStream, bool) {
@@ -453,31 +488,6 @@ func captureWaylandScreenCastWith(ctx context.Context, conn *dbus.Conn, source w
 	return grant.Capture(ctx, source)
 }
 
-func captureWaylandScreenCast(ctx context.Context) (image.Image, error) {
-	if !waylandPipeWireAvailable() {
-		return nil, fmt.Errorf("%w: Wayland PipeWire frame reader is not included in this build", ErrUnavailable)
-	}
-	if os.Geteuid() == 0 {
-		return nil, fmt.Errorf("%w: Wayland ScreenCast requires the active unprivileged desktop user", ErrUnavailable)
-	}
-	if protected, reason, known := linuxSessionProtection(ctx); known && protected {
-		if reason == "" {
-			reason = "Linux graphical session is locked or inactive"
-		}
-		return nil, fmt.Errorf("%w: %w: %s", ErrUnavailable, ErrProtectedSurface, reason)
-	}
-	conn, err := dbus.ConnectSessionBus()
-	if err != nil {
-		return nil, fmt.Errorf("%w: Wayland session D-Bus is unavailable", ErrUnavailable)
-	}
-	defer conn.Close()
-	version, err := portalInterfaceVersion(ctx, conn, portalScreenCastIface)
-	if err != nil || version == 0 {
-		return nil, fmt.Errorf("%w: xdg-desktop-portal ScreenCast is unavailable", ErrUnavailable)
-	}
-	return captureWaylandScreenCastWith(ctx, conn, newWaylandPipeWireFrameSource())
-}
-
 func randomPortalToken(prefix string) (string, error) {
 	var raw [12]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -546,8 +556,22 @@ func (c *waylandScreenCastClient) requestIface(
 	for {
 		select {
 		case <-ctx.Done():
-			_ = c.conn.Object(portalDesktopName, handle).
-				Call(portalRequestIface+".Close", dbus.FlagNoReplyExpected).Err
+			// xdg-desktop-portal-gnome 46 (Ubuntu 24.04) has a way of its own
+			// for each open dialog. The one for the screen ends with its
+			// session, by the caller; closing its request too crashes the
+			// service. The one for input does not notice the end of its
+			// session: it stays on the screen, and an answer would reach a
+			// session that is gone. So its request is closed, and that has to
+			// be done before the caller ends the session.
+			request := c.conn.Object(portalDesktopName, handle)
+			switch {
+			case method != "Start":
+				_ = request.Call(portalRequestIface+".Close", dbus.FlagNoReplyExpected).Err
+			case iface == portalRemoteDesktopIface:
+				closing, cancel := context.WithTimeout(context.WithoutCancel(ctx), portalCloseLimit)
+				_ = request.CallWithContext(closing, portalRequestIface+".Close", 0).Err
+				cancel()
+			}
 			return nil, ctx.Err()
 		case signal, ok := <-signals:
 			if !ok {
@@ -569,7 +593,7 @@ func (c *waylandScreenCastClient) requestIface(
 			case 0:
 				return results, nil
 			case 1:
-				return nil, fmt.Errorf("%w: local user canceled %s.%s consent", ErrUnavailable, iface, method)
+				return nil, fmt.Errorf("%w: %w: local user canceled %s.%s consent", ErrUnavailable, ErrConsentRequired, iface, method)
 			default:
 				return nil, fmt.Errorf("%w: %s.%s portal interaction ended with response %d", ErrUnavailable, iface, method, response)
 			}
@@ -577,7 +601,34 @@ func (c *waylandScreenCastClient) requestIface(
 	}
 }
 
+// portalRemember asks the portal to remember the choice of the person
+// (persist_mode 2) and hands back an earlier one. The desktop shows the person
+// a tick box for it; without the tick no token comes back.
+type portalRemember struct {
+	token string // from the consent before; empty asks the person
+	// spend runs right before the portal sees the token. The portal accepts a
+	// token once and forgets it at that moment, whatever happens after.
+	spend func() error
+	// renewed gets the next token at once, also when the call is over by then.
+	renewed func(token string) error
+}
+
+// portalCloseLimit bounds the wait for a dialog that goes away.
+const portalCloseLimit = 2 * time.Second
+
+// portalRestoreLimit is the time in which a desktop that accepts a token
+// answers. Later than that it shows its dialog, and the token was not accepted.
+const portalRestoreLimit = 2 * time.Second
+
 func (c *waylandScreenCastClient) OpenMonitor(ctx context.Context, parentWindow string) (*waylandScreenCastGrant, error) {
+	return c.openMonitor(ctx, parentWindow, nil)
+}
+
+func (c *waylandScreenCastClient) openMonitor(ctx context.Context, parentWindow string, remember *portalRemember) (*waylandScreenCastGrant, error) {
+	return c.openSource(ctx, parentWindow, waylandSourceMonitor, remember)
+}
+
+func (c *waylandScreenCastClient) openSource(ctx context.Context, parentWindow string, source uint32, remember *portalRemember) (*waylandScreenCastGrant, error) {
 	if c == nil || c.conn == nil {
 		return nil, fmt.Errorf("%w: Wayland portal connection unavailable", ErrUnavailable)
 	}
@@ -617,9 +668,11 @@ func (c *waylandScreenCastClient) OpenMonitor(ctx context.Context, parentWindow 
 		return nil, err
 	}
 	fail := func(err error) (*waylandScreenCastGrant, error) {
-		// Reuse the caller context so an already-canceled request cannot block
-		// on portal cleanup. Close always performs the local FD/session fence.
-		_ = grant.Close(ctx)
+		// After Stop or an expiry the caller context is already over and would
+		// send nothing: the session would stay open. Cleanup has its own bound.
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = grant.Close(closeCtx)
 		return nil, err
 	}
 
@@ -629,7 +682,7 @@ func (c *waylandScreenCastClient) OpenMonitor(ctx context.Context, parentWindow 
 	}
 	selectOptions := map[string]dbus.Variant{
 		"handle_token": dbus.MakeVariant(selectToken),
-		"types":        dbus.MakeVariant(waylandSourceMonitor),
+		"types":        dbus.MakeVariant(source),
 		"multiple":     dbus.MakeVariant(false),
 	}
 	if version, versionErr := portalInterfaceVersion(ctx, c.conn, portalScreenCastIface); versionErr == nil {
@@ -637,12 +690,36 @@ func (c *waylandScreenCastClient) OpenMonitor(ctx context.Context, parentWindow 
 			selectOptions["cursor_mode"] = dbus.MakeVariant(waylandCursorHidden)
 		}
 		if version >= 4 {
-			// Explicitly opt out of restore tokens/persistent grants.
+			// Without remember: explicitly no restore token and no lasting grant.
 			selectOptions["persist_mode"] = dbus.MakeVariant(uint32(0))
+			if remember != nil {
+				selectOptions["persist_mode"] = dbus.MakeVariant(uint32(2))
+			}
 		}
+		if version < 4 && remember != nil && remember.token != "" {
+			return fail(ErrScreenShareAgain)
+		}
+	} else if remember != nil && remember.token != "" {
+		return fail(ErrScreenShareAgain) // nothing was spent
+	}
+	caller := ctx
+	if remember != nil && remember.token != "" {
+		selectOptions["restore_token"] = dbus.MakeVariant(remember.token)
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
+		if remember.spend != nil {
+			if err := remember.spend(); err != nil {
+				return fail(err)
+			}
+		}
+		// From here to the new token nothing may interrupt: the old one is gone.
+		exchange, cancel := context.WithTimeout(context.WithoutCancel(ctx), portalRestoreLimit)
+		defer cancel()
+		ctx = exchange
 	}
 	if _, err := c.request(ctx, "SelectSources", session, selectOptions); err != nil {
-		return fail(err)
+		return fail(restoreRefused(caller, ctx, err))
 	}
 
 	startToken, err := c.requestToken("dotway_sc_start_")
@@ -653,7 +730,18 @@ func (c *waylandScreenCastClient) OpenMonitor(ctx context.Context, parentWindow 
 		"handle_token": dbus.MakeVariant(startToken),
 	})
 	if err != nil {
-		return fail(err)
+		return fail(restoreRefused(caller, ctx, err))
+	}
+	ctx = caller
+	if remember != nil {
+		if value, ok := startResults["restore_token"]; ok {
+			grant.Restore, _ = value.Value().(string)
+		}
+		if grant.Restore != "" && remember.renewed != nil {
+			if err := remember.renewed(grant.Restore); err != nil {
+				return fail(err)
+			}
+		}
 	}
 	streamsVariant, ok := startResults["streams"]
 	if !ok {
@@ -688,6 +776,54 @@ func (c *waylandScreenCastClient) OpenMonitor(ctx context.Context, parentWindow 
 		return fail(fmt.Errorf("%w: Wayland ScreenCast session was revoked before PipeWire use", ErrUnavailable))
 	}
 	return grant, nil
+}
+
+// restoreRefused tells a token that the desktop did not accept from every
+// other end. The exchange has a bound of its own; the caller's end comes first.
+func restoreRefused(caller, exchange context.Context, err error) error {
+	if caller == exchange {
+		return err
+	}
+	if callerErr := caller.Err(); callerErr != nil {
+		return callerErr
+	}
+	return errors.Join(ErrScreenShareAgain, err)
+}
+
+// dropToken gives a token back without using it: the portal deletes what it
+// remembers as soon as it sees the token, and nothing is started.
+func (c *waylandScreenCastClient) dropToken(ctx context.Context, token string) error {
+	session, err := c.requestToken("dotway_sc_session_")
+	if err != nil {
+		return err
+	}
+	create, err := c.requestToken("dotway_sc_create_")
+	if err != nil {
+		return err
+	}
+	choose, err := c.requestToken("dotway_sc_select_")
+	if err != nil {
+		return err
+	}
+	results, err := c.request(ctx, "CreateSession", map[string]dbus.Variant{
+		"handle_token": dbus.MakeVariant(create), "session_handle_token": dbus.MakeVariant(session),
+	})
+	if err != nil {
+		return err
+	}
+	handle, _ := results["session_handle"].Value().(string)
+	path := dbus.ObjectPath(handle)
+	if !path.IsValid() {
+		return fmt.Errorf("%w: ScreenCast.CreateSession returned invalid session path", ErrUnavailable)
+	}
+	defer func() {
+		_ = c.conn.Object(portalDesktopName, path).Call(portalSessionIface+".Close", dbus.FlagNoReplyExpected).Err
+	}()
+	_, err = c.request(ctx, "SelectSources", path, map[string]dbus.Variant{
+		"handle_token": dbus.MakeVariant(choose), "types": dbus.MakeVariant(waylandSourceMonitor),
+		"persist_mode": dbus.MakeVariant(uint32(0)), "restore_token": dbus.MakeVariant(token),
+	})
+	return err
 }
 
 func (g *waylandScreenCastGrant) watchRevocation() error {

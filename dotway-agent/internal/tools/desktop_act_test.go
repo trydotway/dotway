@@ -466,14 +466,14 @@ func TestDesktopActRejectsBadCallsBeforeAnyInput(t *testing.T) {
 
 func TestDesktopActChords(t *testing.T) {
 	for _, c := range []struct{ text, platform, want string }{
-		{"primary+l", "windows", "ctrl+l"}, {"cmd+L", "darwin", "meta+l"}, {"Return", "linux", "enter"},
+		{"primary+l", "windows", "ctrl+l"}, {"cmd+L", "darwin", "meta+l"}, {"primary+c", "darwin", "meta+c"}, {"cmd+shift+z", "darwin", "shift+meta+z"}, {"cmd+w", "darwin", "meta+w"}, {"Return", "linux", "enter"},
 		{"page down", "linux", "pagedown"}, {"arrow_up", "linux", "up"}, {"ctrl + shift + tab", "windows", "ctrl+shift+tab"},
 		{"primary+-", "windows", "ctrl+minus"}, {"primary+=", "windows", "ctrl+equal"}} {
 		if chord, err := parseActChord(c.text, c.platform); err != nil || chord.String() != c.want {
 			t.Errorf("%s on %s = %s, %v", c.text, c.platform, chord, err)
 		}
 	}
-	for _, c := range [][2]string{{"win+r", "windows"}, {"cmd+tab", "darwin"}, {"ctrl+esc", "windows"}, {"ctrl++a", "linux"}, {"shift", "linux"}} {
+	for _, c := range [][2]string{{"win+r", "windows"}, {"cmd+tab", "darwin"}, {"cmd+q", "darwin"}, {"cmd+shift+4", "darwin"}, {"cmd+alt+esc", "darwin"}, {"ctrl+up", "darwin"}, {"ctrl+esc", "windows"}, {"ctrl++a", "linux"}, {"shift", "linux"}} {
 		if chord, err := parseActChord(c[0], c[1]); err == nil {
 			t.Errorf("%s on %s was accepted as %s", c[0], c[1], chord)
 		}

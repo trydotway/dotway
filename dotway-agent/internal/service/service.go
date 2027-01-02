@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -35,6 +36,12 @@ type Status struct {
 	Detail    string `json:"detail,omitempty"`
 }
 
+// AgentProcess is an Agent that works with a state folder.
+type AgentProcess struct {
+	PID        int  `json:"pid,omitempty"`
+	Background bool `json:"background"` // false for one in a terminal
+}
+
 func (c Config) Validate() error {
 	if !filepath.IsAbs(c.BinaryPath) || !filepath.IsAbs(c.StateDir) {
 		return errors.New("Dotway service paths must be absolute")
@@ -61,8 +68,13 @@ func composeServiceBinaryPath(c Config, escapeArg func(string) string) string {
 	return command.String()
 }
 
-// RunManaged is the life of a background Agent. On Windows only one works with a
-// state folder; systemd and launchd see to that by themselves.
+// Outdated says that the registration has to be written again although it names
+// the right program: an earlier version wrote it, or a setting changed.
+func Outdated(c Config) bool { return c.Validate() == nil && outdated(c) }
+
+// RunManaged is the life of a background Agent. On Windows and Linux only one
+// works with a state folder: there one can also run in a terminal. launchd sees
+// to that by itself.
 func RunManaged(stateDir string, run func(context.Context) error) error {
 	return runManaged(stateDir, run)
 }
@@ -112,6 +124,16 @@ func Available() error { return available() }
 
 func CurrentStatus() (Status, error) {
 	return status()
+}
+
+// writeIfChanged leaves a file alone that already says the same.
+func writeIfChanged(filename string, content []byte, mode os.FileMode) (changed bool, err error) {
+	if info, statErr := os.Lstat(filename); statErr == nil && info.Mode().IsRegular() && info.Mode().Perm() == mode {
+		if old, readErr := readRegistrationFile(filename); readErr == nil && bytes.Equal(old, content) {
+			return false, nil
+		}
+	}
+	return true, atomicWrite(filename, content, mode)
 }
 
 func atomicWrite(filename string, content []byte, mode os.FileMode) error {

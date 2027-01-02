@@ -60,7 +60,7 @@ func TestRunManagedCancelsOnLinuxServiceSignals(t *testing.T) {
 			cancelContext()
 		}
 	}
-	err := runManagedWithNotify(func(ctx context.Context) error {
+	err := runManagedWithNotify("", func(ctx context.Context) error {
 		cancel()
 		<-ctx.Done()
 		return ctx.Err()

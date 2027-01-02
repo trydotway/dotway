@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"image"
 	"math"
-	"runtime"
 	"strings"
 	"time"
 
@@ -61,6 +60,7 @@ type v2Run struct {
 	named          computer.Control // the target of a click by text, until the click has settled
 	controls       string           // the last list of controls of this batch
 	controlsOld    bool             // something was sent since
+	controlsCode   string           // why a picture came without its list
 
 	stopStatus string
 	stopCode   string
@@ -264,6 +264,54 @@ func (r *v2Run) reactivate(foreign computer.Window, targetID, targetRoot, target
 	return w, true
 }
 
+// Ask First may prevent AX from returning the active window itself. An
+// explicit input can request that exact app after checking the Portal grant.
+// No probe, screenshot or window enumeration may prompt. End the action
+// without dispatch even if macOS answers immediately. Never replay input.
+func (r *v2Run) requestAppConsent(i int, err error) {
+	requester, ok := r.v.backend.(interface {
+		RequestForegroundConsent(context.Context, func(computer.Window) bool) bool
+	})
+	if !ok || !errors.Is(err, computer.ErrAppNotAllowed) || !r.v.scoped(r.ctx) ||
+		r.inputDispatched || r.effectDispatched || r.ctx.Err() != nil {
+		return
+	}
+	a := r.actions[i]
+	switch a["type"] {
+	case "click":
+		mods, err := parseClickModifiers(a)
+		if err != nil || mods&computer.ModMeta != 0 {
+			return
+		}
+	case "move", "scroll", "type", "drag":
+	case "key":
+		chord, err := parseKeys(a["keys"].(string))
+		shortcuts, _ := a["platform_shortcuts"].(bool)
+		if err != nil || followsSystem(chord.PlatformShortcut(shortcutPlatform, shortcuts)) {
+			return
+		}
+	default:
+		return
+	}
+	if r.opts.expectedWindow != nil && !r.haveWin {
+		return
+	}
+	generation := r.v.scopes.Generation()
+	if requester.RequestForegroundConsent(r.ctx, func(w computer.Window) bool {
+		if current, _, _ := r.computerUseStateCurrent(); !current {
+			return false
+		}
+		requested, _ := a["scope_id"].(string)
+		return w.Controllable && validateDesktopWindow(w) == nil && r.v.checkScope(r.ctx, w) == nil &&
+			(r.opts.expectedScope == "" || r.opts.expectedScope == w.ScopeID) &&
+			(requested == "" || requested == w.ScopeID) &&
+			(!r.haveWin || (r.scopeWin.PID == w.PID && r.scopeWin.ScopeID == w.ScopeID)) &&
+			generation == r.v.scopes.Generation()
+	}) {
+		r.receipt(i)["consent_requested"] = true
+	}
+}
+
 func (r *v2Run) begin() bool {
 	started := time.Now()
 	r.startEpoch = r.v.epoch
@@ -277,6 +325,7 @@ func (r *v2Run) begin() bool {
 	}
 	first := r.actions[0]["type"]
 	if err != nil {
+		r.requestAppConsent(0, err)
 		// An unpinned open is allowed to start from an otherwise valid desktop
 		// with no controllable foreground window. The scoped launcher still
 		// resolves one installed app identity and authorizes it before effect.
@@ -454,6 +503,9 @@ func (r *v2Run) markDispatched(i int) {
 }
 
 func (r *v2Run) blockedFromPrecheck(i int, err error, started time.Time, partial bool) bool {
+	if !partial {
+		r.requestAppConsent(i, err)
+	}
 	code := "FOCUS_CHANGED"
 	if !errors.Is(err, errDesktopFocusChanged) {
 		code = desktopScopeCode(err, ctxCode(err))
@@ -520,7 +572,7 @@ func (r *v2Run) dispatch(i int, kind string, a map[string]any, started time.Time
 	case "key":
 		chord, _ := parseKeys(a["keys"].(string))
 		shortcuts, _ := a["platform_shortcuts"].(bool)
-		chord = chord.PlatformShortcut(runtime.GOOS, shortcuts)
+		chord = chord.PlatformShortcut(shortcutPlatform, shortcuts)
 		repeat, _ := v2Int(a, "repeat", 1, 1, 100)
 		r.receipt(i)["keys"] = chord.String()
 		system := v.scoped(r.ctx) && followsSystem(chord)
@@ -651,7 +703,7 @@ func (r *v2Run) dispatch(i int, kind string, a map[string]any, started time.Time
 			}
 		}
 		hold, _ := v2Int(a, "hold_ms", 50, 0, 500)
-		ctx := computer.WithDragHold(v.inputContext(r.ctx, w), time.Duration(hold)*time.Millisecond)
+		ctx := computer.WithDragHold(v.strokeContext(r.ctx, w), time.Duration(hold)*time.Millisecond)
 		v.invalidateInputFrame()
 		if err := v.inputBackend().(computer.Drawer).Draw(ctx, points); err != nil {
 			if errors.Is(err, computer.ErrInputNotSent) {
@@ -1100,6 +1152,9 @@ func (r *v2Run) passive(i int, kind string, a map[string]any, started time.Time)
 		}
 		if err != nil {
 			code := desktopScopeCode(err, "OBSERVATION_FAILED")
+			if named, ok := namedCode(err); ok {
+				code = named
+			}
 			if errors.Is(err, errDesktopFocusChanged) {
 				code = "FOCUS_CHANGED"
 			}
@@ -1111,6 +1166,9 @@ func (r *v2Run) passive(i int, kind string, a map[string]any, started time.Time)
 			rec["hash"], rec["captured_at"] = frame.hash, frame.capturedAt.UTC().Format(time.RFC3339Nano)
 			rec["observation_mode"] = frame.mode
 			r.frame, r.frameAfterInput = frame, false
+		}
+		if spec.Controls {
+			r.addControls()
 		}
 		return true
 	case "wait_for":
@@ -1273,7 +1331,9 @@ func (r *v2Run) observeFrame(spec observeSpec, remember bool) (*desktopFrame, co
 	case "full":
 		rect = r.v.virtualDesktopRect(r.ctx)
 	case "region":
-		rect = spec.Region
+		if rect, err = r.partRect(spec, w); err != nil {
+			return nil, w, err
+		}
 	}
 	if rect.Empty() {
 		return nil, w, errors.New("nothing to capture")
@@ -1283,6 +1343,8 @@ func (r *v2Run) observeFrame(spec observeSpec, remember bool) (*desktopFrame, co
 	captureCtx := computer.WithCaptureReport(r.ctx, &report)
 	if mode == "full" {
 		captureCtx = withFullDisplayCapture(captureCtx)
+	} else if mode == "window" || mode == "thumb" || mode == "delta" {
+		captureCtx = computer.WithCaptureWindow(captureCtx, w)
 	}
 	img, err := r.v.capturePixels(captureCtx, &rect, true)
 	if err != nil {
@@ -1401,7 +1463,7 @@ func (r *v2Run) response() map[string]any {
 					state["observation_error"] = desktopScopeCode(err, "OBSERVATION_FAILED")
 				}
 			}
-			r.frame = nil
+			// A picture that a step of this batch asked for goes out with the list.
 		} else if in && !isError && status != "stopped" && r.opts.observe.Mode != "none" && (r.frame == nil || r.frameAfterInput) {
 			frame, err := r.finalObservation()
 			if err == nil && frame != nil {
@@ -1422,6 +1484,12 @@ func (r *v2Run) response() map[string]any {
 				}
 			}
 		}
+	}
+	if haveFinal && r.inScope(finalWin) && !isError && status != "stopped" && r.opts.observe.Controls && (r.controls == "" || r.controlsOld) {
+		r.addControls()
+	}
+	if r.controlsCode != "" && !isError {
+		state["controls_error"] = r.controlsCode
 	}
 	if r.stopCode == "CAPTURE_INVALID" {
 		state["recovery"] = "Check that the intended window is visible and in scope, then issue an observe-only request with its expected window. Verify any prior effects before sending further input."

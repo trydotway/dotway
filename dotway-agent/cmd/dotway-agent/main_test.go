@@ -204,3 +204,17 @@ func TestServeVerifyGoldenChecksEmbeddedReleaseContract(t *testing.T) {
 		t.Fatalf("serve --verify-golden output=%q", out)
 	}
 }
+
+func TestHelpFlagIsTheHelpCommand(t *testing.T) {
+	for _, flag := range []string{"--help", "-help", "-h"} {
+		if command, args := splitCommand([]string{flag}); command != "help" || len(args) != 0 {
+			t.Errorf("%s runs %q %q", flag, command, args)
+		}
+	}
+	if command, _ := splitCommand([]string{"--listen", "127.0.0.1:0"}); command != "serve" {
+		t.Errorf("--listen runs %q", command)
+	}
+	if command, args := splitCommand([]string{"status", "--help"}); command != "status" || len(args) != 1 {
+		t.Errorf("status --help runs %q %q", command, args)
+	}
+}

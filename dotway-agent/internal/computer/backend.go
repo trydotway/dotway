@@ -87,6 +87,8 @@ type Window struct {
 	ShellSurface bool `json:"-"`
 	// Refusal is why a window is not controllable, one of the Refused values.
 	Refusal string `json:"-"`
+	// Paired by the backend with the AX identity. Never a wire selector.
+	cgNumber uint32
 }
 
 // ScopeIdentity derives an Agent-process scoped application identity from

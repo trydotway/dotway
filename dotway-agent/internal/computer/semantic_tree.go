@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 	"unicode/utf8"
 )
 
@@ -25,7 +26,7 @@ type semanticTreeNode interface {
 }
 
 func validateSemanticQuery(q SemanticQuery) error {
-	if q.Limit < 1 || q.Limit > SemanticMaxResults || q.MaxDepth < 1 || q.MaxDepth > SemanticMaxDepth ||
+	if q.Limit < 1 || q.Limit > SemanticMaxResults || q.MaxDepth < 1 || q.MaxDepth > q.DepthLimit() ||
 		(q.Role == "" && len(q.Roles) == 0 && q.Name == "" && q.AutomationID == "") {
 		return errors.New("invalid semantic query bounds or selectors")
 	}
@@ -225,8 +226,12 @@ func (w *semanticTreeWalk) node(ctx context.Context, node semanticTreeNode, dept
 // UIA calls are synchronous. Keep a single slot occupied until the worker has
 // returned, even when the caller's deadline expires first.
 func runSemanticRead[T any](ctx context.Context, slot chan struct{}, read func(context.Context) (T, error)) (T, error) {
+	return runSemanticReadWithin(ctx, slot, SemanticTimeout, read)
+}
+
+func runSemanticReadWithin[T any](ctx context.Context, slot chan struct{}, timeout time.Duration, read func(context.Context) (T, error)) (T, error) {
 	var empty T
-	ctx, cancel := context.WithTimeout(ctx, SemanticTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return empty, err

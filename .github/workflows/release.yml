@@ -94,21 +94,21 @@ jobs:
             exit 1
           }
           expected_version="${RELEASE_REF#v}"
-          package_version="$(python3 -c 'import json; print(json.load(open("bootstrap/npm/package.json"))["version"])')"
-          test "$package_version" = "$expected_version" || {
-            echo "::error::npm package version $package_version does not match $expected_version"
-            exit 1
-          }
-          private_sha="$(tr -d '\r\n' < SOURCE_SHA)"
-          [[ "$private_sha" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "::error::SOURCE_SHA is missing or invalid"
-            exit 1
-          }
+          if [[ "$RELEASE_REF" == "v2.0.0-rc.32" ]]; then
+            package_version="$(python3 -c 'import json; print(json.load(open("release/dotway-release.json"))["rc"])')"
+          else
+            package_version="$(python3 -c 'import json; print(json.load(open("bootstrap/npm/package.json"))["version"])')"
+          fi
+          test "$package_version" = "$expected_version" || exit 1
+          test ! -e SOURCE_SHA && test ! -e RELEASE_ORIGIN || exit 1
+          test -f CLIENT_SHA256SUMS && test ! -L CLIENT_SHA256SUMS || exit 1
+          git ls-files -z -- . ':(exclude)CLIENT_SHA256SUMS' | sed -z 's#^#./#' | LC_ALL=C sort -z | xargs -0 sha256sum | cmp -s - CLIENT_SHA256SUMS
       - name: Test packaging and SBOM generation
         shell: bash
         run: |
           set -eu
           (cd scripts/release/spec001-desktop && GO111MODULE=off go test .)
+          (cd scripts/release/spec001-desktop/macos-seal && GO111MODULE=off go test .)
           (cd scripts/release/spec001-sbom && GO111MODULE=off go test .)
           (cd scripts/release/windows-msi && GO111MODULE=off go test .)
       - name: Test
@@ -278,12 +278,12 @@ jobs:
               test "$(plutil -extract DotwayProductVersion raw "$app/Info.plist")" = "$version"
               cpu=arm64
               if [[ "$arch" == amd64 ]]; then cpu=x86_64; fi
-              for bin in dotway dotway-agent; do
-                test -x "$app/MacOS/$bin"
-                test "$(lipo -archs "$app/MacOS/$bin")" = "$cpu"
+              for bin in "MacOS/dotway" "Helpers/Dotway Agent.app/Contents/MacOS/dotway-agent"; do
+                test -x "$app/$bin"
+                test "$(lipo -archs "$app/$bin")" = "$cpu"
               done
               if [[ "$(uname -m)" == "$cpu" ]]; then
-                test "$("$app/MacOS/dotway-agent" version)" = "dotway-agent $version"
+                test "$("$app/Helpers/Dotway Agent.app/Contents/MacOS/dotway-agent" version)" = "dotway-agent $version"
               fi
               cp "$archive" desktop-dist/
             done
@@ -347,6 +347,8 @@ jobs:
           if-no-files-found: error
 
   publish:
+    # RC32 requires separately reviewed signed bytes and manual publication.
+    if: github.event.inputs.release_ref != 'v2.0.0-rc.32'
     needs: [gate, build, desktop, windows-msi]
     runs-on: ubuntu-latest
     permissions:
@@ -432,7 +434,7 @@ jobs:
               "version": version,
               "channel": channel,
               "publicSourceCommit": os.environ["PUBLIC_SHA"],
-              "privateCanonicalSource": Path("SOURCE_SHA").read_text().strip(),
+              "publicSourceChecksumsSha256": hashlib.sha256(Path("CLIENT_SHA256SUMS").read_bytes()).hexdigest(),
               "artifacts": entries,
           }
           (dist / "release-manifest.json").write_text(
@@ -471,7 +473,6 @@ jobs:
           PUBLIC_SHA: ${{ steps.source.outputs.sha }}
         run: |
           version="${VERSION#v}"
-          private_sha="$(cat SOURCE_SHA)"
           {
             echo "## Dotway Desktop and Agent ${version}"
             echo
@@ -481,7 +482,6 @@ jobs:
             echo "Close the previous Dotway app, install the MSI and launch Dotway from Start as the same Windows user. Keep your existing account, device identity and startup preferences."
             echo
             echo "- Public source commit: \`${PUBLIC_SHA}\`"
-            echo "- Private canonical source: \`${private_sha}\`"
             echo "- Integrity: SHA256SUMS + Sigstore bundle + GitHub build provenance + SBOM"
             echo
             if [[ "${version}" == *"-rc."* || "${version}" == *"-dev"* ]]; then

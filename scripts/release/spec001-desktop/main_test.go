@@ -2,8 +2,12 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"image/color"
+	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,6 +52,34 @@ func TestEngineeringVersionAndTargets(t *testing.T) {
 	}
 	if targets, err := parseTargets("windows-amd64,linux-arm64"); err != nil || strings.Join(targets, ",") != "linux-arm64,windows-amd64" {
 		t.Fatalf("targets %v, %v", targets, err)
+	}
+}
+
+func TestLinuxAgentIsCheckedBeforeItIsPacked(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{{"2.35", "2.35", false}, {"2.38", "2.35", true}, {"2.4", "2.35", false}, {"2.3.2", "2.35", false}, {"3.0", "2.35", true}} {
+		if got := newerGlibc(tc.a, tc.b); got != tc.want {
+			t.Errorf("%s newer than %s: %v", tc.a, tc.b, got)
+		}
+	}
+	// A static program, like the Agent of npm, has no picture on Wayland.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "static")
+	build := exec.Command("go", "build", "-o", out, "main.go")
+	build.Dir, build.Env = dir, append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64", "GO111MODULE=off")
+	if raw, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, raw)
+	}
+	if err := checkLinuxAgent(out); err == nil {
+		t.Fatal("packed an Agent without PipeWire")
+	}
+	if !strings.Contains(linuxDepends, "libpipewire-0.3-0t64 | libpipewire-0.3-0 ") || !strings.Contains(linuxDepends, "libc6 (>= 2.35)") {
+		t.Fatal(linuxDepends)
 	}
 }
 
@@ -364,5 +396,60 @@ func TestPayloadManifestSeparatesReleaseAndBuildIdentity(t *testing.T) {
 	if got.Version != identity.Version || got.BuildNumber != identity.BuildNumber || got.Revision != identity.Revision ||
 		got.Channel != identity.Channel || got.BuiltAt != identity.BuiltAt {
 		t.Fatalf("payload identity=%+v, want %+v", got, identity)
+	}
+}
+
+func TestMacColourIcon(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", colourIcon))
+	if err != nil {
+		t.Fatal(err)
+	}
+	icon, err := macColourIcon(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(icon[:4]) != "icns" || int(binary.BigEndian.Uint32(icon[4:])) != len(icon) {
+		t.Fatal("not an icon file")
+	}
+	kinds := ""
+	for at := 8; at < len(icon); {
+		size := int(binary.BigEndian.Uint32(icon[at+4:]))
+		picture, err := png.Decode(bytes.NewReader(icon[at+8 : at+size]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		kinds += string(icon[at:at+4]) + " "
+		width := picture.Bounds().Dx()
+		if width != picture.Bounds().Dy() {
+			t.Fatal("not square")
+		}
+		// The orange dot and the cream band keep the colours of the logo.
+		scale := float64(width) / 647
+		top := (float64(width) - 417*scale) / 2
+		for name, want := range map[string]struct {
+			x, y float64
+			c    color.NRGBA
+		}{"dot": {133, 85, color.NRGBA{250, 146, 5, 255}}, "band": {560, 120, color.NRGBA{239, 230, 218, 255}}} {
+			got := color.NRGBAModel.Convert(picture.At(int(want.x*scale), int(top+want.y*scale))).(color.NRGBA)
+			for _, d := range []int{int(got.R) - int(want.c.R), int(got.G) - int(want.c.G), int(got.B) - int(want.c.B), int(got.A) - int(want.c.A)} {
+				if d < -14 || d > 14 {
+					t.Errorf("%s at %d: %v", name, width, got)
+					break
+				}
+			}
+		}
+		at += size
+	}
+	if kinds != "ic11 ic12 ic07 ic13 ic08 ic14 ic09 " {
+		t.Fatal(kinds)
+	}
+}
+
+func TestMacInfoPlistNamesTheAgent(t *testing.T) {
+	plist := string(macInfoPlist(releaseIdentity{Version: "2.0.0-rc.32", BuildNumber: 7}, "<key>CFBundleIdentifier</key><string>"+macAgentID+"</string>\n"))
+	for _, want := range []string{"app.dotway.agent", "<string>2.0.0</string>", "<string>7</string>", "<string>2.0.0-rc.32</string>"} {
+		if !strings.Contains(plist, want) {
+			t.Errorf("missing %s", want)
+		}
 	}
 }

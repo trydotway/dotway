@@ -253,7 +253,10 @@ func (t *E2EETransfers) remove(key string) {
 	}
 	if f.dir != nil {
 		if f.temp != "" {
-			err := f.dir.Remove(f.temp)
+			info, err := f.dir.Lstat(f.temp)
+			if err == nil && f.initial != nil && os.SameFile(f.initial, info) {
+				err = f.dir.Remove(f.temp)
+			}
 			if f.record != "" && (err == nil || errors.Is(err, os.ErrNotExist)) {
 				_ = os.Remove(f.record)
 			}
@@ -470,23 +473,44 @@ func (t *E2EETransfers) openTarget(ctx context.Context, key, job string, args ma
 		_ = dir.Close()
 		return nil, err
 	}
-	temp := e2eeTempPrefix + job
-	if t.journal != "" {
-		f.record = filepath.Join(t.journal, job)
-		if err := os.WriteFile(f.record, []byte(dir.Name()), 0o600); err != nil {
-			_ = dir.Close()
-			return nil, errors.New("E2EE target staging record unavailable")
-		}
-	}
-	file, err := dir.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	aead, noncePrefix, err := deriveTransferAEAD(f.private, peerEphemeral, job, sourceID, targetID)
 	if err != nil {
 		_ = dir.Close()
 		return nil, err
 	}
-	aead, noncePrefix, err := deriveTransferAEAD(f.private, peerEphemeral, job, sourceID, targetID)
+	temp := e2eeTempPrefix + job
+	if t.journal != "" {
+		record := filepath.Join(t.journal, job)
+		out, err := os.OpenFile(record, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			_ = dir.Close()
+			return nil, errors.New("E2EE target staging record unavailable")
+		}
+		_, writeErr := out.WriteString(dir.Name())
+		if closeErr := out.Close(); writeErr != nil || closeErr != nil {
+			_ = os.Remove(record)
+			_ = dir.Close()
+			return nil, errors.New("E2EE target staging record unavailable")
+		}
+		f.record = record
+	}
+	file, err := dir.OpenFile(temp, e2eeStageAccess|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		// No file belongs to this attempt. Leaving the record would cause
+		// recovery to remove a pre-existing file after a name collision.
+		if f.record != "" {
+			_ = os.Remove(f.record)
+			f.record = ""
+		}
+		_ = dir.Close()
+		return nil, err
+	}
+	f.initial, err = file.Stat()
 	if err != nil {
 		_ = file.Close()
-		_ = dir.Remove(temp)
+		if removeErr := dir.Remove(temp); removeErr == nil && f.record != "" {
+			_ = os.Remove(f.record)
+		}
 		_ = dir.Close()
 		return nil, err
 	}
@@ -689,6 +713,7 @@ func (t *E2EETransfers) step(ctx context.Context, key, job string, f *e2eeTransf
 			return nil, errors.New("E2EE record authentication failed")
 		}
 		if _, err := f.file.Write(plain); err != nil {
+			t.remove(key)
 			return nil, err
 		}
 		_, _ = f.digest.Write(plain)
@@ -696,6 +721,7 @@ func (t *E2EETransfers) step(ctx context.Context, key, job string, f *e2eeTransf
 		f.sequence++
 		if f.unsynced += int64(len(plain)); f.unsynced >= e2eeSyncInterval {
 			if err := f.file.Sync(); err != nil {
+				t.remove(key)
 				return nil, err
 			}
 			f.unsynced = 0
@@ -754,6 +780,7 @@ func (t *E2EETransfers) step(ctx context.Context, key, job string, f *e2eeTransf
 			return nil, errors.New("E2EE target is not verified")
 		}
 		if err := f.commit(ctx); err != nil {
+			t.remove(key)
 			return nil, err
 		}
 		size := f.size
@@ -793,11 +820,18 @@ func (f *e2eeTransferFile) commit(ctx context.Context) error {
 	if err := f.file.Sync(); err != nil {
 		return err
 	}
+	unlock := lockFile(filepath.Join(f.dir.Name(), f.name))
+	defer unlock()
+	if err := f.verifyStaged(ctx); err != nil {
+		return err
+	}
+	named, err := f.dir.Lstat(f.temp)
+	if err != nil || !named.Mode().IsRegular() || !os.SameFile(f.initial, named) || named.Size() != f.size {
+		return errors.New("E2EE staging file changed")
+	}
 	if err := f.file.Close(); err != nil {
 		return err
 	}
-	unlock := lockFile(filepath.Join(f.dir.Name(), f.name))
-	defer unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}

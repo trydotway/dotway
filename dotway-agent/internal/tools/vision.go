@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"dotway.dev/agent/internal/computer"
+	"dotway.dev/agent/internal/contracts"
 	"dotway.dev/agent/internal/engine"
 	"dotway.dev/agent/internal/policy"
 )
@@ -72,6 +73,13 @@ type visionRuntime struct {
 	readable      sync.Map // see fieldWatch
 	standby       standbyPool
 	sessions      taskSessions
+	prompts       badgePromptState
+	permission    screenPermission
+	shares        computer.ScreenShares // where the system asks which screen may be seen
+	inputs        computer.InputShares  // and whether mouse and keyboard may be used
+	portal        portalView
+	desk          *ScreenPermissionDesk
+	permissionLog func(outcome string, details map[string]any)
 	blocked       func() bool
 	backend       computer.Backend
 	indicator     computer.ControlIndicator
@@ -123,6 +131,8 @@ func registerVisionWithTaskContext(r *engine.Registry, ctx context.Context, _ st
 	// The badge and its Stop belong to the native backend even when the display
 	// runtime wraps it.
 	indicator, _ := native.(computer.ControlIndicator)
+	shares, _ := native.(computer.ScreenShares)
+	inputs, _ := native.(computer.InputShares)
 	backend, udrAdapter, udr := desktopBackendForSession(ctx, native)
 	if ctx != nil {
 		mode := "device_grant"
@@ -141,10 +151,17 @@ func registerVisionWithTaskContext(r *engine.Registry, ctx context.Context, _ st
 			})
 		}
 	}
-	_ = registerVisionRuntime(r, &visionRuntime{
-		backend: backend, udr: udrAdapter, udrState: udr, indicator: indicator,
+	vision := &visionRuntime{
+		backend: backend, udr: udrAdapter, udrState: udr, indicator: indicator, shares: shares, inputs: inputs,
 		scopes: deviceGrant{}, legacyDesktop: legacy, blocked: computerUseBlocked, taskContexts: taskContexts,
-	})
+		permissionLog: auditScreenPermission,
+	}
+	if shares != nil {
+		vision.desk = screenPermissionDesk(ctx)
+	}
+	if registerVisionRuntime(r, vision) == nil && vision.desk != nil {
+		go vision.followPermissionDesk(ctx)
+	}
 }
 
 // computerUseBlocked is the local mirror/fence for the one per-device
@@ -193,6 +210,9 @@ func registerVisionRuntime(r *engine.Registry, vision *visionRuntime) error {
 		"screen.get_displays":      vision.screenGetDisplays,
 		"desktop.click":            vision.desktopClick,
 		"desktop.use":              vision.desktopUse,
+		"desktop.ask_user":         vision.askBadgeUser,
+		"desktop.ask_user_status":  vision.badgeUserStatus,
+		"desktop.ask_user_cancel":  vision.badgeUserCancel,
 		"desktop.capabilities":     vision.desktopCapabilities,
 		"desktop.find_elements":    vision.desktopFindElements,
 		"desktop.read_value":       vision.desktopReadValue,
@@ -202,6 +222,11 @@ func registerVisionRuntime(r *engine.Registry, vision *visionRuntime) error {
 	}
 	if desktopActEnabled() {
 		handlers["desktop.act"] = vision.desktopAct
+	}
+	if !contracts.BadgePromptEnabled() {
+		delete(handlers, "desktop.ask_user")
+		delete(handlers, "desktop.ask_user_status")
+		delete(handlers, "desktop.ask_user_cancel")
 	}
 	for name, handler := range handlers {
 		// Capabilities only reports state, so it explains a missing grant
@@ -305,7 +330,7 @@ func (v *visionRuntime) withControlIndicator(ctx context.Context, name string, a
 	if err != nil {
 		return nil, fmt.Errorf("%w: Dotway Agent indicator could not be shown", errors.Join(computer.ErrUnavailable, err))
 	}
-	controlled, cancel := context.WithCancelCause(ctx)
+	controlled, cancel := context.WithCancelCause(computer.WithCaptureCurtain(ctx, lease))
 	defer cancel(context.Canceled)
 	released := false
 	defer func() {
@@ -329,6 +354,7 @@ func (v *visionRuntime) withControlIndicator(ctx context.Context, name string, a
 		}
 		v.stopAllWatches()
 		v.endSessions("the person pressed Stop")
+		v.dropScreenPermission(context.WithoutCancel(ctx))
 	}
 	finished := make(chan struct{})
 	joined := make(chan struct{})
@@ -397,10 +423,15 @@ func (v *visionRuntime) guard(handler engine.Handler, name string, needsGrant bo
 		if v.backend == nil {
 			return nil, fmt.Errorf("%w: no native computer-use adapter for this platform", computer.ErrUnavailable)
 		}
+		if name != "desktop.capabilities" {
+			defer workOnDesktop()()
+		}
 		blocked := v.computerUseBlocked()
 		if !computerUseGranted(ctx) || blocked {
 			v.revokePresentation()
 			v.endSessions("Computer Use was turned off")
+			v.cancelBadgePrompt()
+			v.dropScreenPermission(ctx)
 		}
 		if needsGrant && blocked {
 			return nil, fmt.Errorf("%w: Computer Use is off for this device; the owner must re-enable it in the Dotway Portal or Desktop App", computer.ErrUnavailable)
@@ -415,6 +446,13 @@ func (v *visionRuntime) guard(handler engine.Handler, name string, needsGrant bo
 		if _, err := policy.Global(); err != nil {
 			v.revokePresentation()
 			return nil, errors.New("desktop policy is unavailable")
+		}
+		if v.promptWaiting() && name != "desktop.ask_user" && name != "desktop.ask_user_status" && name != "desktop.ask_user_cancel" {
+			return nil, errors.New("USER_INPUT_PENDING: wait for the local badge answer")
+		}
+		portal := v.portalCall(ctx, name)
+		if !portal && name != "desktop.capabilities" && name != "desktop.ask_user_status" && name != "desktop.ask_user_cancel" && v.permissionPending() {
+			return nil, permissionError(v.pendingKind(), permissionAsking, nil)
 		}
 		if step := sessionStep(name, args); step != nil {
 			// A player that waits must not keep the other one from moving. The
@@ -435,9 +473,31 @@ func (v *visionRuntime) guard(handler engine.Handler, name string, needsGrant bo
 		if needsGrant && (v.computerUseBlocked() || !computerUseGranted(ctx)) {
 			return nil, computer.ErrComputerUseDisabled
 		}
+		if v.promptWaiting() && name != "desktop.ask_user" && name != "desktop.ask_user_status" && name != "desktop.ask_user_cancel" {
+			return nil, errors.New("USER_INPUT_PENDING: wait for the local badge answer")
+		}
 		// FR-045: the owner's local shell-surface policy applies to every
 		// scoped capture made for this call (default masked).
 		ctx = computer.WithShellSurfaces(computer.WithAgentIdentity(ctx, agentOf(ctx)), computerUseShowShell())
+		if portal || name == "screen.capture" {
+			// Only these calls may lead to the system's own screen share dialog,
+			// once per call. Watching or looking around would open it again
+			// and again.
+			ctx = computer.WithPortalDisplayObservation(ctx)
+		}
+		if name == "desktop.ask_user" {
+			// On Wayland a question needs an unlocked desktop, not the consent
+			// for a capture. The mark opens neither capture nor input.
+			ctx = computer.WithLocalQuestion(ctx)
+		}
+		if portal && name == "desktop.use" {
+			return v.portalUse(computer.WithPortalInput(ctx), args)
+		}
+		if portal || name == "screen.capture" {
+			return v.withScreenPermission(ctx, func(ctx context.Context) (any, error) {
+				return v.withControlIndicator(ctx, name, args, handler)
+			})
+		}
 		return v.withControlIndicator(ctx, name, args, handler)
 	}
 }
@@ -530,6 +590,9 @@ func (v *visionRuntime) captureWithOptionsHeld(ctx context.Context, region *imag
 	if err != nil {
 		return nil, err
 	}
+	if !report.At.IsZero() {
+		capturedAt = report.At
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -539,6 +602,7 @@ func (v *visionRuntime) captureWithOptionsHeld(ctx context.Context, region *imag
 	if opts.quality <= 0 {
 		opts.quality = 75
 	}
+	whole := im
 	bounds := im.Bounds()
 	dw, dh := targetSize(bounds.Dx(), bounds.Dy(), opts.maxEdge)
 	if dw != bounds.Dx() || dh != bounds.Dy() {
@@ -557,6 +621,8 @@ func (v *visionRuntime) captureWithOptionsHeld(ctx context.Context, region *imag
 	var space *coordinateSpace
 	if region != nil {
 		space = newCoordinateSpace(*region, dw, dh, v.epoch)
+	} else if !report.Display.Empty() {
+		space = newCoordinateSpace(report.Display, dw, dh, v.epoch)
 	} else if desktop := v.virtualDesktopRect(ctx); !desktop.Empty() {
 		space = newCoordinateSpace(desktop, dw, dh, v.epoch)
 	}
@@ -583,6 +649,13 @@ func (v *visionRuntime) captureWithOptionsHeld(ctx context.Context, region *imag
 	}
 	if scoped && generation != v.scopes.Generation() {
 		return nil, computer.ErrScopeDenied
+	}
+	if !report.Display.Empty() {
+		shown := report.Display
+		if region != nil {
+			shown = *region
+		}
+		v.sawPart(ctx, whole, report.Display, shown, space)
 	}
 	if owner, ok := desktopScope(ctx); !scoped && region == nil && ok {
 		v.watchMu.Lock()
@@ -725,6 +798,10 @@ func (v *visionRuntime) screenCaptureRegion(ctx context.Context, args map[string
 		return nil, err
 	}
 	rect := image.Rectangle{Min: point, Max: point.Add(image.Pt(w, h))}
+	if v.portalCall(ctx, "screen.capture_region") {
+		// A part of the display that the person shared: nothing else is read.
+		ctx = withFullDisplayCapture(ctx)
+	}
 	frame, err := v.captureStandalone(ctx, &rect, opts)
 	if err != nil {
 		return nil, err

@@ -1,41 +1,7 @@
 package agentctl
 
-import (
-	"context"
-	"encoding/json"
-	"errors"
-	"time"
-)
-
-type DesktopActivityPage struct {
-	LastAgentMode string            `json:"last_agent_mode"`
-	Records       []DesktopActivity `json:"records"`
-}
-
-type DesktopActivity struct {
-	At         time.Time `json:"at"`
-	Action     string    `json:"action"`
-	Phase      string    `json:"phase"`
-	Scope      string    `json:"scope"`
-	Mode       string    `json:"scope_mode"`
-	Dispatched bool      `json:"effect_dispatched"`
-}
-
-func (c *Controller) DesktopActivity(ctx context.Context) (DesktopActivityPage, error) {
-	raw, err := c.command(ctx, "activity", "--desktop-json", "--limit", "24")
-	if err != nil {
-		return DesktopActivityPage{}, err
-	}
-	var page DesktopActivityPage
-	if err := json.Unmarshal(raw, &page); err != nil || page.Records == nil || len(page.Records) > 24 {
-		return DesktopActivityPage{}, errors.New("invalid Core Computer Use activity response")
-	}
-	return page, nil
-}
-
-func (a DesktopActivity) Timestamp() string {
-	return a.At.UTC().Format("2006-01-02 15:04:05.000Z")
-}
+// DesktopActivity is one row of the Computer Use activity.
+type DesktopActivity struct{ Phase string }
 
 func (a DesktopActivity) Label() string {
 	switch a.Phase {

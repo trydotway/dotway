@@ -4,14 +4,17 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha512"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -46,7 +49,9 @@ func commandName() string {
 	return "dotway"
 }
 
-// packageName is the npm package with the program for this computer.
+// PackageName is the npm package with the program for this computer.
+func PackageName() string { return packageName() }
+
 func packageName() string {
 	system, cpu := runtime.GOOS, runtime.GOARCH
 	if system == "windows" {
@@ -78,23 +83,6 @@ func (u CommandUpdate) Restore() error {
 // The npm registry gives the address and the SHA-512; a package that does not
 // match or does not start changes nothing.
 func (s Store) UpdateCommand(ctx context.Context, registry, version string) (update CommandUpdate, err error) {
-	name := packageName()
-	raw, err := fetch(ctx, registry+"/@trydotway%2f"+name+"/"+version)
-	if err != nil {
-		return update, err
-	}
-	defer raw.Close()
-	var about struct {
-		Dist struct{ Tarball, Integrity string }
-	}
-	if err = json.NewDecoder(io.LimitReader(raw, 1<<20)).Decode(&about); err != nil {
-		return update, errors.New("the npm registry gave no address for this version")
-	}
-	wanted, isSHA512 := strings.CutPrefix(about.Dist.Integrity, "sha512-")
-	if !strings.HasPrefix(about.Dist.Tarball, registry+"/@trydotway/"+name+"/-/") || !isSHA512 {
-		return update, errors.New("the download address is not valid")
-	}
-
 	folder := s.commandDir()
 	if err = os.MkdirAll(folder, 0o755); err != nil {
 		return update, err
@@ -104,31 +92,95 @@ func (s Store) UpdateCommand(ctx context.Context, registry, version string) (upd
 		return update, err
 	}
 	defer os.RemoveAll(work)
-	archive := filepath.Join(work, "package.tgz")
+	program, err := StagePackage(ctx, registry, version, "", work)
+	if err != nil {
+		return update, err
+	}
+	return s.replaceCommand(program)
+}
+
+// StagePackage downloads a published version for this computer into dir and
+// proves that it starts. It changes nothing that is installed. With integrity
+// the registry must also name exactly that SHA-512.
+func StagePackage(ctx context.Context, registry, version, integrity, dir string) (program string, err error) {
+	name := packageName()
+	raw, err := fetch(ctx, registry+"/@trydotway%2f"+name+"/"+version)
+	if err != nil {
+		return "", err
+	}
+	defer raw.Close()
+	var about struct {
+		Dist struct{ Tarball, Integrity string }
+	}
+	if err = json.NewDecoder(io.LimitReader(raw, 1<<20)).Decode(&about); err != nil {
+		return "", errors.New("the npm registry gave no address for this version")
+	}
+	if integrity != "" && about.Dist.Integrity != integrity {
+		return "", ErrIntegrity
+	}
+	wanted, isSHA512 := strings.CutPrefix(about.Dist.Integrity, "sha512-")
+	if !strings.HasPrefix(about.Dist.Tarball, registry+"/@trydotway/"+name+"/-/") || !isSHA512 {
+		return "", errors.New("the download address is not valid")
+	}
+	archive := filepath.Join(dir, "package.tgz")
 	if err = download(ctx, about.Dist.Tarball, archive, wanted); err != nil {
-		return update, err
+		return "", err
 	}
-	if err = unpack(archive, work); err != nil {
-		return update, err
+	defer os.Remove(archive)
+	if err = unpack(archive, dir); err != nil {
+		return "", err
 	}
-	program := filepath.Join(work, commandName())
-	if err = selfCheck(ctx, program, version); err != nil {
-		return update, err
+	program = filepath.Join(dir, commandName())
+	return program, selfCheck(ctx, program, version)
+}
+
+// ErrIntegrity: the package is not the one that was announced.
+var ErrIntegrity = errors.New("the published package differs from the announced release")
+
+// ReplaceCommand puts a staged program in the place of the installed "dotway"
+// command. installed is false where install.sh or install.ps1 put none here:
+// npm and the App keep their own file, and only the background Agent changes.
+func (s Store) ReplaceCommand(program string) (update CommandUpdate, installed bool, err error) {
+	info, err := os.Lstat(filepath.Join(s.commandDir(), commandName()))
+	if err != nil || !info.Mode().IsRegular() {
+		return update, false, nil
 	}
+	update, err = s.replaceCommand(program)
+	return update, err == nil, err
+}
+
+func (s Store) replaceCommand(program string) (CommandUpdate, error) {
+	folder, staged := s.commandDir(), filepath.Dir(program)
 	former, _ := filepath.Glob(filepath.Join(folder, "dotway.old-*.exe"))
 	for _, path := range former {
 		_ = os.Remove(path) // fails on Windows while that one still runs
 	}
-	update = CommandUpdate{Program: filepath.Join(folder, commandName()),
-		former: filepath.Join(folder, "dotway.old-"+strings.TrimPrefix(filepath.Base(work), ".update-")+".exe")}
-	if err = replaceProgram(program, update.Program, update.former); err != nil {
+	mark := make([]byte, 6)
+	if _, err := rand.Read(mark); err != nil {
+		return CommandUpdate{}, err
+	}
+	update := CommandUpdate{Program: filepath.Join(folder, commandName()),
+		former: filepath.Join(folder, "dotway.old-"+hex.EncodeToString(mark)+".exe")}
+	if err := replaceProgram(program, update.Program, update.former); err != nil {
 		return update, fmt.Errorf("install the new version: %w", err)
 	}
 	for _, name := range []string{"LICENSE", "THIRD_PARTY_NOTICES.txt"} {
-		_ = os.Rename(filepath.Join(work, name), filepath.Join(folder, name))
+		_ = os.Rename(filepath.Join(staged, name), filepath.Join(folder, name))
 	}
 	return update, nil
 }
+
+// LockUpdate is held by the one process that installs an online update. The
+// operating system releases it when that process ends, however it ends.
+func (s Store) LockUpdate() (func(), error) {
+	if err := os.MkdirAll(s.Home, 0o700); err != nil {
+		return nil, err
+	}
+	return tryLock(filepath.Join(s.Home, "update.lock"))
+}
+
+// Hidden keeps a program that a background process starts from opening a window.
+func Hidden(command *exec.Cmd) { configureHidden(command) }
 
 func fetch(ctx context.Context, address string) (io.ReadCloser, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)

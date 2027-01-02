@@ -29,15 +29,16 @@ func (x11) capture(ctx context.Context, region *image.Rectangle, native bool) (i
 		return nil, fmt.Errorf("%w: %w: %s", ErrUnavailable, ErrProtectedSurface, reason)
 	}
 	if waylandSession() {
-		if region != nil {
-			return nil, fmt.Errorf("%w: Wayland portal region capture is not qualified; use the authorized full-display target only", ErrUnavailable)
+		if reason := waylandBlocked(ctx); reason != "" {
+			return nil, fmt.Errorf("%w: %s", ErrUnavailable, reason)
 		}
-		// The consent portal route of Spec009 stays as it was. Only the native
-		// frames of the new display runtime wait for a qualified cohort.
-		if native && !waylandCaptureQualified {
-			return nil, fmt.Errorf("%w: Wayland ScreenCast/PipeWire capture is implemented but not native-qualified on this cohort", ErrUnavailable)
+		if native {
+			return nil, fmt.Errorf("%w: pictures in the pixels of the screen are not available on Wayland", ErrUnavailable)
 		}
-		return captureWaylandScreenCast(ctx)
+		if !waylandShareRoute(ctx) {
+			return nil, fmt.Errorf("%w: %w: this call may not ask the person for a picture", ErrUnavailable, ErrConsentRequired)
+		}
+		return captureWayland(ctx, region)
 	}
 	x, err := openX(ctx)
 	if err != nil {

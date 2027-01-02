@@ -15,7 +15,7 @@ const (
 )
 
 var refusedText = map[string]string{
-	RefusedDotway:          "it is Dotway itself, whose switches only a person uses",
+	RefusedDotway:          "it is Dotway itself, whose switches only a person uses; open the app you need, which brings that to the front",
 	RefusedSignIn:          "Windows asks for a sign-in or for an administrator there, and only a person at the computer can answer",
 	RefusedPasswordManager: "it is a password manager",
 	RefusedAdministrator:   "it runs as administrator and Dotway does not; open the app you need, or start Dotway as administrator",

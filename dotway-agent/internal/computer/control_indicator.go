@@ -34,6 +34,8 @@ type ControlIndicatorRequest struct {
 	Vietnamese *atomic.Bool
 	Mode       ControlMode
 	TaskTitle  string
+	// Prompt is only created by the trusted local interaction handler.
+	Prompt *PromptDecision
 }
 
 // ControlLease represents one bounded, locally visible Computer Use call.
@@ -50,6 +52,29 @@ type ControlLease interface {
 type TaskAwareLease interface {
 	ControlLease
 	UpdateTask(context.Context, string) error
+}
+
+// PromptCollapseLease transitions an answered badge back to its compact local
+// presentation. It never grants additional input or extends a lease.
+type PromptCollapseLease interface {
+	ControlLease
+	CollapsePrompt(context.Context) error
+}
+
+// PromptCardLease puts the next card below a badge that is already on the
+// screen, once the one before has its answer. aside leaves the middle of the
+// display free for a dialog of the operating system.
+type PromptCardLease interface {
+	ControlLease
+	ShowCard(ctx context.Context, card *PromptDecision, aside bool) error
+}
+
+// FocusLease is implemented by indicators that can come up as an ordinary
+// window. The desktop gives such a window the keyboard, so the program that the
+// AI typed into has lost it.
+type FocusLease interface {
+	ControlLease
+	TookFocus() bool
 }
 
 // ControlIndicator is implemented by a native interactive-session backend.

@@ -73,21 +73,38 @@ func TestReleaseEnvironmentIsExplicitAndExportScoped(t *testing.T) {
 	}
 }
 
+// GNOME matches a window with the menu entry, and so with its name and icon, by
+// one id. Both parts of Dotway that open a window have to use it.
+func TestLinuxWindowsBelongToTheLauncher(t *testing.T) {
+	const id = "app.dotway.desktop"
+	root := filepath.Join("..", "..", "..")
+	for name, want := range map[string]string{
+		"dotway-desktop/build/linux/dotway.desktop":                    "\nStartupWMClass=" + id + "\n",
+		"dotway-desktop/wails_main.go":                                 `ApplicationID: "` + id + `"`,
+		"dotway-agent/internal/computer/wayland_badge_window_linux.go": `badgeAppID  = "` + id + `"`,
+	} {
+		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(name)))
+		if err != nil || !strings.Contains(string(raw), want) {
+			t.Errorf("%s does not say %q: %v", name, want, err)
+		}
+	}
+}
+
 func TestLinuxLauncherContainsMatchingIcon(t *testing.T) {
 	source, root := t.TempDir(), t.TempDir()
 	launcherPath := filepath.Join(source, "dotway-desktop", "build", "linux", "dotway.desktop")
-	iconPath := filepath.Join(source, whiteIcon)
+	iconPath := filepath.Join(source, filepath.FromSlash(appIcon))
 	for _, dir := range []string{filepath.Dir(launcherPath), filepath.Dir(iconPath)} {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	launcher := "[Desktop Entry]\nType=Application\nName=Dotway\nExec=/usr/lib/dotway/dotway\nIcon=dotway\nTerminal=false\nStartupWMClass=dotway\n"
+	launcher := "[Desktop Entry]\nType=Application\nName=Dotway\nExec=/usr/lib/dotway/dotway\nIcon=dotway\nTerminal=false\nStartupWMClass=app.dotway.desktop\n"
 	if err := os.WriteFile(launcherPath, []byte(launcher), 0644); err != nil {
 		t.Fatal(err)
 	}
 	artwork := image.NewNRGBA(image.Rect(0, 0, 32, 32))
-	artwork.SetNRGBA(16, 16, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	artwork.SetNRGBA(16, 16, color.NRGBA{R: 250, G: 146, B: 5, A: 255})
 	f, err := os.Create(iconPath)
 	if err != nil {
 		t.Fatal(err)

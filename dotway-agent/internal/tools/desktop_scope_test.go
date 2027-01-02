@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"dotway.dev/agent/internal/computer"
 	"dotway.dev/agent/internal/policy"
@@ -254,6 +255,148 @@ func TestDesktopFocusChangeDuringCaptureReturnsNoImage(t *testing.T) {
 				if item.(map[string]any)["type"] == "image" {
 					t.Fatal("image returned after the change")
 				}
+			}
+		})
+	}
+}
+
+// In the window that is in scope the ordinary shortcuts of a Mac app work. The
+// ones of the system stay out, and so does every key once another app is there.
+func TestMacShortcutsStayInTheScopedWindow(t *testing.T) {
+	previous := shortcutPlatform
+	shortcutPlatform = "darwin"
+	defer func() { shortcutPlatform = previous }()
+
+	run := func(foreign bool, action map[string]any) (map[string]any, *scopedFixture) {
+		v, f, g := newScopedFixture()
+		g.granted[f.window.ScopeID] = true
+		if foreign {
+			f.window.ScopeID, f.window.PID = strings.Repeat("e", 32), 70001
+		}
+		_, state, _ := runV2(t, v, v2Args(action))
+		return state, f
+	}
+	for _, keys := range []string{"cmd+c", "cmd+v", "cmd+x", "cmd+z", "cmd+a", "cmd+w", "cmd+shift+z", "cmd+f", "ctrl+a"} {
+		chord, _ := computer.ParseKeyChord(keys)
+		state, f := run(false, map[string]any{"type": "key", "keys": keys})
+		if state["code"] != nil || strings.Join(f.events, "|") != "key:"+chord.String() {
+			t.Errorf("%s: %v %v", keys, state["code"], f.events)
+		}
+		if state, f = run(true, map[string]any{"type": "key", "keys": keys}); state["code"] != "SCOPE_DENIED" || len(f.events) != 0 {
+			t.Errorf("%s in another app: %v %v", keys, state["code"], f.events)
+		}
+	}
+	// Control becomes Command only on request, and never a way around the rule.
+	if state, f := run(false, map[string]any{"type": "key", "keys": "ctrl+c", "platform_shortcuts": true}); state["code"] != nil || strings.Join(f.events, "|") != "key:meta+c" {
+		t.Errorf("translated copy: %v %v", state["code"], f.events)
+	}
+	for _, keys := range []string{"ctrl+q", "ctrl+h", "ctrl+space", "ctrl+tab"} {
+		if state, f := run(false, map[string]any{"type": "key", "keys": keys, "platform_shortcuts": true}); state["code"] != "SCOPE_DENIED" || len(f.events) != 0 {
+			t.Errorf("translated %s: %v %v", keys, state["code"], f.events)
+		}
+	}
+	for _, keys := range []string{"cmd+tab", "cmd+q", "cmd+shift+q", "cmd+ctrl+q", "cmd+alt+esc", "cmd+space", "cmd+h", "cmd+m",
+		"cmd+`", "cmd+shift+3", "cmd+shift+5", "ctrl+up", "ctrl+left", "ctrl+space", "ctrl+f2", "f11"} {
+		if state, f := run(false, map[string]any{"type": "key", "keys": keys}); state["code"] != "SCOPE_DENIED" || len(f.events) != 0 {
+			t.Errorf("%s: %v %v", keys, state["code"], f.events)
+		}
+	}
+}
+
+type askingMac struct {
+	*scopedFixture
+	requests int
+	granted  bool
+}
+
+func (m *askingMac) ActiveWindow(context.Context) (computer.Window, error) {
+	if !m.granted {
+		return computer.Window{}, computer.ErrAppNotAllowed
+	}
+	return m.window, nil
+}
+func (m *askingMac) RequestForegroundConsent(_ context.Context, allowed func(computer.Window) bool) bool {
+	if !allowed(m.window) {
+		return false
+	}
+	m.requests++
+	return true
+}
+func TestMacAskFirstStopsWithoutReplay(t *testing.T) {
+	v, f, g := newScopedFixture()
+	m := &askingMac{scopedFixture: f}
+	v.backend = m
+	key := map[string]any{"type": "key", "keys": "a"}
+	runV2(t, v, v2Args(key)) // no Portal grant
+	g.granted[f.window.ScopeID] = true
+	runV2(t, v, v2Args(map[string]any{"type": "observe", "mode": "window"}))
+	wrong := v2Args(key)
+	wrong["expected_scope"] = strings.Repeat("c", 32)
+	runV2(t, v, wrong)
+	if m.requests != 0 || len(f.events) != 0 {
+		t.Fatalf("prompted for probe or foreign window: %d", m.requests)
+	}
+	_, state, receipts := runV2(t, v, v2Args(key))
+	if m.requests != 1 || state["code"] != "CONSENT_REQUIRED" || receipts[0]["consent_requested"] != true || receipts[0]["input_dispatched"] != false || len(f.events) != 0 {
+		t.Fatalf("requests=%d state=%+v", m.requests, state)
+	}
+	m.granted = true
+	runV2(t, v, v2Args(key))
+	if m.requests != 1 || f.keys != 1 {
+		t.Fatalf("after manual retry: %d %v", m.requests, f.events)
+	}
+}
+
+// typingMac repeats the check of the window every 16 characters, as the macOS
+// backend does.
+type typingMac struct {
+	*scopedFixture
+	typed int
+	after func(int)
+}
+
+func (m *typingMac) Type(ctx context.Context, text string, _ time.Duration) error {
+	for range text {
+		if (m.typed+1)%16 == 0 {
+			if err := computer.CheckInputForTest(ctx, image.Pt(5, 5)); err != nil {
+				return errors.New(err.Error()) // part of the text was sent
+			}
+		}
+		m.typed++
+		m.after(m.typed)
+	}
+	return nil
+}
+
+func TestTypingGoesOnWhenTheTitleChangesAndStopsInAnotherWindow(t *testing.T) {
+	text := strings.Repeat("đủ dấu ", 7) // 49 characters
+	for name, tc := range map[string]struct {
+		after func(*scopedFixture, int)
+		typed int
+	}{
+		"title counts the characters": {func(f *scopedFixture, n int) { f.window.Title = strings.Repeat("x", n) }, 49},
+		"other window of the same app": {func(f *scopedFixture, n int) {
+			if n == 20 {
+				f.window.WindowID = strings.Repeat("e", 32)
+			}
+		}, 31},
+		"other app": {func(f *scopedFixture, n int) {
+			if n == 20 {
+				f.window.ScopeID, f.window.WindowID = strings.Repeat("d", 32), strings.Repeat("e", 32)
+			}
+		}, 31},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v, f, g := newScopedFixture()
+			g.granted[f.window.ScopeID] = true
+			m := &typingMac{scopedFixture: f, after: func(n int) { tc.after(f, n) }}
+			v.backend = m
+			_, state, receipts := runV2(t, v, v2Args(map[string]any{"type": "type", "text": text}))
+			if m.typed != tc.typed {
+				t.Fatalf("typed %d of 49, want %d: %#v", m.typed, tc.typed, state)
+			}
+			if stopped := receipts[0]["phase"] == phaseUnknown; stopped != (tc.typed != 49) {
+				t.Fatalf("phase %v after %d characters: %#v", receipts[0]["phase"], m.typed, state)
 			}
 		})
 	}

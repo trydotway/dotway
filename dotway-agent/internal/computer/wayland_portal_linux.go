@@ -82,11 +82,10 @@ func (x11) ConsentStatus(ctx context.Context) ConsentStatus {
 	}
 	status.RemoteDesktopVersion = inputVersion
 	status.InputPortal = true
-	status.State = "consent_required"
-	status.Reason = fmt.Sprintf(
-		"Wayland desktop %q exposes ScreenCast v%d and RemoteDesktop v%d via %s; local user consent is required and this build has no qualified Wayland capture target kinds yet",
-		status.Desktop, screenVersion, inputVersion, status.PortalService,
-	)
+	if status.Reason = waylandBlocked(ctx); status.Reason == "" {
+		status.State = "consent_required"
+		status.Reason = "GNOME on Wayland works through screen_capture and desktop_use; the local user allows pictures, mouse and keyboard in a dialog of GNOME when they are first needed"
+	}
 	return status
 }
 

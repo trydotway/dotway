@@ -27,6 +27,7 @@ import (
 	"dotway.dev/agent/internal/control"
 	"dotway.dev/agent/internal/remote"
 	platformservice "dotway.dev/agent/internal/service"
+	"dotway.dev/agent/internal/userunit"
 )
 
 // The dotway command line (Spec 013). The same binary is the background
@@ -75,7 +76,7 @@ var cliAliases = map[string]string{
 // agentOnly commands keep their dotway-agent behaviour under both names.
 var agentOnly = map[string]bool{
 	"serve": true, "enroll": true, "remote": true, "service-run": true, "service-guard": true, "unenroll": true, "migrate": true,
-	"service": true, "manifest": true, "diagnostics": true, "config": true, "__capture-worker": true,
+	"service": true, "manifest": true, "diagnostics": true, "config": true, "permissions": true, "__capture-worker": true,
 }
 
 // newInCLI are command names dotway-agent did not have, so they can never
@@ -147,7 +148,45 @@ func runCLI(args []string) int {
 		fmt.Fprintln(os.Stderr, "        "+trf("Try %s", "dotway help"))
 		return 2
 	}
+	if endsTheAgent[name] && userunit.Inside() {
+		if code, ok := c.outside(args); ok {
+			return code
+		}
+	}
 	return c.exit(command.run(c, args[1:]))
+}
+
+// endsTheAgent are the commands that stop the background Agent. When the AI
+// runs one, systemd would kill it with the Agent, before it starts the Agent
+// again.
+var endsTheAgent = map[string]bool{"up": true, "down": true, "restart": true, "logout": true, "uninstall": true, "__after-update": true}
+
+// outside runs the command as a program of its own. It shows the output if the
+// Agent, and so this process, lives that long. ok is false when nothing was
+// started.
+func (c *cli) outside(args []string) (code int, ok bool) {
+	self, err := os.Executable()
+	if err != nil || os.MkdirAll(c.store.Home, 0o700) != nil {
+		return 0, false
+	}
+	output, err := os.CreateTemp(c.store.Home, "command-*.log")
+	if err != nil {
+		return 0, false
+	}
+	defer os.Remove(output.Name())
+	defer output.Close()
+	if !slices.Contains(args, "--json") {
+		c.term.Println(tr("This command runs apart from the Agent, which may stop meanwhile. Later: dotway status"))
+	}
+	err = userunit.Run(c.ctx, userunit.Program{Path: self, Args: args, Env: os.Environ(), Description: "dotway " + args[0]}, output.Name())
+	if errors.Is(err, userunit.ErrNoManager) {
+		return 0, false
+	}
+	_, _ = io.Copy(c.out, output)
+	if err != nil {
+		return 1, true
+	}
+	return 0, true
 }
 
 func (c *cli) exit(err error) int {
@@ -178,6 +217,7 @@ type cliOptions struct {
 	purge, check, export bool
 	path                 bool
 	lines                int
+	apply, of            string
 }
 
 func (c *cli) parse(name string, args []string, define func(*flag.FlagSet, *cliOptions)) (cliOptions, error) {
@@ -533,6 +573,22 @@ type helpGroup struct {
 }
 
 func helpGroups() []helpGroup {
+	groups := baseHelpGroups()
+	if gnomePermissionHelp != "" {
+		rows := [][2]string{
+			{"dotway computer-use screen", "Check screen sharing. Add ask or forget"},
+			{"dotway computer-use input", "Check mouse and keyboard access. Add ask or forget"},
+		}
+		if cliLanguage == "vi" {
+			rows[0][1] = "Xem quyền chụp màn hình. Thêm ask để hỏi hoặc forget để thu hồi"
+			rows[1][1] = "Xem quyền chuột và bàn phím. Thêm ask để hỏi hoặc forget để thu hồi"
+		}
+		groups[1].rows = append(groups[1].rows, rows...)
+	}
+	return groups
+}
+
+func baseHelpGroups() []helpGroup {
 	if cliLanguage == "vi" {
 		return []helpGroup{
 			{"Kết nối", [][2]string{

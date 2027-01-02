@@ -40,15 +40,12 @@ func (d x11) checkCaptureSession(ctx context.Context, protection func(context.Co
 		}
 	}
 	if waylandSession() {
+		if waylandQuestion(ctx) || waylandInputRoute(ctx) || waylandShareRoute(ctx) {
+			return waylandUnlocked(ctx)
+		}
 		status := d.ConsentStatus(ctx)
 		if status.Reason == "" {
 			status.Reason = "Wayland Computer Use requires a consent-aware portal session"
-		}
-		// A pipewire-tagged build can satisfy capture consent inside Capture()
-		// through the official ScreenCast portal. This admission applies only
-		// to observation; input/scoped paths retain their own stricter gates.
-		if waylandPipeWireAvailable() && status.ScreenCapturePortal {
-			return nil
 		}
 		if status.State == "consent_required" {
 			return fmt.Errorf("%w: %w: %s", ErrUnavailable, ErrConsentRequired, status.Reason)
@@ -129,9 +126,6 @@ func xAuthority(path, host, display string) (string, error) {
 }
 
 func openX(ctx context.Context) (*xClient, error) {
-	if os.Geteuid() == 0 {
-		return nil, fmt.Errorf("%w: X11 requires an unprivileged desktop user", ErrUnavailable)
-	}
 	if waylandSession() {
 		status := (x11{}).ConsentStatus(ctx)
 		if status.Reason == "" {
@@ -141,6 +135,16 @@ func openX(ctx context.Context) (*xClient, error) {
 			return nil, fmt.Errorf("%w: %w: %s", ErrUnavailable, ErrConsentRequired, status.Reason)
 		}
 		return nil, fmt.Errorf("%w: %s", ErrUnavailable, status.Reason)
+	}
+	return dialX(ctx)
+}
+
+// dialX connects to the X server of this session. In a Wayland session that is
+// Xwayland: good for a window of Dotway, and for nothing that belongs to other
+// programs. Pictures and input go through openX, which refuses there.
+func dialX(ctx context.Context) (*xClient, error) {
+	if os.Geteuid() == 0 {
+		return nil, fmt.Errorf("%w: X11 requires an unprivileged desktop user", ErrUnavailable)
 	}
 	rawDisplay := os.Getenv("DISPLAY")
 	if rawDisplay == "" {

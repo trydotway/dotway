@@ -67,6 +67,54 @@ func TestClickByTextClosesSuggestions(t *testing.T) {
 	}
 }
 
+// judgingDesktop can tell a wrong answer of ControlAt from a real cover.
+type judgingDesktop struct {
+	*fieldDesktop
+	front bool
+	err   error
+	asked []string
+}
+
+func (d *judgingDesktop) InFront(_ context.Context, w computer.Window, c, under computer.Control, p image.Point) (bool, error) {
+	if w.WindowID != d.window.WindowID || p != middle(c.Bounds) {
+		return false, errors.New("asked about another place")
+	}
+	d.asked = append(d.asked, c.Name+" under "+under.Name)
+	return d.front, d.err
+}
+
+func TestClickByTextAsksAgainWhetherItIsCovered(t *testing.T) {
+	for name, test := range map[string]struct {
+		front bool
+		err   error
+		code  any
+	}{
+		"in front": {front: true},
+		"covered":  {code: "TARGET_COVERED"},
+		"unsure":   {front: true, err: computer.ErrUnavailable, code: "TARGET_COVERED"},
+	} {
+		// ControlAt names the list at the place of the second field.
+		field := newFieldDesktop("page")
+		field.open = true
+		d := &judgingDesktop{fieldDesktop: field, front: test.front, err: test.err}
+		v := newActRuntime(field.actDesktop)
+		v.backend = d
+		step := click("Subject")
+		step["timeout_ms"] = 200
+		_, got, _ := runV2(t, v, v2Args(step))
+		if sent := len(d.events) > 0; got["code"] != test.code || sent != (test.code == nil) || len(d.asked) == 0 || d.asked[0] != "Subject under Ann" {
+			t.Errorf("%s: %v %v %v", name, got, d.events, d.asked)
+		}
+	}
+	// Nothing to ask where ControlAt agrees.
+	d := &judgingDesktop{fieldDesktop: newFieldDesktop("")}
+	v := newActRuntime(d.actDesktop)
+	v.backend = d
+	if _, got, _ := runV2(t, v, v2Args(click("Subject"))); got["status"] != "ready" || len(d.asked) != 0 {
+		t.Errorf("%v %v", got, d.asked)
+	}
+}
+
 func TestClickByTextFindsAFieldWithoutAName(t *testing.T) {
 	d := newFieldDesktop("")
 	d.unnamed = true

@@ -642,3 +642,53 @@ func TestConnectionHandsAnOldAgentToTheCore(t *testing.T) {
 		t.Error("an App that keeps its Agent inside asked for a move")
 	}
 }
+
+// The person runs "dotway run" in a terminal: the App shows that connection
+// and does not start a second Agent by itself.
+func TestAgentInATerminal(t *testing.T) {
+	wanted := true
+	fixture := Status{
+		Enrolled: true, ConnectionWanted: &wanted, Version: "2.0.0", ManagedBy: "app",
+		Lifecycle: Lifecycle{State: "ready", Details: map[string]any{"agent_version": "1.0.0"}},
+		Service:   ServiceStatus{Manager: "systemd-user"},
+		Agent:     &AgentProcess{PID: 4711},
+	}
+	status := probeReadinessFixture(t, fixture)
+	if state, detail := status.Presentation(); state != "Connected" || detail != terminalDetail {
+		t.Errorf("%q %q", state, detail)
+	}
+	if !status.AgentRunning || !status.Connected() || !status.SwitchOn() || !status.InTerminal() || status.NeedsCore() {
+		t.Errorf("%+v", status)
+	}
+	if _, ok := status.AgentPID(); ok {
+		t.Error("the PID of a terminal Agent was taken for the service")
+	}
+	if status.ServiceSummary() != "Agent: running in a terminal" {
+		t.Error(status.ServiceSummary())
+	}
+	for _, state := range []string{"connecting", "reconnecting"} {
+		fixture.Lifecycle.State = state
+		if got, _ := probeReadinessFixture(t, fixture).Presentation(); got == "Offline" || got == "Connected" {
+			t.Errorf("%s is shown as %s", state, got)
+		}
+	}
+
+	// The background Agent of Linux names itself as well.
+	fixture.Lifecycle.State = "ready"
+	fixture.Agent.Background, fixture.Service.Running, fixture.Service.Installed = true, true, true
+	if status = probeReadinessFixture(t, fixture); status.InTerminal() || !status.NeedsCore() || !status.Connected() {
+		t.Errorf("%+v", status)
+	}
+
+	// Asked for the background one, or to turn off.
+	backend := connectionFixture(true, false, false)
+	backend.status.Agent, backend.status.AgentRunning = &AgentProcess{PID: 4711}, true
+	backend.status.Lifecycle.State, backend.status.ConnectionWanted = "ready", &wanted
+	manager := NewConnectionManager(backend, nil)
+	if _, err := manager.connect(t.Context()); err != nil || backend.counts["up"] != 1 {
+		t.Errorf("%v, %v", err, backend.counts)
+	}
+	if err := manager.disconnect(t.Context()); err != nil || backend.counts["stop"]+backend.counts["down"] == 0 {
+		t.Errorf("%v, %v", err, backend.counts)
+	}
+}

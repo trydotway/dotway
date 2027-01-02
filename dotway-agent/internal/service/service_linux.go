@@ -50,14 +50,82 @@ func renderSystemd(c Config) []byte {
 		"TimeoutStopSec=20s",
 		"KillMode=mixed",
 		"NoNewPrivileges=true",
-		"PrivateTmp=true",
-		"UMask=0077",
+	}
+	// No PrivateTmp, ProtectSystem and the like here. The systemd of a user can
+	// give them only inside of a user namespace. Ubuntu 23.10 and later put
+	// every program in one under the AppArmor profile "unprivileged_userns":
+	// the Agent could not open "/" any more, so every file tool failed, and no
+	// browser it started could build its sandbox.
+	//
+	// No UMask either: what the AI writes for the person gets the modes that the
+	// file tools ask for, as with an Agent in a terminal. Dotway's own files
+	// name theirs.
+	for _, entry := range serviceEnvironment() {
+		lines = append(lines, "Environment="+systemdQuote(entry))
+	}
+	lines = append(lines,
 		"",
 		"[Install]",
 		"WantedBy=default.target",
 		"",
-	}
+	)
 	return []byte(strings.Join(lines, string([]byte{10})))
+}
+
+// outdated says that an earlier Dotway wrote the registration in another way.
+func outdated(c Config) bool {
+	path, err := userUnitPath()
+	if err != nil {
+		return false
+	}
+	raw, err := readRegistrationFile(path)
+	return err == nil && string(raw) != string(renderSystemd(c))
+}
+
+// serviceSettings are settings of the person that the background Agent needs as
+// well. Without them it would be another Agent than the one in a terminal.
+var serviceSettings = append([]string{"DOTWAY_HOME"}, buildSettings...)
+
+// serviceEnvironment takes the settings from this process, or else from the
+// registration that is replaced: "dotway up" in another terminal must not
+// change them.
+func serviceEnvironment() []string {
+	former := map[string]string{}
+	if path, err := userUnitPath(); err == nil {
+		if raw, err := readRegistrationFile(path); err == nil {
+			former = unitEnvironment(string(raw))
+		}
+	}
+	var out []string
+	for _, name := range serviceSettings {
+		value := strings.TrimSpace(os.Getenv(name))
+		if value == "" {
+			value = former[name]
+		}
+		if value == "" || strings.ContainsAny(value, "\n\r$") || name == "DOTWAY_HOME" && !filepath.IsAbs(value) {
+			continue
+		}
+		out = append(out, name+"="+value)
+	}
+	return out
+}
+
+func unitEnvironment(unit string) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(unit, "\n") {
+		value, ok := strings.CutPrefix(strings.TrimSpace(line), "Environment=")
+		if !ok {
+			continue
+		}
+		args, err := parseGeneratedSystemdArgs(value)
+		if err != nil || len(args) != 1 {
+			continue
+		}
+		if name, value, ok := strings.Cut(args[0], "="); ok {
+			out[name] = value
+		}
+	}
+	return out
 }
 
 func systemctl(args ...string) error {
@@ -81,14 +149,21 @@ func userSystemctl(ctx context.Context, args ...string) *exec.Cmd {
 
 type notifyContextFunc func(context.Context, ...os.Signal) (context.Context, context.CancelFunc)
 
-func runManagedWithNotify(run func(context.Context) error, notify notifyContextFunc) error {
+func runManagedWithNotify(stateDir string, run func(context.Context) error, notify notifyContextFunc) error {
 	ctx, stop := notify(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return run(ctx)
+	// An Agent in a terminal goes first. This one waits and takes over when it
+	// ends, and says nothing about the connection until then.
+	release, other := holdAgent(ctx, stateDir, agentBackground, -1)
+	defer release()
+	if other != nil {
+		return nil // told to stop while it waited
+	}
+	return withDesktop(ctx, run)
 }
 
-func runManaged(_ string, run func(context.Context) error) error {
-	return runManagedWithNotify(run, signal.NotifyContext)
+func runManaged(stateDir string, run func(context.Context) error) error {
+	return runManagedWithNotify(stateDir, run, signal.NotifyContext)
 }
 
 func preflightInstall() error { return nil }

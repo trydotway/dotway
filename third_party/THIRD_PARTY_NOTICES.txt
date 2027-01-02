@@ -6868,8 +6868,8 @@ Purpose: isolated Dotway Code Mode JavaScript execution.
 -------------------------------------------------------------------------------
 
 -------------------------------------------------------------------------------
-tabler/tabler-icons (selected outline SVG paths)
+tabler/tabler-icons (selected outline SVG paths and PNG icons, PNG v3.56.0)
 License: MIT
 License text: third_party/Tabler-Icons-LICENSE
-Purpose: consistent icons for Dotway Desktop and Portal.
+Purpose: consistent icons for Dotway Desktop, Portal and native Agent badge.
 -------------------------------------------------------------------------------

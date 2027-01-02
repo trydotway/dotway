@@ -4,6 +4,7 @@ import (
 	"context"
 	"image"
 	"slices"
+	"time"
 )
 
 // CaptureReport explains the opaque black parts of one scoped frame. It holds
@@ -12,6 +13,24 @@ type CaptureReport struct {
 	Area         int // every pixel in the captured region
 	Outside      int // masked: no in-scope window is visible there
 	ChildSurface int // masked: another process draws there inside an in-scope window
+
+	// At is set by a backend that first has to wait for the person, as on
+	// Wayland: the picture is taken long after the call began.
+	At time.Time
+	// Display is the place of the display that the person shared there.
+	Display image.Rectangle
+}
+
+func reportCaptureDisplay(ctx context.Context, display image.Rectangle) {
+	if requested := requestedCaptureReport(ctx); requested != nil {
+		requested.Display = display
+	}
+}
+
+func reportCaptureTime(ctx context.Context, at time.Time) {
+	if requested := requestedCaptureReport(ctx); requested != nil {
+		requested.At = at
+	}
 }
 
 type captureReportKey struct{}

@@ -29,6 +29,12 @@ func computerUseStatePath() string {
 	return filepath.Join(filepath.Dir(defaultConfigPath()), "computer-use-state.json")
 }
 
+// PrivateStatePath names a file next to the Computer Use state, in the
+// directory that belongs to the local user alone.
+func PrivateStatePath(name string) string {
+	return filepath.Join(filepath.Dir(defaultConfigPath()), name)
+}
+
 func ReadComputerUseState() (ComputerUseState, bool, error) {
 	return readComputerUseStateAt(computerUseStatePath())
 }

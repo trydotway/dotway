@@ -240,7 +240,7 @@ jobs:
           cache-dependency-path: |
             dotway-desktop/go.sum
             dotway-agent/go.sum
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Install Linux GUI build dependencies
@@ -381,7 +381,7 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Generate source SBOM
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: .
           format: cyclonedx-json
@@ -461,7 +461,7 @@ jobs:
             echo "::error::SHA256SUMS must never hash itself"
             exit 1
           fi
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Keyless-sign checksums
         run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
@@ -492,7 +492,7 @@ jobs:
           } > release-notes.md
       - name: Create draft release and upload verified assets
         id: draft_release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           draft: true
           prerelease: ${{ contains(env.RELEASE_REF, '-rc.') || contains(env.RELEASE_REF, '-dev') }}

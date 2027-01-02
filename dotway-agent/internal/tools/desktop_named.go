@@ -101,7 +101,7 @@ func namedList(list []computer.Control, most int) string {
 	var out []string
 	for _, c := range list[:min(len(list), most)] {
 		p := middle(c.Bounds)
-		out = append(out, fmt.Sprintf("%s %q at %d,%d", c.Role, c.Name, p.X, p.Y))
+		out = append(out, fmt.Sprintf("%s %q at %d,%d", c.Role, oneLine(c.Name, listedName), p.X, p.Y))
 	}
 	return strings.Join(out, "; ")
 }
@@ -152,7 +152,7 @@ func withLabels(all []computer.Control) []computer.Control {
 		}
 		b, nearest := field.Bounds, field.Bounds.Dy()*3/2
 		for _, c := range all {
-			if c.Role != "text" || c.Hidden || plainLabel(c.Name) == "" {
+			if c.Role != "text" || c.Hidden || plainLabel(c.Name) == "" || len(c.Name) > computer.SemanticMaxLabelBytes {
 				continue
 			}
 			l := c.Bounds
@@ -257,7 +257,9 @@ func (r *v2Run) namedTarget(i int, a map[string]any) (computer.Control, error) {
 		if err != nil {
 			return want, err
 		}
-		if text = want.Name; strings.HasPrefix(text, "…") { // cut, see cachedControl
+		// The program compares letter by letter, so words with a line break or
+		// several spaces in them are found only among all controls.
+		if text = want.Name; strings.HasPrefix(text, "…") || len(text) > computer.SemanticMaxLabelBytes || !strings.Contains(strings.ToLower(text), plainLabel(text)) {
 			text = ""
 		}
 		pick = func(found []computer.Control) (computer.Control, error) { return pickNumbered(found, want) }
@@ -285,12 +287,24 @@ func (r *v2Run) namedTarget(i int, a map[string]any) (computer.Control, error) {
 			return err
 		}
 		if under.ID != target.ID && !under.Bounds.In(target.Bounds) &&
-			(slices.Contains(namedPressable, target.Role) || !target.Bounds.In(under.Bounds)) {
+			(slices.Contains(namedPressable, target.Role) || !target.Bounds.In(under.Bounds)) &&
+			!r.namedInFront(ctx, target, under) {
 			return errNameCovered
 		}
 		return nil
 	})
 	return target, err
+}
+
+// namedInFront asks again when a program names another control at the place of
+// the target. Browsers do so for menus and panels that nothing covers.
+func (r *v2Run) namedInFront(ctx context.Context, target, under computer.Control) bool {
+	judge, ok := r.v.backend.(computer.CoverJudge)
+	if !ok {
+		return false
+	}
+	front, err := judge.InFront(ctx, r.scopeWin, target, under, middle(target.Bounds))
+	return err == nil && front
 }
 
 // closeOverNamed closes the suggestions that text of this batch opened over the
@@ -367,7 +381,7 @@ func (r *v2Run) clickNamed(i int, a map[string]any, started time.Time) (image.Po
 	p := middle(target.Bounds)
 	r.named = target
 	rec := r.receipt(i)
-	rec["target"] = map[string]any{"role": target.Role, "name": target.Name, "bounds": computer.BoundsOf(target.Bounds)}
+	rec["target"] = map[string]any{"role": target.Role, "name": oneLine(target.Name, 2*listedName), "bounds": computer.BoundsOf(target.Bounds)}
 	rec["screen_point"] = []int{p.X, p.Y}
 	if !r.settleDeferred {
 		r.ensureBaseline(a) // the window may have changed while it was waited for

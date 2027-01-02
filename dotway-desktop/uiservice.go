@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -34,6 +37,10 @@ type AppSnapshot struct {
 	CoreVersion        string `json:"coreVersion"`
 	Attention          string `json:"attention"`
 	ComputerUseEnabled bool   `json:"computerUseEnabled"`
+
+	// Permissions is empty where the operating system asks for none.
+	Permissions          []SystemPermission `json:"permissions"`
+	PermissionsAttention bool               `json:"permissionsAttention"`
 }
 
 type SettingsState struct {
@@ -56,9 +63,11 @@ type UIService struct {
 	portalURL  string
 	serverURL  string
 
-	connections *agentctl.ConnectionManager
-	metadata    snapshotMetadataCache
-	updates     updateCache
+	connections            *agentctl.ConnectionManager
+	metadata               snapshotMetadataCache
+	updates                updateCache
+	supportAttentionMu     sync.Mutex
+	supportAttentionCancel context.CancelFunc
 }
 
 func NewUIService(app *application.App, controller *agentctl.Controller, prefs *PreferenceStore, windows *WindowManager, version, portalURL, serverURL string) *UIService {
@@ -81,6 +90,11 @@ func NewUIService(app *application.App, controller *agentctl.Controller, prefs *
 
 // Wails invokes this only for application shutdown, not close-to-tray.
 func (s *UIService) ServiceShutdown() error {
+	s.supportAttentionMu.Lock()
+	if s.supportAttentionCancel != nil {
+		s.supportAttentionCancel()
+	}
+	s.supportAttentionMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 	metadataErr := s.metadata.close(ctx)
@@ -102,6 +116,7 @@ func (s *UIService) Snapshot(ctx context.Context) AppSnapshot {
 		Environment:    environmentLabel(s.serverURL, s.portalURL),
 		DesktopVersion: s.version,
 		CoreVersion:    "Unavailable",
+		Permissions:    systemPermissions(nil),
 	}
 	probe, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
@@ -116,11 +131,13 @@ func (s *UIService) Snapshot(ctx context.Context) AppSnapshot {
 		result.SwitchOn = status.SwitchOn()
 		result.ServiceInstalled = status.Service.Installed
 		result.ServiceEnabled = status.Service.Enabled
-		result.ServiceRunning = status.Service.Running
+		result.ServiceRunning = status.AgentRunning
+		result.Permissions = systemPermissions(status.Permissions)
+		result.PermissionsAttention = permissionsAttention(result.Permissions)
 	}
 	metadata := s.metadata.get(s.loadSnapshotMetadata)
 	result.CoreVersion = metadata.CoreVersion
-	if running := status.RunningVersion(); running != "" && status.Service.Running {
+	if running := status.RunningVersion(); running != "" && status.AgentRunning {
 		result.CoreVersion = running
 	}
 	result.Attention = metadata.Attention
@@ -290,7 +307,7 @@ func (s *UIService) OpenSettings(context.Context) {
 
 func (s *UIService) OpenSettingsTab(_ context.Context, tab string) {
 	switch tab {
-	case "general", "connection", "privacy", "interface", "updates", "diagnostics", "advanced", "about":
+	case "general", "connection", "privacy", "permissions", "interface", "updates", "diagnostics", "advanced", "about":
 	default:
 		tab = "general"
 	}
@@ -302,6 +319,59 @@ func (s *UIService) OpenPortal(context.Context) error {
 		return errors.New("Portal URL is not configured")
 	}
 	return safeurl.Open(s.portalURL)
+}
+
+// OpenSupportPortal launches the ordinary authenticated Portal. The single
+// non-sensitive hint opens chat, never grants tools or identifies a device.
+func supportPortalURL(raw string) (string, error) {
+	validated, err := safeurl.Validate(raw)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(validated)
+	if err != nil {
+		return "", err
+	}
+	u.Path = "/portal/devices"
+	u.RawPath = ""
+	u.RawQuery = "support=1"
+	u.Fragment = ""
+	return u.String(), nil
+}
+func (s *UIService) OpenSupportPortal(context.Context) error {
+	target, err := supportPortalURL(s.portalURL)
+	if err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		return safeurl.Open(target)
+	}
+	var raw [16]byte
+	if _, err = rand.Read(raw[:]); err != nil {
+		return err
+	}
+	nonce := hex.EncodeToString(raw[:])
+	u, err := url.Parse(target)
+	if err != nil {
+		return err
+	}
+	q := u.Query()
+	q.Set("attention", nonce)
+	u.RawQuery = q.Encode()
+	if err = safeurl.Open(u.String()); err != nil {
+		return err
+	}
+	// Public, UI-only marker. Not an authentication code or permission. The watcher
+	// lasts ten minutes and never reads pages, sends keyboard input, or activates windows.
+	s.supportAttentionMu.Lock()
+	if s.supportAttentionCancel != nil {
+		s.supportAttentionCancel()
+	}
+	watch, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	s.supportAttentionCancel = cancel
+	s.supportAttentionMu.Unlock()
+	go watchSupportAttention(watch, nonce)
+	return nil
 }
 
 func (s *UIService) SettingsState(ctx context.Context) SettingsState {

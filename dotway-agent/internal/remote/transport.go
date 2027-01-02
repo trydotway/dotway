@@ -44,6 +44,7 @@ type session struct {
 	routeAckRequired          bool
 	computerUseStateSupported bool
 	binaryFrames              bool
+	onlineUpdates             bool
 	protocol                  string
 	attemptID                 string
 	origin                    string
@@ -203,7 +204,11 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 	headers.Set("X-DOTB-Capability-Protocol", protocol)
 	headers.Set("X-DOTB-Connection-Attempt", attemptID)
 	if protocol == CapabilityProtocol {
-		headers.Set("X-DOTB-Features", strings.Join([]string{TaskContextFeature, BadgeLocaleFeature, RouteReadyFeature, ComputerUseStateFeature, BinaryFrameFeature}, ","))
+		features := []string{TaskContextFeature, BadgeLocaleFeature, RouteReadyFeature, ComputerUseStateFeature, BinaryFrameFeature}
+		if r.config.Updates != nil {
+			features = append(features, OnlineUpdateFeature)
+		}
+		headers.Set("X-DOTB-Features", strings.Join(features, ","))
 	}
 	headers.Set("X-DOTB-OS", runtime.GOOS)
 	headers.Set("X-DOTB-Arch", runtime.GOARCH)
@@ -233,7 +238,7 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "Dotway Agent session ended")
 	conn.SetReadLimit(16 << 20)
-	routeAckRequired, stateSupported, binaryFrames := false, false, false
+	routeAckRequired, stateSupported, binaryFrames, onlineUpdates := false, false, false, false
 	if response != nil {
 		for _, feature := range strings.Split(response.Header.Get("X-DOTB-Gateway-Features"), ",") {
 			switch strings.TrimSpace(feature) {
@@ -243,6 +248,8 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 				stateSupported = true
 			case BinaryFrameFeature:
 				binaryFrames = true
+			case OnlineUpdateFeature:
+				onlineUpdates = r.config.Updates != nil
 			}
 		}
 	}
@@ -251,7 +258,7 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 		done: sessionCtx.Done(), runner: r, conn: conn, jobs: map[string]context.CancelFunc{},
 		requestSlots: make(chan struct{}, maxConcurrentRemoteRequests), stopSession: stop,
 		protocol: protocol, routeAckRequired: routeAckRequired, attemptID: attemptID, origin: origin,
-		computerUseStateSupported: stateSupported, binaryFrames: binaryFrames,
+		computerUseStateSupported: stateSupported, binaryFrames: binaryFrames, onlineUpdates: onlineUpdates,
 	}
 	s.initBadgeLanguage()
 	lifecycleState := "ready"
@@ -269,6 +276,9 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 		"reason": lifecycleReason, "connection_attempt_id": attemptID,
 	})
 	r.config.Logger.Printf("state=%s device=%s tools=%d reason=%s", lifecycleState, r.identity.DeviceID, manifest.Count, lifecycleReason)
+	if !routeAckRequired {
+		s.announceReady()
+	}
 
 	defer stop()
 	defer s.fileTransfers.Close()
@@ -276,6 +286,9 @@ func (r *Runner) connectOnceProtocol(ctx context.Context, manifest contracts.Man
 	go func() {
 		heartbeatErr <- s.heartbeatLoop(sessionCtx, manifest, protocol)
 	}()
+	if onlineUpdates {
+		go s.followUpdates(sessionCtx)
+	}
 	silent := make(chan error, 1)
 	go func() {
 		every, patience := livenessEvery, livenessPatience
@@ -433,7 +446,14 @@ func (s *session) markRouteReady() error {
 		return err
 	}
 	s.runner.config.Logger.Printf("state=ready device=%s tools=%d reason=routed_tools_verified", s.runner.identity.DeviceID, manifest.Count)
+	s.announceReady()
 	return nil
+}
+
+func (s *session) announceReady() {
+	if s.runner.config.OnReady != nil {
+		s.runner.config.OnReady(&s.language.vietnamese)
+	}
 }
 
 func (s *session) readLoop(ctx context.Context) error {
@@ -468,6 +488,14 @@ func (s *session) readLoop(ctx context.Context) error {
 			s.cancel(frame.ID)
 		case "badge_locale":
 			s.applyBadgeLanguage(frame.BadgeLocale)
+		case "update_offer":
+			if !s.onlineUpdates {
+				return errors.New("Dotway Gateway sent an update without negotiating it")
+			}
+			var offer UpdateOffer
+			if decodePayload(frame.Payload, &offer) == nil {
+				s.runner.config.Updates.Offer(offer)
+			}
 		case "route_ready":
 			if !s.routeAckRequired || frame.Stage != "ready" || frame.CorrelationID != s.attemptID {
 				return errors.New("Dotway Gateway sent an invalid route readiness ACK")
@@ -550,6 +578,9 @@ func (s *session) handleRequest(parent context.Context, frame Frame) {
 		response = s.lookupMutationReceipt(ctx, frame)
 	case frame.Method == http.MethodPost && frame.Endpoint == "task-context":
 		response = s.applyTaskContext(ctx, frame)
+	case frame.Method == http.MethodPost && frame.Endpoint == "update" && s.onlineUpdates &&
+		frame.BoundDevice == s.runner.identity.DeviceID && frameHasGrant(frame, GrantOnlineUpdate):
+		response = s.startUpdate(ctx, frame)
 	case frame.Method == http.MethodPost && frame.Endpoint == "file-transfer" &&
 		frame.BoundDevice == s.runner.identity.DeviceID && frameHasGrant(frame, "file_transfer"):
 		var err error

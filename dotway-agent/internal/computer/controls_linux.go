@@ -169,8 +169,8 @@ func (t *atspiTree) control(ctx context.Context, ref atspiRef, w Window) (Contro
 	}
 	c.Role = role
 	c.Name, _ = node.stringProperty(ctx, atspiAccessibleIface, "Name")
-	if len(c.Name) > SemanticMaxLabelBytes {
-		c.Name = strings.ToValidUTF8(c.Name[:SemanticMaxLabelBytes], "")
+	if len(c.Name) > ControlMaxNameBytes {
+		c.Name = strings.ToValidUTF8(c.Name[:ControlMaxNameBytes], "")
 	}
 	var at struct{ X, Y, Width, Height int32 }
 	if t.conn.Object(ref.Bus, ref.Path).CallWithContext(ctx, atspiComponentIface+".GetExtents", dbus.Flags(0), uint32(0)).Store(&at) == nil && at.Width > 0 && at.Height > 0 &&

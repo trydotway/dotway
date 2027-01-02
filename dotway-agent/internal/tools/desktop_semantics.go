@@ -74,6 +74,12 @@ func parseSemanticQuery(args map[string]any) (computer.SemanticQuery, error) {
 		if key == "limit" || key == "max_depth" {
 			continue
 		}
+		if key == "expected_window_id" {
+			if _, err := semanticRef(raw); err != nil {
+				return q, errors.New("expected_window_id must be a 32-character hexadecimal window identity")
+			}
+			continue
+		}
 		field, ok := fields[key]
 		value, valid := raw.(string)
 		if !ok || !valid || value == "" || len(value) > computer.SemanticMaxLabelBytes || !utf8.ValidString(value) {
@@ -91,7 +97,7 @@ func parseSemanticQuery(args map[string]any) (computer.SemanticQuery, error) {
 	if q.Limit, err = v2Int(args, "limit", 16, 1, computer.SemanticMaxResults); err != nil {
 		return q, err
 	}
-	q.MaxDepth, err = v2Int(args, "max_depth", 6, 1, computer.SemanticMaxDepth)
+	q.MaxDepth, err = v2Int(args, "max_depth", 6, 1, q.DepthLimit())
 	return q, err
 }
 
@@ -115,12 +121,19 @@ func (v *visionRuntime) desktopFindElements(ctx context.Context, args map[string
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.WithValue(ctx, desktopV2ScopeKey{}, true), computer.SemanticTimeout)
+	// A new search replaces the previous reference batch even on failure.
+	// A failed or ambiguous re-discovery must not leave a prior field
+	// reference usable as an accidental fallback.
+	v.semantic = nil
+	ctx, cancel := context.WithTimeout(context.WithValue(ctx, desktopV2ScopeKey{}, true), query.Timeout())
 	defer cancel()
 	generation := v.scopes.Generation()
 	owner, err := v.semanticOwner(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if expected, _ := args["expected_window_id"].(string); expected != "" && owner.WindowID != expected {
+		return nil, computer.ErrScopeDenied
 	}
 	actor, ok := desktopScope(ctx)
 	if !ok {
@@ -136,6 +149,9 @@ func (v *visionRuntime) desktopFindElements(ctx context.Context, args map[string
 	if err != nil {
 		return nil, err
 	}
+	if query.NarrowExactEdit() && len(found) > query.Limit {
+		return nil, fmt.Errorf("%w: exact edit selector is ambiguous", computer.ErrUnavailable)
+	}
 	found = found[:min(len(found), query.Limit)]
 	identities := make(map[string]int, len(found))
 	valid := make([]computer.SemanticElement, 0, len(found))
@@ -143,6 +159,9 @@ func (v *visionRuntime) desktopFindElements(ctx context.Context, args map[string
 		if !query.Matches(item) || v.semanticValidateElement(ctx, owner, item) != nil ||
 			item.NativeID == "" || len(item.NativeID) > computer.SemanticMaxLabelBytes ||
 			!validSemanticLabel(item.Name) || !validSemanticLabel(item.Role) || !validSemanticLabel(item.AutomationID) {
+			if query.NarrowExactEdit() {
+				return nil, computer.ErrScopeDenied
+			}
 			continue
 		}
 		identities[item.NativeID]++
@@ -151,6 +170,9 @@ func (v *visionRuntime) desktopFindElements(ctx context.Context, args map[string
 	rows := make([]map[string]any, 0, len(valid))
 	for _, item := range valid {
 		if identities[item.NativeID] != 1 {
+			if query.NarrowExactEdit() {
+				return nil, fmt.Errorf("%w: ambiguous semantic element identity", computer.ErrUnavailable)
+			}
 			continue
 		}
 		var seed [16]byte
@@ -244,11 +266,18 @@ func (v *visionRuntime) readSemanticValue(ctx context.Context, reference string,
 	if !ok || v.scopes == nil {
 		return "", fmt.Errorf("%w: semantic value provider is unavailable", computer.ErrUnavailable)
 	}
-	ctx, cancel := context.WithTimeout(context.WithValue(ctx, desktopV2ScopeKey{}, true), computer.SemanticTimeout)
+	timeout := computer.SemanticTimeout
+	if v.semantic != nil {
+		timeout = v.semantic.query.Timeout()
+	}
+	ctx, cancel := context.WithTimeout(context.WithValue(ctx, desktopV2ScopeKey{}, true), timeout)
 	defer cancel()
 	batch, element, err := v.semanticElement(ctx, reference)
 	if err != nil {
 		return "", err
+	}
+	if batch.query.NarrowExactEdit() && len(batch.elements) != 1 {
+		return "", fmt.Errorf("%w: exact edit selector is ambiguous", computer.ErrUnavailable)
 	}
 	if expected != nil && !computer.SameSemanticWindow(batch.owner, *expected) {
 		return "", errStaleSemantic

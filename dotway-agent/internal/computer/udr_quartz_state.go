@@ -10,6 +10,44 @@ import (
 // event, and a key event carries the modifier flags. The portable runtime
 // sends move, button and key effects one by one, so the adapter remembers what
 // the next event needs. The runtime serializes calls per session.
+// keyStep is one half of a key on macOS, with the modifiers that are down then.
+type keyStep struct {
+	code uint16
+	down bool
+	mods Modifier
+}
+
+// modifierSteps presses the modifiers one after the other, or lets them go in
+// the opposite order.
+func modifierSteps(mods Modifier, down bool) []keyStep {
+	var steps []keyStep
+	var held Modifier
+	for _, key := range []struct {
+		mod  Modifier
+		code uint16
+	}{{ModCtrl, 59}, {ModAlt, 58}, {ModShift, 56}, {ModMeta, 55}} {
+		if mods&key.mod == 0 {
+			continue
+		}
+		if down {
+			held |= key.mod
+			steps = append(steps, keyStep{key.code, true, held})
+		} else {
+			steps = append([]keyStep{{key.code, false, held}}, steps...)
+			held |= key.mod
+		}
+	}
+	return steps
+}
+
+// chordSteps is a whole shortcut, as a keyboard sends it. Without the release
+// of the modifiers macOS goes on as if they were held: the next letters typed
+// would be shortcuts as well.
+func chordSteps(code uint16, mods Modifier) []keyStep {
+	steps := append(modifierSteps(mods, true), keyStep{code, true, mods}, keyStep{code, false, mods})
+	return append(steps, modifierSteps(mods, false)...)
+}
+
 type quartzInputState struct {
 	at        image.Point
 	known     bool

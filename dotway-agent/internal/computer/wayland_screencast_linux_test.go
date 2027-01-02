@@ -24,6 +24,7 @@ type w12PortalFixture struct {
 	calls           []string
 	closeCount      int
 	responseCode    map[string]uint32
+	silent          map[string]bool // methods whose dialog nobody answers
 	lastTypes       uint32
 	lastMultiple    bool
 	lastCursorMode  uint32
@@ -31,6 +32,21 @@ type w12PortalFixture struct {
 	sawPersistMode  bool
 	remoteBacking   *os.File
 	session         dbus.ObjectPath
+
+	// Remembered consents, as xdg-desktop-portal 1.18 and GNOME 46 treat them:
+	// a token is gone as soon as SelectSources names it, an accepted one opens
+	// no dialog, and with the tick a new one comes back.
+	remembered map[string]bool
+	restored   bool
+	tick       bool
+	dialogs    int
+	tokens     int
+	onSelect   func()
+	onRequest  func(dbus.ObjectPath) // a request that nobody answers
+
+	// Of a RemoteDesktop session.
+	extra     map[string]dbus.Variant
+	noStreams bool
 }
 
 type w12PortalSession struct {
@@ -78,6 +94,18 @@ func (f *w12PortalFixture) setResponse(method string, code uint32) {
 	f.mu.Unlock()
 }
 
+func (f *w12PortalFixture) setTick(tick bool) {
+	f.mu.Lock()
+	f.tick = tick
+	f.mu.Unlock()
+}
+
+func (f *w12PortalFixture) setSilent(method string) {
+	f.mu.Lock()
+	f.silent = map[string]bool{method: true}
+	f.mu.Unlock()
+}
+
 func (f *w12PortalFixture) record(call string) {
 	f.mu.Lock()
 	f.calls = append(f.calls, call)
@@ -85,6 +113,15 @@ func (f *w12PortalFixture) record(call string) {
 }
 
 func (f *w12PortalFixture) emitResponse(handle dbus.ObjectPath, method string, results map[string]dbus.Variant) {
+	f.mu.Lock()
+	silent, onRequest := f.silent[method], f.onRequest
+	f.mu.Unlock()
+	if silent {
+		if onRequest != nil {
+			onRequest(handle)
+		}
+		return
+	}
 	code := f.response(method)
 	go func() {
 		time.Sleep(2 * time.Millisecond)
@@ -139,8 +176,19 @@ func (f *w12PortalFixture) SelectSources(sender dbus.Sender, session dbus.Object
 	if v, ok := options["persist_mode"]; ok {
 		f.lastPersistMode, _ = v.Value().(uint32)
 		f.sawPersistMode = true
+		f.restored = false // the display of an input session has no say in it
 	}
+	if v, ok := options["restore_token"]; ok {
+		token, _ := v.Value().(string)
+		f.restored = f.remembered[token]
+		delete(f.remembered, token)
+	}
+	onSelect := f.onSelect
+	f.onSelect = nil
 	f.mu.Unlock()
+	if onSelect != nil {
+		onSelect()
+	}
 	handle := dbus.ObjectPath("/org/freedesktop/portal/desktop/request/" + w12PortalSender(sender) + "/" + handleToken)
 	f.emitResponse(handle, "SelectSources", map[string]dbus.Variant{})
 	return handle, nil
@@ -153,7 +201,7 @@ func (f *w12PortalFixture) Start(sender dbus.Sender, session dbus.ObjectPath, pa
 		return "", err
 	}
 	handle := dbus.ObjectPath("/org/freedesktop/portal/desktop/request/" + w12PortalSender(sender) + "/" + handleToken)
-	f.emitResponse(handle, "Start", map[string]dbus.Variant{
+	results := map[string]dbus.Variant{
 		"streams": dbus.MakeVariant([]waylandPortalStreamTuple{{
 			NodeID: 77,
 			Properties: map[string]dbus.Variant{
@@ -163,7 +211,28 @@ func (f *w12PortalFixture) Start(sender dbus.Sender, session dbus.ObjectPath, pa
 				"pipewire-serial": dbus.MakeVariant(uint64(9001)),
 			},
 		}}),
-	})
+	}
+	f.mu.Lock()
+	for key, value := range f.extra {
+		results[key] = value
+	}
+	if f.noStreams {
+		delete(results, "streams")
+	}
+	if !f.restored {
+		f.dialogs++
+	}
+	if f.lastPersistMode == 2 && f.tick && !f.silent["Start"] && f.responseCode["Start"] == 0 {
+		f.tokens++
+		token := fmt.Sprintf("0f0e0d0c-0000-4000-8000-%012d", f.tokens)
+		if f.remembered == nil {
+			f.remembered = map[string]bool{}
+		}
+		f.remembered[token] = true
+		results["restore_token"] = dbus.MakeVariant(token)
+	}
+	f.mu.Unlock()
+	f.emitResponse(handle, "Start", results)
 	return handle, nil
 }
 
@@ -410,9 +479,10 @@ func TestW12WaylandFrameSourceStopsOnCallerCancellation(t *testing.T) {
 }
 
 type w12PixelFrameSource struct {
-	mu    sync.Mutex
-	calls int
-	frame image.Image
+	mu     sync.Mutex
+	calls  int
+	frame  image.Image
+	before func()
 }
 
 func (s *w12PixelFrameSource) ReadFrame(ctx context.Context, remote *os.File, streams []waylandScreenCastStream) (image.Image, error) {
@@ -425,6 +495,9 @@ func (s *w12PixelFrameSource) ReadFrame(ctx context.Context, remote *os.File, st
 	s.mu.Lock()
 	s.calls++
 	s.mu.Unlock()
+	if s.before != nil {
+		s.before()
+	}
 	if s.frame == nil {
 		return nil, errors.New("fixture frame missing")
 	}
@@ -481,7 +554,7 @@ func TestW12WaylandRegionCaptureFailsClosedBeforePortal(t *testing.T) {
 	t.Setenv("WAYLAND_DISPLAY", "wayland-w12-fixture")
 	region := image.Rect(1, 1, 10, 10)
 	_, err := (x11{}).Capture(t.Context(), &region)
-	if err == nil || !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "region capture is not qualified") {
+	if err == nil || !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "Xorg") {
 		t.Fatalf("Wayland region capture did not fail closed: %v", err)
 	}
 	_, err = (x11{}).CaptureScoped(t.Context(), region, func(Window) bool { return true })

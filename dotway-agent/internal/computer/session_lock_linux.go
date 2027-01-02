@@ -29,6 +29,46 @@ func linuxSessionProtection(ctx context.Context) (protected bool, reason string,
 	if call.Err != nil || call.Store(&path) != nil || !path.IsValid() {
 		return false, "", false
 	}
+	return logindSessionProtection(ctx, conn, path)
+}
+
+// linuxUserSessionProtection finds the graphical session of the current user
+// when the process itself carries no session ID, as in a GNOME terminal.
+func linuxUserSessionProtection(ctx context.Context) (protected bool, reason string, known bool) {
+	conn, err := dbus.SystemBus()
+	if err != nil {
+		return false, "", false
+	}
+	manager := conn.Object("org.freedesktop.login1", dbus.ObjectPath("/org/freedesktop/login1"))
+	var user dbus.ObjectPath
+	if err := manager.CallWithContext(ctx, "org.freedesktop.login1.Manager.GetUser", 0, uint32(os.Getuid())).Store(&user); err != nil || !user.IsValid() {
+		return false, "", false
+	}
+	var value dbus.Variant
+	if err := conn.Object("org.freedesktop.login1", user).
+		CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, "org.freedesktop.login1.User", "Display").Store(&value); err != nil {
+		return false, "", false
+	}
+	path, ok := logindDisplaySession(value.Value())
+	if !ok {
+		return false, "", false
+	}
+	return logindSessionProtection(ctx, conn, path)
+}
+
+// logindDisplaySession reads the (so) value of User.Display. A user without a
+// graphical session has an empty ID and the path "/".
+func logindDisplaySession(value any) (dbus.ObjectPath, bool) {
+	pair, ok := value.([]any)
+	if !ok || len(pair) != 2 {
+		return "", false
+	}
+	id, _ := pair[0].(string)
+	path, _ := pair[1].(dbus.ObjectPath)
+	return path, id != "" && path.IsValid() && path != "/"
+}
+
+func logindSessionProtection(ctx context.Context, conn *dbus.Conn, path dbus.ObjectPath) (protected bool, reason string, known bool) {
 	obj := conn.Object("org.freedesktop.login1", path)
 	readBool := func(name string) (bool, bool) {
 		var value dbus.Variant

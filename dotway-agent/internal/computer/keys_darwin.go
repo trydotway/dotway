@@ -2,6 +2,7 @@ package computer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 )
 
@@ -37,7 +38,29 @@ func darwinFlags(mods Modifier) uint64 {
 	return flags
 }
 
-// Key posts one chord as a virtual-key down/up pair carrying modifier flags.
+// postKeys sends the steps together, or none of them.
+func (q *quartzAPI) postKeys(steps []keyStep, post func(uintptr)) error {
+	events := make([]uintptr, 0, len(steps))
+	defer func() {
+		for _, event := range events {
+			q.release(event)
+		}
+	}()
+	for _, step := range steps {
+		event := q.makeKeyEvent(0, step.code, step.down)
+		if event == 0 {
+			return errors.New("could not create macOS input event")
+		}
+		events = append(events, event)
+		q.setFlags(event, darwinFlags(step.mods))
+	}
+	for _, event := range events {
+		post(event)
+	}
+	return nil
+}
+
+// Key posts one chord with the modifiers pressed before it and released after it.
 func (quartzDesktop) Key(ctx context.Context, chord KeyChord) error {
 	code, ok := darwinKeycodes[chord.Key]
 	if !ok {
@@ -47,14 +70,12 @@ func (quartzDesktop) Key(ctx context.Context, chord KeyChord) error {
 	if err != nil {
 		return err
 	}
-	if err := q.checkInput(); err != nil {
+	route, err := q.route()
+	if err != nil {
 		return err
 	}
-	down, up := q.makeKeyEvent(0, code, true), q.makeKeyEvent(0, code, false)
-	if down != 0 && up != 0 && q.setFlags != nil {
-		flags := darwinFlags(chord.Mods)
-		q.setFlags(down, flags)
-		q.setFlags(up, flags)
+	if err := route.checkInitial(ctx, nil); err != nil {
+		return err
 	}
-	return q.postPair(down, up, 0)
+	return q.postKeys(chordSteps(code, chord.Mods), route.key)
 }

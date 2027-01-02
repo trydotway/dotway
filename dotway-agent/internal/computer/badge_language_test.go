@@ -21,7 +21,7 @@ func TestBadgeLanguageOnlyChangesLabel(t *testing.T) {
 			before := append([]byte(nil), base.Pix...)
 			vi.Store(true)
 			next := b.paintTask(ControlStandby, 3*time.Second, 0, title, false, true)
-			label := image.Rect(goldenScale(13, dpi), goldenScale(46, dpi), goldenScale(154, dpi), goldenScale(80, dpi))
+			label := image.Rect(goldenScale(11, dpi), goldenScale(46, dpi), goldenScale(154, dpi), goldenScale(80, dpi))
 			changed := 0
 			for i, v := range before {
 				if v != next.Pix[i] {

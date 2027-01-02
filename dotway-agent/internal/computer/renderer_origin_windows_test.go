@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -56,6 +57,7 @@ type originFixtureSpec struct {
 	Parent    uintptr
 	Class     string
 	Spawn     string // executable that the owner starts as its renderer
+	Surface   string // window class of that renderer
 	Child     Bounds
 	Sandbox   bool // the renderer runs with the rights of a browser's GPU process
 	Protected bool
@@ -197,7 +199,7 @@ func runOriginFixture(spec originFixtureSpec) error {
 		return err
 	}
 	if spec.Spawn != "" {
-		child := originCommand(spec.Spawn, originFixtureSpec{Role: "renderer", Class: chromiumRendererClass, Parent: hwnd, Bounds: spec.Child, Sandbox: spec.Sandbox})
+		child := originCommand(spec.Spawn, originFixtureSpec{Role: "renderer", Class: spec.Surface, Parent: hwnd, Bounds: spec.Child, Sandbox: spec.Sandbox})
 		child.Stdout = os.Stdout
 		if spec.Sandbox {
 			token, err := restrictedToken()
@@ -513,6 +515,7 @@ func TestNativeRendererOriginFixture(t *testing.T) {
 	fits, oversized := Bounds{Width: 900, Height: 900}, Bounds{Width: 2560, Height: 1554}
 	for _, tc := range []struct {
 		name      string
+		surface   string // Chromium's when empty
 		spawn     string // started by the window's own process
 		outside   bool   // same executable, started by this test instead
 		class     string
@@ -525,6 +528,9 @@ func TestNativeRendererOriginFixture(t *testing.T) {
 		{name: "renderer-larger-than-window", spawn: self, child: oversized, visible: true},
 		{name: "sandboxed-renderer", spawn: self, child: fits, sandbox: true, visible: true},
 		{name: "sandboxed-other-app", spawn: foreign, child: fits, sandbox: true},
+		{name: "firefox-renderer", surface: firefoxRendererClass, spawn: self, child: fits, sandbox: true, visible: true},
+		{name: "firefox-other-app", surface: firefoxRendererClass, spawn: foreign, child: fits, sandbox: true},
+		{name: "firefox-other-creator", outside: true, class: firefoxRendererClass, child: fits},
 		{name: "same-app-other-creator", outside: true, class: chromiumRendererClass, child: fits},
 		{name: "other-app-renderer", spawn: foreign, child: fits},
 		{name: "same-app-unknown-surface", outside: true, class: "DotwayQAUnknownSurface", child: fits},
@@ -532,7 +538,10 @@ func TestNativeRendererOriginFixture(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &originFixture{t: t, events: make(chan originFixtureEvent, 16), pids: map[int]bool{}}
-			f.start(self, originFixtureSpec{Role: "owner", Class: "DotwayQAOriginOwner", Bounds: place, Spawn: tc.spawn, Child: tc.child, Protected: tc.protected, Sandbox: tc.sandbox})
+			if tc.surface == "" {
+				tc.surface = chromiumRendererClass
+			}
+			f.start(self, originFixtureSpec{Role: "owner", Class: "DotwayQAOriginOwner", Bounds: place, Spawn: tc.spawn, Surface: tc.surface, Child: tc.child, Protected: tc.protected, Sandbox: tc.sandbox})
 			owner := f.wait("owner")
 			if tc.outside {
 				f.start(self, originFixtureSpec{Role: "renderer", Class: tc.class, Parent: owner.HWND, Bounds: tc.child})
@@ -692,7 +701,8 @@ func TestNativeRendererOriginInventory(t *testing.T) {
 		var children []uintptr
 		enumChildWindows.Call(hwnd, originInventoryCallback, uintptr(unsafe.Pointer(&children)))
 		for _, child := range children {
-			if windowsClassName(child) != chromiumRendererClass {
+			class := windowsClassName(child)
+			if !slices.Contains(rendererClasses, class) {
 				continue
 			}
 			c, err := describeWindowsWindow(child, false)
@@ -701,7 +711,7 @@ func TestNativeRendererOriginInventory(t *testing.T) {
 			}
 			origin := windowsRendererOrigin(windowsScopeLayer{hwnd: hwnd, window: w}, foreignChildEntry{hwnd: child, pid: uint32(c.PID)})
 			r := row{app: w.ProcessName, renderer: c.ProcessName, decision: "masked", created: origin.spawnedBy(w), windowHigh: w.Elevated, childHigh: c.Elevated, origin: origin}
-			if independentlyApprovedRenderer(w, c, chromiumRendererClass, origin, func(x Window) bool { return x.Controllable && x.ScopeID == w.ScopeID }) {
+			if independentlyApprovedRenderer(w, c, class, origin, func(x Window) bool { return x.Controllable && x.ScopeID == w.ScopeID }) {
 				r.decision = "own content"
 			}
 			seen[r]++

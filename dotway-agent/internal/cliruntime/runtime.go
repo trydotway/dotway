@@ -36,7 +36,7 @@ func Open() (Store, error) {
 			return Store{}, errors.New("DOTWAY_HOME must be an absolute path")
 		}
 		if runtime.GOOS == "linux" && (inside("/tmp", value) || inside("/var/tmp", value)) {
-			return Store{}, errors.New("DOTWAY_HOME must not be in /tmp: the background service has a private one")
+			return Store{}, errors.New("DOTWAY_HOME must not be in /tmp: the system empties it, and the background service needs its program there")
 		}
 		return Store{Home: filepath.Clean(value)}, nil
 	}

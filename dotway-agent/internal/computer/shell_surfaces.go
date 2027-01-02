@@ -2,6 +2,7 @@ package computer
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 )
 
@@ -92,6 +93,12 @@ func darwinShellSurface(path string, layer int, pid, self int) bool {
 	default:
 		return false
 	}
+}
+
+// permissionDialogProcess names the program of macOS that asks the person about
+// Accessibility and Screen Recording.
+func permissionDialogProcess(path string) bool {
+	return strings.EqualFold(filepath.Base(path), "universalAccessAuthWarn")
 }
 
 func dotwayProcessName(name string) bool {

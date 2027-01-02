@@ -188,6 +188,7 @@ func (q *quartzAPI) findDarwinWindow(ctx context.Context, target AppTarget) (Win
 	if err != nil {
 		return Window{}, 0, err
 	}
+	missing := error(ErrAppNotFound)
 	for _, pid := range pids {
 		if err := ctx.Err(); err != nil {
 			return Window{}, 0, err
@@ -210,7 +211,10 @@ func (q *quartzAPI) findDarwinWindow(ctx context.Context, target AppTarget) (Win
 		}
 		var matched uintptr
 		if target.WindowID == "" {
-			matched = q.attribute(app, "AXFocusedWindow")
+			var code int32
+			if matched, code = q.readAttribute(app, "AXFocusedWindow"); code == axAppNotAllowed && target.ScopeID != "" {
+				missing = ErrAppNotAllowed // it runs, but the person did not choose it
+			}
 			if matched == 0 {
 				matched, _ = q.firstAXWindow(app)
 			}
@@ -236,7 +240,7 @@ func (q *quartzAPI) findDarwinWindow(ctx context.Context, target AppTarget) (Win
 		}
 		return window, matched, nil
 	}
-	return Window{}, 0, ErrAppNotFound
+	return Window{}, 0, missing
 }
 
 func (q *quartzAPI) firstAXWindow(app uintptr) (uintptr, error) {
@@ -277,7 +281,7 @@ func (q *quartzAPI) findAXWindowByID(ctx context.Context, app uintptr, pid int32
 		if ref == 0 {
 			continue
 		}
-		id, err := q.darwinAXWindowIdentity(ref, pid)
+		id, _, _, err := q.darwinAXWindowIdentity(ctx, ref, pid)
 		if err == nil && id == windowID {
 			return q.retain(ref), nil
 		}
@@ -285,52 +289,66 @@ func (q *quartzAPI) findAXWindowByID(ctx context.Context, app uintptr, pid int32
 	return 0, nil
 }
 
-func (q *quartzAPI) darwinAXWindowIdentity(window uintptr, pid int32) (string, error) {
+// darwinAXWindowIdentity names a window and returns what it was named from.
+func (q *quartzAPI) darwinAXWindowIdentity(ctx context.Context, window uintptr, pid int32) (string, darwinCGWindow, string, error) {
+	fail := func(err error) (string, darwinCGWindow, string, error) { return "", darwinCGWindow{}, "", err }
 	if window == 0 || pid <= 0 {
-		return "", ErrUncontrollableWindow
+		return fail(ErrUncontrollableWindow)
 	}
 	var actualPID int32
 	if q.axPID(window, &actualPID) != 0 || actualPID != pid {
-		return "", ErrScopeDenied
+		return fail(ErrScopeDenied)
 	}
-	title, _ := q.axString(window, "AXTitle", 4096)
+	bounds, err := q.axBounds(window)
+	if err != nil || bounds.Empty() {
+		return fail(ErrUncontrollableWindow)
+	}
+	cg, title, err := q.corroborateAXWindow(ctx, window, pid, bounds)
+	if err != nil {
+		return fail(err)
+	}
+	if cg.number == 0 {
+		return fail(ErrWindowChanging)
+	}
+	hash := uint64(q.cfHash(window))
 	identifier, _ := q.axString(window, "AXIdentifier", SemanticMaxLabelBytes)
-	hash := q.cfHash(window)
-	if hash == 0 {
-		return "", ErrUncontrollableWindow
+	id := darwinAXWindowID(pid, cg.number, hash, identifier)
+	if id == "" {
+		return fail(ErrUncontrollableWindow)
 	}
-	return darwinAXWindowID(int(pid), hash, title, identifier), nil
+	if darwinBoundsClose(cg.bounds, bounds) {
+		cg.bounds = bounds
+		restingWindows.learn(pid, hash, cg.number)
+	}
+	return id, cg, title, nil
 }
 
 func (q *quartzAPI) describeDarwinAXWindow(ctx context.Context, window uintptr, pid int32, path string) (Window, error) {
 	if window == 0 || pid <= 0 || path == "" {
 		return Window{}, ErrUncontrollableWindow
 	}
-	var actualPID int32
-	if q.axPID(window, &actualPID) != 0 || actualPID != pid {
-		return Window{}, ErrScopeDenied
-	}
 	bundleID, err := q.runningAppBundleID(pid)
 	if err != nil {
 		return Window{}, ErrAppUnverifiable
 	}
-	bounds, err := q.axBounds(window)
-	if err != nil || bounds.Empty() {
-		return Window{}, ErrUncontrollableWindow
-	}
-	title, _ := q.axString(window, "AXTitle", 4096)
-	if _, err := q.corroborateAXWindow(ctx, pid, bounds, title); err != nil {
+	id, cg, title, err := q.darwinAXWindowIdentity(ctx, window, pid)
+	if err != nil {
 		return Window{}, err
 	}
-	identifier, _ := q.axString(window, "AXIdentifier", SemanticMaxLabelBytes)
-	hash := q.cfHash(window)
-	if hash == 0 {
-		return Window{}, ErrUncontrollableWindow
+	refusal := ""
+	switch {
+	case pid == int32(os.Getpid()) || dotwayProcessName(filepath.Base(path)):
+		refusal = RefusedDotway
+	case passwordManager(filepath.Base(path)):
+		refusal = RefusedPasswordManager
 	}
 	return Window{
-		Bounds:       BoundsOf(bounds),
+		Refusal:      refusal,
+		ShellSurface: path == darwinFinderPath,
+		Bounds:       BoundsOf(cg.bounds),
 		Title:        title,
-		WindowID:     darwinAXWindowID(int(pid), hash, title, identifier),
+		WindowID:     id,
+		cgNumber:     cg.number,
 		RootOwnerID:  windowIdentity("darwin-app", strconv.FormatInt(int64(pid), 10), path, strings.ToLower(bundleID)),
 		ScopeID:      DarwinAppScopeID(bundleID),
 		PID:          int(pid),

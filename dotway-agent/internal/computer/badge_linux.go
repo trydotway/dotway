@@ -17,6 +17,9 @@ import (
 )
 
 func (d x11) BeginControl(ctx context.Context, r ControlIndicatorRequest) (ControlLease, error) {
+	if waylandSession() {
+		return beginWaylandBadge(ctx, r)
+	}
 	return beginBadge(ctx, d, r, runXBadge)
 }
 
@@ -184,6 +187,21 @@ func gnomeBadgeSettings() (*dbus.Conn, bool, error) {
 	}
 	return bus, reduced, nil
 }
+
+// highContrast reads the accessibility setting of the desktop. GNOME has none
+// for less transparency alone.
+func highContrast(ctx context.Context, bus *dbus.Conn) bool {
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	defer cancel()
+	read := func(space, key string) any {
+		var val dbus.Variant
+		if bus.Object(portalDesktopName, portalDesktopPath).CallWithContext(ctx, "org.freedesktop.portal.Settings.ReadOne", dbus.FlagNoAutoStart, space, key).Store(&val) != nil {
+			return nil
+		}
+		return val.Value()
+	}
+	return read("org.freedesktop.appearance", "contrast") == uint32(1) || read("org.gnome.desktop.a11y.interface", "high-contrast") == true
+}
 func badgeCompositorReady(bus *dbus.Conn) error {
 	if bus == nil {
 		return nil
@@ -205,6 +223,7 @@ func runXBadge(l *nativeBadge, mode ControlMode, ready chan<- error) error {
 	if bus != nil {
 		defer bus.Close()
 	}
+	solid := bus != nil && highContrast(context.Background(), bus)
 	// Dedicated connection, independent of the just-completed request.
 	a, e := openX(context.Background())
 	if e != nil {
@@ -224,6 +243,7 @@ func runXBadge(l *nativeBadge, mode ControlMode, ready chan<- error) error {
 			return e
 		}
 		b.brush.vietnamese = l.vietnamese
+		b.brush.setSolid(solid)
 		list[b.id] = b
 	}
 	start := time.Now()

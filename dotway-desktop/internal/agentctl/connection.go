@@ -214,7 +214,8 @@ func (m *ConnectionManager) disconnect(ctx context.Context) error {
 }
 
 // connect leaves everything to the core. Only a connection that is already as
-// it should be needs no command.
+// it should be needs no command. The switch is on while the Agent runs in a
+// terminal, so a request then asks for the background one.
 func (m *ConnectionManager) connect(ctx context.Context) (bool, error) {
 	status, err := m.status(ctx)
 	if err != nil {
@@ -223,7 +224,7 @@ func (m *ConnectionManager) connect(ctx context.Context) (bool, error) {
 	if err = ctx.Err(); err != nil {
 		return false, err
 	}
-	if status.Connected() && !(status.Service.Installed && !status.Service.Enabled) && !status.NeedsCore() {
+	if status.Connected() && !status.InTerminal() && !(status.Service.Installed && !status.Service.Enabled) && !status.NeedsCore() {
 		return false, nil
 	}
 	return m.backend.Up(ctx, func(signingIn bool) {

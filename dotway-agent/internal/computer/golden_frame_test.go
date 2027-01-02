@@ -94,7 +94,7 @@ func TestBadgeDPIAssetsStayInsideNativeLayout(t *testing.T) {
 			t.Fatalf("dpi=%d: %v", dpi, err)
 		}
 		px := func(n int) int { return goldenScale(n, dpi) }
-		if a := badge.base.RGBAAt(px(20), px(59)).A; a < 145 || a > 195 {
+		if a := badge.base.RGBAAt(px(20), px(59)).A; a < badgeSurfaceAlpha-10 || a > badgeSurfaceAlpha {
 			t.Fatalf("dpi=%d text band alpha %d", dpi, a)
 		}
 		for _, corner := range []image.Point{{px(2), px(42)}, {px(186), px(42)}, {px(2), px(78)}, {px(186), px(78)}, {px(10), px(10)}} {
@@ -133,5 +133,19 @@ func TestSpec009TaskAwareBadgeUsesDynamicTitleWithoutChangingStop(t *testing.T) 
 	// above before painting the next one. Stop remains trusted local UI.
 	if genericStop != firstStop || firstStop != secondStop {
 		t.Fatal("task title changed the local Stop surface")
+	}
+}
+
+func TestEmbeddedBadgeFontVietnamese(t *testing.T) {
+	f, e := titleFont()
+	if e != nil || !hasLetters(f, "ạơệộữỹĐđTiếng Việt") {
+		t.Fatal("Inter must support Vietnamese", e)
+	}
+	f, e = badgeBold()
+	if e != nil || !hasLetters(f, "ạơệộữỹĐđ") {
+		t.Fatal("Inter semibold missing Vietnamese", e)
+	}
+	if interLicense == "" {
+		t.Fatal("missing Inter license")
 	}
 }

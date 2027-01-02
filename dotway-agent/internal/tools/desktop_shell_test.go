@@ -66,6 +66,9 @@ func newShellFixture() (*visionRuntime, *shellFixture, *fakeGrants) {
 }
 
 func TestWindowsShortcutsReachTheShellAndTheBatchGoesOn(t *testing.T) {
+	previous := shortcutPlatform
+	shortcutPlatform = "windows"
+	t.Cleanup(func() { shortcutPlatform = previous })
 	v, f, grants := newShellFixture()
 	run := shellWindow("explorer.exe", "Run", "a")
 	grants.granted[run.ScopeID] = true

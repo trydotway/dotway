@@ -197,6 +197,10 @@ type State struct {
 	Wanted    bool
 	Lifecycle remote.Lifecycle
 	Service   service.Status
+	// Agent is the one that works with this profile now, if the system tells.
+	// It can also run in a terminal.
+	Agent   service.AgentProcess
+	Working bool
 	// ServiceErr is set when the service manager could not be asked.
 	ServiceErr error
 }
@@ -214,13 +218,27 @@ func (c *Controller) State(stateDir string) State {
 		state.Lifecycle = lifecycle
 	}
 	state.Service, state.ServiceErr = c.Backend.ServiceStatus()
+	state.Agent, state.Working = workingAgent(stateDir)
 	return state
 }
 
-// Connected requires the running background Agent, not only the last state
-// some earlier process wrote.
+// Replaceable in tests.
+var (
+	workingAgent = service.WorkingAgent
+	endAgent     = service.EndAgent
+	outdated     = service.Outdated
+)
+
+// Running says that an Agent works, in the background or in a terminal.
+func (s State) Running() bool { return s.Service.Running || s.Working }
+
+// InTerminal says that the Agent that works is not the background one.
+func (s State) InTerminal() bool { return s.Working && !s.Agent.Background }
+
+// Connected requires a running Agent, not only the last state some earlier
+// process wrote.
 func (s State) Connected() bool {
-	return s.Enrolled && s.Service.Running && s.Lifecycle.State == "ready"
+	return s.Enrolled && s.Running() && s.Lifecycle.State == "ready"
 }
 
 func (s State) NeedsSignIn() bool {
@@ -277,9 +295,12 @@ func (c *Controller) Up(ctx context.Context, profile Profile, options UpOptions)
 	}
 	result.BinaryPath = target
 	replace := profile.Registered() && !samePath(profile.BinaryPath, target)
-	register := !profile.Registered() || replace || !before.Service.Installed || !before.Service.Enabled || options.Repair
+	// A newer Dotway that keeps its place knows better how it is registered.
+	stale := profile.Registered() && !options.Keep &&
+		outdated(service.Config{BinaryPath: target, StateDir: profile.StateDir, ServerURL: profile.Server})
+	register := !profile.Registered() || replace || stale || !before.Service.Installed || !before.Service.Enabled || options.Repair
 
-	if wasConnected && !register {
+	if wasConnected && !register && !before.InTerminal() {
 		result.Already = true
 		return result, nil
 	}
@@ -293,9 +314,20 @@ func (c *Controller) Up(ctx context.Context, profile Profile, options UpOptions)
 		return result, fail(CodeInterrupted, err)
 	}
 
+	if before.InTerminal() {
+		// Two Agents would push each other off the Gateway. The person asks for
+		// the background one now.
+		c.step(StepStop, Running)
+		if err := endAgent(ctx, profile.StateDir); err != nil {
+			c.step(StepStop, Failed)
+			return result, fail(CodeStartFailed, err)
+		}
+		c.step(StepStop, Done)
+	}
+
 	// A paused Agent asks once a minute. Whoever runs this command may just have
 	// restored the computer in the Portal, so it asks now.
-	restart := replace || options.Repair || before.Suspended()
+	restart := replace || stale || options.Repair || before.Suspended() || before.InTerminal()
 	since, err := c.activate(profile, target, register, restart, before.Service.Running)
 	if err == nil {
 		err = c.waitConnected(ctx, profile, since)
@@ -487,6 +519,9 @@ func (c *Controller) Down(profile Profile) error {
 	err := remote.WriteConnectionIntent(profile.StateDir, "stopped")
 	if err == nil {
 		err = c.Backend.StopService()
+	}
+	if err == nil {
+		err = endAgent(context.Background(), profile.StateDir) // one in a terminal
 	}
 	if err == nil {
 		err = remote.WriteLifecycle(profile.StateDir, "stopped", map[string]any{"reason": "explicit_stop"})

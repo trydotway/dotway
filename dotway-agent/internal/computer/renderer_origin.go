@@ -1,11 +1,19 @@
 package computer
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
-// chromiumRendererClass is the child window that a Chromium GPU process
-// attaches to a browser window to present that window's own content. The class
-// only selects candidates. It is public, so it is never evidence of origin.
-const chromiumRendererClass = "Intermediate D3D Window"
+// These are the child windows that the GPU process of a browser attaches to a
+// browser window to present that window's own content. The class only selects
+// candidates. It is public, so it is never evidence of origin.
+const (
+	chromiumRendererClass = "Intermediate D3D Window"
+	firefoxRendererClass  = "MozillaCompositorWindowClass"
+)
+
+var rendererClasses = []string{chromiumRendererClass, firefoxRendererClass}
 
 // rendererOrigin is native evidence about the process behind a child surface.
 // The zero value denies: a query that fails leaves its field empty.
@@ -32,11 +40,11 @@ func (o rendererOrigin) spawnedBy(owner Window) bool {
 // same executable, for the same user, directly inside this window. Executable
 // names give no approval. Every other cross-process child stays opaque black.
 //
-// The renderer may have fewer rights than the window, never more: Chromium
-// takes the administrator's rights away from its GPU process, so an elevated
-// browser never has an elevated renderer.
+// The renderer may have fewer rights than the window, never more: Chromium and
+// Firefox take the administrator's rights away from their GPU process, so an
+// elevated browser never has an elevated renderer.
 func independentlyApprovedRenderer(parent, child Window, class string, origin rendererOrigin, allow func(Window) bool) bool {
-	if allow == nil || class != chromiumRendererClass ||
+	if allow == nil || !slices.Contains(rendererClasses, class) ||
 		!parent.Controllable || !child.Controllable || child.Elevated && !parent.Elevated ||
 		child.PID <= 0 || parent.PID == child.PID ||
 		parent.ScopeID == "" || child.ScopeID != parent.ScopeID ||

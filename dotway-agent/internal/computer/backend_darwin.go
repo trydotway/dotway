@@ -37,6 +37,7 @@ type quartzAPI struct {
 	retain              func(uintptr) uintptr
 	release             func(uintptr)
 	cfHash              func(uintptr) uintptr
+	cfEqual             func(uintptr, uintptr) bool
 	cfTypeID            func(uintptr) uintptr
 	stringTypeID        func() uintptr
 	numberTypeID        func() uintptr
@@ -44,7 +45,6 @@ type quartzAPI struct {
 	arrayValue          func(uintptr, int) uintptr
 	arrayCreate         func(uintptr, *uintptr, int, uintptr) uintptr
 	dictValue           func(uintptr, uintptr) uintptr
-	numberCreate        func(uintptr, int, unsafe.Pointer) uintptr
 	numberValue         func(uintptr, int, unsafe.Pointer) bool
 	makeString          func(uintptr, *byte, int, uint32, bool) uintptr
 	stringLength        func(uintptr) int
@@ -69,11 +69,15 @@ type quartzAPI struct {
 	makeKeyEvent        func(uintptr, uint16, bool) uintptr
 	setUnicode          func(uintptr, uintptr, *uint16)
 	setEventInt         func(uintptr, uint32, int64)
+	getEventInt         func(uintptr, uint32) int64
 	setFlags            func(uintptr, uint64)
 	postEvent           func(uint32, uintptr)
+	postToPID           func(int32, uintptr)
 	makeAXSystem        func() uintptr
 	makeAXApp           func(int32) uintptr
 	axPID               func(uintptr, *int32) int32
+	frontProcess        func(*uint64) int16 // the serial number is two 32-bit words
+	processPID          func(*uint64, *int32) int32
 	axAttribute         func(uintptr, uintptr, *uintptr) int32
 	axAttributeCount    func(uintptr, uintptr, *int) int32
 	axAttributeSlice    func(uintptr, uintptr, int, int, *uintptr) int32
@@ -90,10 +94,10 @@ var loadQuartz = sync.OnceValues(func() (*quartzAPI, error) {
 	}{
 		{"SystemConfiguration", map[string]any{"SCDynamicStoreCopyConsoleUser": &q.consoleUser}},
 		{"CoreFoundation", map[string]any{
-			"CFRetain": &q.retain, "CFRelease": &q.release, "CFHash": &q.cfHash, "CFGetTypeID": &q.cfTypeID,
+			"CFRetain": &q.retain, "CFRelease": &q.release, "CFHash": &q.cfHash, "CFEqual": &q.cfEqual, "CFGetTypeID": &q.cfTypeID,
 			"CFStringGetTypeID": &q.stringTypeID, "CFNumberGetTypeID": &q.numberTypeID,
 			"CFArrayGetCount": &q.arrayCount, "CFArrayGetValueAtIndex": &q.arrayValue, "CFArrayCreate": &q.arrayCreate,
-			"CFDictionaryGetValue": &q.dictValue, "CFNumberCreate": &q.numberCreate, "CFNumberGetValue": &q.numberValue,
+			"CFDictionaryGetValue": &q.dictValue, "CFNumberGetValue": &q.numberValue,
 			"CFStringCreateWithBytes": &q.makeString, "CFStringGetLength": &q.stringLength, "CFStringGetCString": &q.getString,
 		}},
 		{"CoreGraphics", map[string]any{
@@ -103,7 +107,7 @@ var loadQuartz = sync.OnceValues(func() (*quartzAPI, error) {
 			"CGColorSpaceCreateDeviceRGB": &q.makeColorSpace, "CGColorSpaceCreateWithName": &q.makeNamedColorSpace,
 			"CGBitmapContextCreate": &q.makeBitmap,
 			"CGContextDrawImage":    &q.drawImage, "CGEventCreateMouseEvent": &q.makeMouseEvent, "CGEventCreateKeyboardEvent": &q.makeKeyEvent,
-			"CGEventKeyboardSetUnicodeString": &q.setUnicode, "CGEventSetIntegerValueField": &q.setEventInt, "CGEventSetFlags": &q.setFlags, "CGEventPost": &q.postEvent,
+			"CGEventKeyboardSetUnicodeString": &q.setUnicode, "CGEventSetIntegerValueField": &q.setEventInt, "CGEventGetIntegerValueField": &q.getEventInt, "CGEventSetFlags": &q.setFlags, "CGEventPost": &q.postEvent, "CGEventPostToPid": &q.postToPID,
 		}},
 		{"ApplicationServices", map[string]any{
 			"AXIsProcessTrusted": &q.axTrusted, "AXUIElementCreateSystemWide": &q.makeAXSystem, "AXUIElementCreateApplication": &q.makeAXApp,
@@ -124,6 +128,14 @@ var loadQuartz = sync.OnceValues(func() (*quartzAPI, error) {
 				return nil, fmt.Errorf("%w: macOS API %s is unavailable", ErrUnavailable, name)
 			}
 			purego.RegisterFunc(binding, symbol)
+		}
+		if library.name == "ApplicationServices" {
+			// Old calls that a later macOS may drop, see frontPID.
+			for name, binding := range map[string]any{"GetFrontProcess": &q.frontProcess, "GetProcessPID": &q.processPID} {
+				if symbol, err := purego.Dlsym(handle, name); err == nil {
+					purego.RegisterFunc(binding, symbol)
+				}
+			}
 		}
 		if library.name == "CoreGraphics" {
 			if symbol, err := purego.Dlsym(handle, "CGWindowListCreateImage"); err == nil {
@@ -173,7 +185,7 @@ func beginQuartz(ctx context.Context) (*quartzAPI, error) {
 }
 
 func (q *quartzAPI) checkScreenCapturePermission() error {
-	if !q.screenAccess() {
+	if recent := latestProbe.Load(); !q.screenAccess() || recent != nil && !recent.ScreenRecording {
 		return fmt.Errorf("%w: %w: macOS Screen Recording permission is required", ErrUnavailable, ErrConsentRequired)
 	}
 	return nil
@@ -217,7 +229,7 @@ func (quartzDesktop) CheckCaptureSession(ctx context.Context) error {
 		(sckWindowCaptureEnabled() && screenCaptureKitAvailable()) {
 		return nil
 	}
-	if q.captureWindow == nil || q.captureWindows == nil || q.numberCreate == nil || q.arrayCreate == nil {
+	if q.captureWindow == nil || q.captureWindows == nil || q.arrayCreate == nil {
 		return fmt.Errorf("%w: this macOS version requires a ScreenCaptureKit scoped adapter", ErrUnavailable)
 	}
 	return nil
@@ -374,16 +386,22 @@ func (q *quartzAPI) copyString(ref uintptr, limit int) (string, error) {
 }
 
 func (q *quartzAPI) attribute(object uintptr, kind string) uintptr {
+	value, _ := q.readAttribute(object, kind)
+	return value
+}
+
+// readAttribute also returns the error code of macOS, 0 for success.
+func (q *quartzAPI) readAttribute(object uintptr, kind string) (uintptr, int32) {
 	key := q.cfString(kind)
 	if key == 0 {
-		return 0
+		return 0, 0
 	}
 	defer q.release(key)
 	var value uintptr
-	if q.axAttribute(object, key, &value) != 0 {
-		return 0
+	if code := q.axAttribute(object, key, &value); code != 0 {
+		return 0, code
 	}
-	return value
+	return value, 0
 }
 
 func (q *quartzAPI) processPath(pid int32) string {
@@ -433,14 +451,10 @@ func (q *quartzAPI) runningAppBundleID(pid int32) (string, error) {
 	return id, nil
 }
 
-func darwinAXWindowID(pid int, hash uintptr, title, identifier string) string {
-	return windowIdentity("darwin-ax", strconv.Itoa(pid), strconv.FormatUint(uint64(hash), 16), title, identifier)
-}
-
 func protectedDarwinProcess(path string) bool {
 	name := strings.ToLower(filepath.Base(path))
 	switch name {
-	case "dotway", "dotway-agent", "dotway-desktop", "loginwindow", "securityagent", "authorizationhost", "systemuiserver", "dock", "finder", "controlcenter", "notificationcenter":
+	case "dotway", "dotway-agent", "dotway-desktop", "loginwindow", "securityagent", "authorizationhost", "system settings", "system preferences", "usernotificationcenter", "coreauthui", "securityuiagent", "universalaccessauthwarn", "systemuiserver", "dock", "finder", "controlcenter", "notificationcenter":
 		return true
 	default:
 		return passwordManager(name)
@@ -453,39 +467,74 @@ func (quartzDesktop) ActiveWindow(ctx context.Context) (Window, error) {
 		return Window{}, err
 	}
 	if !q.axTrusted() {
-		return Window{}, fmt.Errorf("%w: macOS Accessibility permission is required", ErrUnavailable)
+		return Window{}, ErrAppNotAllowed
 	}
-	system := q.makeAXSystem()
-	if system == 0 {
-		return Window{}, ErrUnavailable
-	}
-	defer q.release(system)
-	app := q.attribute(system, "AXFocusedApplication")
-	if app == 0 {
-		return Window{}, errors.New("no active macOS application")
-	}
-	defer q.release(app)
-	var pid int32
-	if q.axPID(app, &pid) != 0 || pid <= 0 {
-		return Window{}, errors.New("could not identify active macOS application process")
+	pid, err := q.focusedPID()
+	if err != nil {
+		return Window{}, err
 	}
 	path := q.processPath(pid)
 	if path == "" {
 		return Window{}, errors.New("could not identify active macOS application executable")
 	}
-	window := q.attribute(app, "AXFocusedWindow")
+	app := q.makeAXApp(pid)
+	if app == 0 {
+		return Window{}, fmt.Errorf("%w: the active macOS application has no accessibility object", ErrUnavailable)
+	}
+	defer q.release(app)
+	window, code := q.readAttribute(app, "AXFocusedWindow")
+	if window == 0 && code == axAppNotAllowed {
+		return Window{}, ErrAppNotAllowed
+	}
 	if window == 0 {
-		return Window{}, errors.New("no active desktop window")
+		return Window{}, fmt.Errorf("no active desktop window (accessibility answer %d)", code)
 	}
 	defer q.release(window)
-	return q.describeDarwinAXWindow(ctx, window, pid, path)
+	active, err := q.describeDarwinAXWindow(ctx, window, pid, path)
+	if err != nil {
+		return Window{}, err
+	}
+	// Two questions were asked. The answers belong together only while the
+	// same app keeps the keyboard.
+	if now, err := q.focusedPID(); err != nil || now != pid {
+		return Window{}, ErrWindowChanging
+	}
+	return active, nil
 }
 
-func (q *quartzAPI) checkInput() error {
-	if !q.axTrusted() || !q.postAccess() {
-		return fmt.Errorf("%w: macOS Accessibility and input posting permission are required", ErrUnavailable)
+// focusedPID names the app that has the keyboard. The system-wide element
+// knows it, also when a panel such as Spotlight took the keyboard from the app
+// in front. But on macOS 14 it was seen without an answer for some apps. Then
+// the app in front, as the window server knows it, is the one, and such a panel
+// is not noticed.
+func (q *quartzAPI) focusedPID() (int32, error) {
+	if system := q.makeAXSystem(); system != 0 {
+		app, _ := q.readAttribute(system, "AXFocusedApplication")
+		q.release(system)
+		if app != 0 {
+			var pid int32
+			code := q.axPID(app, &pid)
+			q.release(app)
+			if code == 0 && pid > 0 {
+				return pid, nil
+			}
+		}
 	}
-	return nil
+	return q.frontPID()
+}
+
+// frontPID needs no permission. NSWorkspace would know the same, but follows
+// changes only in a program with a main run loop, which the Agent has not.
+func (q *quartzAPI) frontPID() (int32, error) {
+	if q.frontProcess == nil || q.processPID == nil {
+		return 0, fmt.Errorf("%w: this macOS version does not name the application in front", ErrUnavailable)
+	}
+	var serial uint64
+	var pid int32
+	if q.frontProcess(&serial) != 0 || q.processPID(&serial, &pid) != 0 || pid <= 0 {
+		return 0, errors.New("no active macOS application")
+	}
+	return pid, nil
 }
 
 func (d quartzDesktop) Click(ctx context.Context, p image.Point, button string, double bool) error {
@@ -504,7 +553,8 @@ func (quartzDesktop) ClickWithOptions(ctx context.Context, p image.Point, button
 	if err != nil {
 		return err
 	}
-	if err := q.checkInput(); err != nil {
+	route, err := q.route()
+	if err != nil {
 		return err
 	}
 	displays, _, err := q.displays()
@@ -532,6 +582,15 @@ func (quartzDesktop) ClickWithOptions(ctx context.Context, p image.Point, button
 	default:
 		return errors.New("unsupported mouse button")
 	}
+	if mods != 0 {
+		if err := route.checkInitial(ctx, &p); err != nil {
+			return fmt.Errorf("%w: %w", ErrInputNotSent, err)
+		}
+		if err := q.postKeys(modifierSteps(mods, true), route.key); err != nil {
+			return err
+		}
+		defer func() { _ = q.postKeys(modifierSteps(mods, false), route.key) }()
+	}
 	delay := 90 * time.Millisecond
 	if count > 1 {
 		eventClass := objc.ID(objc.GetClass("NSEvent"))
@@ -543,16 +602,49 @@ func (quartzDesktop) ClickWithOptions(ctx context.Context, p image.Point, button
 		}
 	}
 	for click := 1; click <= count; click++ {
-		if err := checkInput(ctx, &p); err != nil {
+		if err := route.check(ctx, &p); err != nil {
+			if click == 1 {
+				return fmt.Errorf("%w: %w", ErrInputNotSent, err)
+			}
 			return err
 		}
+		window, err := route.windowAt(ctx, p)
+		if err != nil && click == 1 {
+			return fmt.Errorf("%w: %w", ErrInputNotSent, err)
+		}
+		if err != nil {
+			return err
+		}
+		if route.pid != 0 && click == 1 {
+			// The system moves the pointer for its own events. One app alone
+			// has to hear first that it is there.
+			move := q.makeMouseEvent(0, 5, point, 0)
+			if move == 0 {
+				return errors.New("could not create macOS move event")
+			}
+			q.setFlags(move, darwinFlags(mods))
+			route.mouse(move, window)
+			q.release(move)
+			if err := wait(ctx, 15*time.Millisecond); err != nil {
+				return err
+			}
+			// Hover can open a menu or a different window.
+			if err := route.check(ctx, &p); err != nil {
+				return err
+			}
+			if now, err := route.windowAt(ctx, p); err != nil || now != window {
+				return ErrWindowChanging
+			}
+		}
 		d, u := q.makeMouseEvent(0, down, point, btn), q.makeMouseEvent(0, up, point, btn)
-		if mods != 0 && d != 0 && u != 0 {
+		if d != 0 && u != 0 {
+			// Said also when there are none: an event starts with what macOS
+			// takes for held.
 			flags := darwinFlags(mods)
 			q.setFlags(d, flags)
 			q.setFlags(u, flags)
 		}
-		if err := q.postPair(d, u, int64(click)); err != nil {
+		if err := q.postPair(d, u, int64(click), func(event uintptr) { route.mouse(event, window) }); err != nil {
 			return err
 		}
 		if click < count {
@@ -564,7 +656,7 @@ func (quartzDesktop) ClickWithOptions(ctx context.Context, p image.Point, button
 	return nil
 }
 
-func (q *quartzAPI) postPair(down, up uintptr, clickCount int64) error {
+func (q *quartzAPI) postPair(down, up uintptr, clickCount int64, post func(uintptr)) error {
 	if down != 0 {
 		defer q.release(down)
 	}
@@ -578,8 +670,8 @@ func (q *quartzAPI) postPair(down, up uintptr, clickCount int64) error {
 		q.setEventInt(down, 1, clickCount) // kCGMouseEventClickState.
 		q.setEventInt(up, 1, clickCount)
 	}
-	q.postEvent(0, down) // kCGHIDEventTap.
-	q.postEvent(0, up)
+	post(down)
+	post(up)
 	return nil
 }
 
@@ -588,20 +680,33 @@ func (quartzDesktop) Type(ctx context.Context, text string, delay time.Duration)
 	if err != nil {
 		return err
 	}
-	if err := q.checkInput(); err != nil {
+	route, err := q.route()
+	if err != nil {
 		return err
 	}
+	if err := route.checkInitial(ctx, nil); err != nil {
+		return err
+	}
+	typed := 0
 	for _, r := range text {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// The window can change while a long text is typed.
+		if typed++; typed%16 == 0 {
+			if err := route.check(ctx, nil); err != nil {
+				return err
+			}
 		}
 		units := utf16.AppendRune(nil, r)
 		down, up := q.makeKeyEvent(0, 0, true), q.makeKeyEvent(0, 0, false)
 		if down != 0 && up != 0 {
 			q.setUnicode(down, uintptr(len(units)), &units[0])
 			q.setUnicode(up, uintptr(len(units)), &units[0])
+			q.setFlags(down, 0)
+			q.setFlags(up, 0)
 		}
-		if err := q.postPair(down, up, 0); err != nil {
+		if err := q.postPair(down, up, 0, route.key); err != nil {
 			return err
 		}
 		if err := wait(ctx, delay); err != nil {

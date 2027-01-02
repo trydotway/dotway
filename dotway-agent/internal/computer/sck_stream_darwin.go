@@ -3,7 +3,6 @@ package computer
 import (
 	"context"
 	"errors"
-	"image"
 	"os"
 	"sync"
 	"time"
@@ -204,7 +203,11 @@ func (quartzDesktop) StartDamageWatch(ctx context.Context, expected Window) (Dam
 	if err != nil || !SameSemanticWindow(expected, current) {
 		return nil, errors.Join(ErrScopeDenied, err)
 	}
-	cgWindow, err := q.corroborateAXWindow(ctx, int32(expected.PID), image.Rect(expected.X, expected.Y, expected.X+expected.Width, expected.Y+expected.Height), expected.Title)
+	items, err := q.cgWindowInfo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cgWindow, err := captureSurface(items, current)
 	if err != nil {
 		return nil, err
 	}

@@ -340,9 +340,17 @@ func findUpdate(ctx context.Context, current string) (updateStatus, error) {
 func (c *cli) update(args []string) error {
 	o, err := c.parse("update", args, func(set *flag.FlagSet, o *cliOptions) {
 		set.BoolVar(&o.check, "check", false, "only look for a new version")
+		set.StringVar(&o.apply, "apply", "", "let the background Agent install this version")
+		set.StringVar(&o.of, "status", "", "how the update with this id went")
 	})
 	if err != nil {
 		return err
+	}
+	switch {
+	case o.of != "":
+		return c.updateState(o)
+	case o.apply != "":
+		return c.applyUpdate(o)
 	}
 	status, err := findUpdate(c.ctx, buildinfo.Version)
 	if err != nil {

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -15,14 +14,15 @@ import (
 // ResolveRegisteredProfile selects the current user's registered background
 // profile only for a default Desktop launch, whichever program is registered:
 // there is one Agent per user, and App and command line both control it.
-// Explicit profiles stay isolated; nothing is changed here.
+// Explicit profiles stay isolated; nothing is changed here. On macOS a default
+// launch is also what "Quit & Reopen" of System Settings does.
 func ResolveRegisteredProfile(ctx context.Context, cfg Config) (Config, error) {
 	controller, err := New(cfg)
 	if err != nil {
 		return Config{}, err
 	}
 	cfg = controller.cfg
-	if cfg.StateDir != "" || (runtime.GOOS != "windows" && runtime.GOOS != "linux") {
+	if cfg.StateDir != "" {
 		return cfg, nil
 	}
 	probe, cancel := context.WithTimeout(ctx, 4*time.Second)

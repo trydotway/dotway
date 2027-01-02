@@ -182,11 +182,7 @@ func parseActChord(text, platform string) (computer.KeyChord, error) {
 	if err != nil {
 		return chord, fmt.Errorf("press takes one key or chord such as down, enter or primary+l: %w", err)
 	}
-	meta := chord.Mods&computer.ModMeta != 0
-	switch {
-	case meta && (platform != "darwin" || chord.Key == "tab" || chord.Key == "space"),
-		chord.Mods&computer.ModAlt != 0 && (chord.Key == "tab" || chord.Key == "escape"),
-		chord.Mods&computer.ModCtrl != 0 && chord.Key == "escape":
+	if computer.SystemShortcut(platform, chord) {
 		return chord, errors.New("that shortcut belongs to the system, not to the application")
 	}
 	return chord, nil

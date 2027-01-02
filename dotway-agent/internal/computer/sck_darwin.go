@@ -113,7 +113,7 @@ func (quartzDesktop) CaptureFeatures(ctx context.Context) (string, string) {
 		return "screencapturekit", damage
 	}
 	q, err := beginQuartz(ctx)
-	if err == nil && q.captureWindow != nil && q.captureWindows != nil && q.numberCreate != nil && q.arrayCreate != nil {
+	if err == nil && q.captureWindow != nil && q.captureWindows != nil && q.arrayCreate != nil {
 		return "cgwindow", damage
 	}
 	return "none", "none"

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dotway.dev/agent/internal/engine"
@@ -20,6 +21,7 @@ const (
 	RouteReadyFeature        = "route_ready_v1"
 	BadgeLocaleFeature       = "badge_locale_v1"
 	ComputerUseStateFeature  = "computer_use_state_v1"
+	OnlineUpdateFeature      = "online_update_v1"
 )
 
 var (
@@ -56,6 +58,56 @@ type TaskContextAck struct {
 	Status     string
 }
 
+// UpdateOffer is the newest release that the Gateway found for this computer.
+// An empty version means that there is none.
+type UpdateOffer struct {
+	Version           string `json:"version"`
+	Integrity         string `json:"integrity"`
+	PlatformIntegrity string `json:"platform_integrity"`
+}
+
+// UpdateRequest is the consent of the owner, given in the Portal or in a chat.
+type UpdateRequest struct {
+	ID string `json:"update_id"`
+	UpdateOffer
+	Source string `json:"source"`
+	// Interrupt: the owner knows that commands run here and will be stopped.
+	Interrupt bool `json:"interrupt"`
+}
+
+// UpdateState is what the journal of this computer says about one update.
+type UpdateState struct {
+	ID        string    `json:"update_id"`
+	Source    string    `json:"source"`
+	From      string    `json:"from"`
+	To        string    `json:"to"`
+	State     string    `json:"state"`
+	Code      string    `json:"code,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// UpdateRefusal is a typed reason why no update was started.
+type UpdateRefusal struct {
+	Code    string
+	Message string
+	Running int // commands that would be stopped
+}
+
+func (e *UpdateRefusal) Error() string { return e.Message }
+
+// Updates installs new versions of this Agent. It is nil where somebody else
+// installs them, such as a Store or a macOS App.
+type Updates interface {
+	// Command names the program and the shell for "update --apply".
+	Command() (program, shell string)
+	// Offer must not block.
+	Offer(UpdateOffer)
+	Start(context.Context, UpdateRequest) (UpdateState, error)
+	// Follow sends the state of the newest update, and each change, until the
+	// connection ends.
+	Follow(ctx context.Context, send func(UpdateState) error) error
+}
+
 type Config struct {
 	ServerURL             string
 	StateDir              string
@@ -66,6 +118,10 @@ type Config struct {
 	ApplyComputerUseState func(ComputerUseState) error
 	ApplyTaskContext      func(context.Context, TaskContextUpdate) (TaskContextAck, error)
 	RetireTaskContext     func(string)
+	// OnReady is called each time the Gateway confirms a working connection.
+	// The flag follows the badge language of the owner. It must not block.
+	OnReady func(vietnamese *atomic.Bool)
+	Updates Updates
 	// Release reports the installed Desktop version and build metadata on
 	// each heartbeat (optional; nil uses the package next to this binary).
 	Release    func() ReleaseReport

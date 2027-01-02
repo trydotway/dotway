@@ -325,6 +325,18 @@ func TestSpec012DefaultProfileBytesAreUnchanged(t *testing.T) {
 		key := fmt.Sprintf("%dx%d", size[0], size[1])
 		backend := &profileBackend{screen: desktopFixture1x(size[0], size[1])}
 		before := bytes.Clone(backend.screen.Pix)
+		want := profileDigests[key]
+		if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && key == "3440x1440" {
+			// The WebP encoder can produce different bytes on ARM64. Compare
+			// all capture paths with the pre-Spec012 area reference on this
+			// architecture instead of accepting an unrelated golden hash.
+			ref := referenceArea(backend.screen, 1280, 536)
+			raw, mime, err := encodeDesktopImage(ref, "webp", 75)
+			if err != nil || mime != "image/webp" {
+				t.Fatalf("baseline WebP: %s, %v", mime, err)
+			}
+			want = digest(raw)
+		}
 		v := &visionRuntime{backend: backend, calls: make(chan struct{}, 1), watches: make(map[desktopActor]*desktopWatch)}
 		ctx := engine.WithExecutionMeta(t.Context(), engine.ExecutionMeta{
 			DeviceID: "fixture-device", Actor: "fixture-owner", ComputerUse: true, SessionDone: make(chan struct{}),
@@ -359,8 +371,8 @@ func TestSpec012DefaultProfileBytesAreUnchanged(t *testing.T) {
 			if err != nil || mime != "image/webp" {
 				t.Fatalf("%s %s: mime %q, %v, %v", tool, key, mime, err, result.(map[string]any)["structuredContent"])
 			}
-			if got := digest(raw); got != profileDigests[key] {
-				t.Errorf("%s %s: %s, want %s", tool, key, got, profileDigests[key])
+			if got := digest(raw); got != want {
+				t.Errorf("%s %s: %s, want %s", tool, key, got, want)
 			}
 		}
 		if _, err := v.screenWatchChanges(ctx, map[string]any{"enabled": false}); err != nil {

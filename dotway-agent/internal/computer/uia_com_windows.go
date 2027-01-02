@@ -39,6 +39,7 @@ const (
 	uiaCurrentPassword     = 35
 	uiaCurrentHWND         = 36
 	uiaCurrentOffscreen    = 38
+	uiaCurrentFramework    = 40
 	uiaCurrentRectangle    = 43
 
 	// IUIAutomationValuePattern.

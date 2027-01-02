@@ -102,3 +102,34 @@ func TestDesktopCapabilitiesDescribesTheDesktopOnlyWithTheGrant(t *testing.T) {
 		t.Fatalf("title differs from screen_get_active_window: %v, %v", window["title"], safe["title"])
 	}
 }
+
+type inputScopeFixture struct {
+	*scopedFixture
+	scope computer.ControlScope
+}
+
+func (f *inputScopeFixture) InputScope() computer.ControlScope { return f.scope }
+
+// A backend that knows how to press keys says nothing about macOS taking them.
+func TestDesktopCapabilitiesReportWhatTheSystemAllows(t *testing.T) {
+	for scope, usable := range map[computer.ControlScope]bool{
+		computer.ControlNone: false, computer.ControlChosenApps: true, computer.ControlAllApps: true,
+	} {
+		_, base, _ := newScopedFixture()
+		state := map[string]any{"keys": true, "drag": true}
+		describeInputScope(&inputScopeFixture{base, scope}, state)
+		if state["input_scope"] != scope || state["keys"] != usable || state["drag"] != usable {
+			t.Errorf("%s: %v", scope, state)
+		}
+		if _, note := state["input_scope_note"]; note != (scope != computer.ControlAllApps) {
+			t.Errorf("%s: %v", scope, state)
+		}
+	}
+	// Systems without such a limit keep their answer.
+	_, base, _ := newScopedFixture()
+	state := map[string]any{"keys": true, "drag": true}
+	describeInputScope(base, state)
+	if len(state) != 2 || state["keys"] != true {
+		t.Errorf("%v", state)
+	}
+}

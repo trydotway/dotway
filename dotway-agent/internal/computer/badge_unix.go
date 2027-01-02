@@ -19,12 +19,16 @@ type badgeDisplay interface {
 	badgeForeground(context.Context) (Window, error)
 }
 type badgeUpdate struct {
-	mode  ControlMode
-	title *string
-	ack   chan error
+	mode     ControlMode
+	title    *string
+	collapse bool // the answered question card goes away
+	ack      chan error
 }
 type nativeBadge struct {
 	vietnamese          *atomic.Bool
+	prompt              *PromptDecision
+	ownQuestion         bool        // asked by Dotway itself, see AskOwnQuestion
+	failed              atomic.Bool // the renderer ended without the person's doing
 	desktop             badgeDisplay
 	target              Window
 	displays            []Display
@@ -59,18 +63,33 @@ func badgeTarget(ctx context.Context, d badgeDisplay) (Window, []Display, error)
 	return w, monitors, nil
 }
 func beginBadge(ctx context.Context, d badgeDisplay, req ControlIndicatorRequest, loop func(*nativeBadge, ControlMode, chan<- error) error) (ControlLease, error) {
-	if req.Mode != ControlControlling && req.Mode != ControlObserving {
+	if (req.Prompt != nil && !nativeBadgeQuestions) || (req.Mode != ControlControlling && req.Mode != ControlObserving) {
 		return nil, ErrUnavailable
 	}
 	w, ds, e := badgeTarget(ctx, d)
 	if e != nil {
 		return nil, e
 	}
-	l := &nativeBadge{desktop: d, target: w, displays: ds, changes: make(chan badgeUpdate), taskTitle: req.TaskTitle, vietnamese: req.Vietnamese, stop: make(chan struct{}), quit: make(chan struct{}), done: make(chan struct{})}
+	l, e := startBadge(ctx, newNativeBadge(d, w, ds, req), req.Mode, loop)
+	if e != nil {
+		return nil, e
+	}
+	return l, nil
+}
+func newNativeBadge(d badgeDisplay, target Window, displays []Display, req ControlIndicatorRequest) *nativeBadge {
+	return &nativeBadge{desktop: d, target: target, displays: displays, prompt: req.Prompt, changes: make(chan badgeUpdate), taskTitle: req.TaskTitle, vietnamese: req.Vietnamese, stop: make(chan struct{}), quit: make(chan struct{}), done: make(chan struct{})}
+}
+func startBadge(ctx context.Context, l *nativeBadge, mode ControlMode, loop func(*nativeBadge, ControlMode, chan<- error) error) (*nativeBadge, error) {
 	ready := make(chan error, 1)
 	go func() {
 		defer close(l.done)
-		if err := loop(l, req.Mode, ready); err != nil {
+		if err := loop(l, mode, ready); err != nil {
+			// The renderer also ends after its Stop button was pressed.
+			select {
+			case <-l.stop:
+			default:
+				l.failed.Store(true)
+			}
 			l.fence()
 			select {
 			case ready <- err:
@@ -92,6 +111,9 @@ func beginBadge(ctx context.Context, d badgeDisplay, req ControlIndicatorRequest
 }
 func (l *nativeBadge) fence()                   { l.stopOnce.Do(func() { close(l.stop) }) }
 func (l *nativeBadge) Stopped() <-chan struct{} { return l.stop }
+
+// Failed is true when the badge was lost without a press on Stop.
+func (l *nativeBadge) Failed() bool { return l.failed.Load() }
 func (l *nativeBadge) Close() error {
 	l.closeOnce.Do(func() { close(l.quit) })
 	select {
@@ -126,7 +148,10 @@ func (l *nativeBadge) sendUpdate(ctx context.Context, mode ControlMode, title *s
 	if mode != "" && mode != ControlStandby && mode != ControlControlling && mode != ControlObserving {
 		return ErrUnavailable
 	}
-	u := badgeUpdate{mode: mode, title: title, ack: make(chan error, 1)}
+	return l.send(ctx, badgeUpdate{mode: mode, title: title})
+}
+func (l *nativeBadge) send(ctx context.Context, u badgeUpdate) error {
+	u.ack = make(chan error, 1)
 	t := time.NewTimer(time.Second)
 	defer t.Stop()
 	select {

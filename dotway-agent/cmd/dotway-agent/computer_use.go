@@ -21,6 +21,12 @@ func computerUseCommand(args []string) error {
 	if len(args) > 0 && strings.HasPrefix(args[0], "scope-") {
 		return computerScopeCommand(*stateDir, args)
 	}
+	if len(args) > 0 && args[0] == "screen" {
+		return screenShareCommand(args[1:], os.Stdout)
+	}
+	if len(args) > 0 && args[0] == "input" {
+		return inputShareCommand(args[1:], os.Stdout)
+	}
 	if len(args) == 2 && args[0] == "shell" {
 		return computerUseShellCommand(args[1])
 	}

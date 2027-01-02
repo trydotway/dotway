@@ -19,19 +19,15 @@ const (
 	maxDarwinWindowInfo                = 1024
 )
 
-type darwinCGWindow struct {
-	number uint32
-	pid    int32
-	layer  int32
-	bounds image.Rectangle
-	title  string
-}
-
 func (q *quartzAPI) cgWindowInfo(ctx context.Context) ([]darwinCGWindow, error) {
 	return q.cgWindowInfoOptions(ctx, cgWindowListExcludeDesktopElements)
 }
 
 func (q *quartzAPI) cgWindowInfoOptions(ctx context.Context, options uint32) ([]darwinCGWindow, error) {
+	return q.cgWindows(ctx, options, true)
+}
+
+func (q *quartzAPI) cgWindows(ctx context.Context, options uint32, titles bool) ([]darwinCGWindow, error) {
 	if q.windowInfo == nil || q.dictValue == nil || q.rectFromDict == nil {
 		return nil, ErrUnavailable
 	}
@@ -92,8 +88,10 @@ func (q *quartzAPI) cgWindowInfoOptions(ctx context.Context, options uint32) ([]
 			continue
 		}
 		var title string
-		if titleRef := q.dictValue(dict, keys["kCGWindowName"]); titleRef != 0 && q.cfTypeID(titleRef) == q.stringTypeID() {
-			title, _ = q.copyString(titleRef, 4096)
+		if titles {
+			if titleRef := q.dictValue(dict, keys["kCGWindowName"]); titleRef != 0 && q.cfTypeID(titleRef) == q.stringTypeID() {
+				title, _ = q.copyString(titleRef, 4096)
+			}
 		}
 		out = append(out, darwinCGWindow{
 			number: uint32(number64),
@@ -121,49 +119,53 @@ func (q *quartzAPI) cgDictionaryInt64(dict, key uintptr) (int64, bool) {
 	return out, true
 }
 
-func (q *quartzAPI) corroborateAXWindow(ctx context.Context, pid int32, bounds image.Rectangle, title string) (darwinCGWindow, error) {
-	items, err := q.cgWindowInfo(ctx)
-	if err != nil {
-		return darwinCGWindow{}, err
-	}
-	var matches []darwinCGWindow
-	for _, item := range items {
-		if item.pid != pid || item.layer != 0 || !darwinBoundsClose(item.bounds, bounds) {
-			continue
+// corroborateAXWindow finds the window server's entry of an accessibility
+// window and returns it with the title that belongs to it.
+func (q *quartzAPI) corroborateAXWindow(ctx context.Context, window uintptr, pid int32, bounds image.Rectangle) (darwinCGWindow, string, error) {
+	for attempt := 0; ; attempt++ {
+		title, _ := q.axString(window, "AXTitle", 4096)
+		items, err := q.cgWindowInfo(ctx)
+		if err != nil {
+			return darwinCGWindow{}, "", err
 		}
-		matches = append(matches, item)
-	}
-	if len(matches) == 1 {
-		return matches[0], nil
-	}
-	if len(matches) > 1 && title != "" {
-		var titled []darwinCGWindow
-		for _, item := range matches {
-			if item.title != "" && item.title == title {
-				titled = append(titled, item)
+		item, err := matchDarwinWindow(items, pid, bounds, title)
+		// While a person or a stroke drags a window, only the window server
+		// knows its place: the app hears of it when the button is released.
+		if errors.Is(err, errWindowElsewhere) {
+			if moved, ok := restingWindows.moved(items, pid, uint64(q.cfHash(window))); ok {
+				return moved, title, nil
 			}
 		}
-		if len(titled) == 1 {
-			return titled[0], nil
+		// Title and list are two questions. A title that changed in between
+		// fits no window of a pair at the same place: ask once more.
+		if err != nil && attempt == 0 && errors.Is(err, errWindowAmbiguous) {
+			continue
 		}
+		// Two windows with the same page, or maximized ones with a title that
+		// macOS withholds: the one with the keyboard lies in front of the others.
+		if errors.Is(err, errWindowAmbiguous) && q.focusedWindowIs(window, pid) {
+			front, listErr := q.cgWindowInfoOptions(ctx, cgWindowListOnScreenOnly|cgWindowListExcludeDesktopElements)
+			if listErr != nil {
+				return darwinCGWindow{}, "", listErr
+			}
+			if first, ok := firstDarwinWindow(front, pid, bounds); ok && q.focusedWindowIs(window, pid) {
+				return first, title, nil
+			}
+		}
+		return item, title, err
 	}
-	if len(matches) == 0 {
-		return darwinCGWindow{}, errors.Join(ErrScopeDenied, errors.New("AX window is not corroborated by CGWindowList"))
-	}
-	return darwinCGWindow{}, errors.Join(ErrScopeDenied, errors.New("AX window identity is ambiguous in CGWindowList"))
 }
 
-func darwinBoundsClose(a, b image.Rectangle) bool {
-	const tolerance = 2
-	return absDarwin(a.Min.X-b.Min.X) <= tolerance &&
-		absDarwin(a.Min.Y-b.Min.Y) <= tolerance &&
-		absDarwin(a.Max.X-b.Max.X) <= tolerance &&
-		absDarwin(a.Max.Y-b.Max.Y) <= tolerance
-}
-
-func absDarwin(v int) int {
-	if v < 0 {
-		return -v
+func (q *quartzAPI) focusedWindowIs(window uintptr, pid int32) bool {
+	app := q.makeAXApp(pid)
+	if app == 0 {
+		return false
 	}
-	return v
+	defer q.release(app)
+	focused := q.attribute(app, "AXFocusedWindow")
+	if focused == 0 {
+		return false
+	}
+	defer q.release(focused)
+	return q.cfEqual(window, focused)
 }

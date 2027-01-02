@@ -24,6 +24,17 @@ func TestRendererOriginApproval(t *testing.T) {
 	if !independentlyApprovedRenderer(pHigh, cHigh, chromiumRendererClass, origin, granted) {
 		t.Fatal("the sandboxed renderer of an elevated browser was rejected")
 	}
+	// Firefox draws in a GPU process of its own, too, under another class name
+	// (measured with Firefox on Windows 11 on 2026-12-31: elevated window,
+	// renderer not elevated, created by the process of the window).
+	pFox, cFox := pHigh, cHigh
+	pFox.ProcessName, cFox.ProcessName = "firefox.exe", "firefox.exe"
+	if !independentlyApprovedRenderer(pFox, cFox, "MozillaCompositorWindowClass", origin, granted) {
+		t.Fatal("content of a granted Firefox window was rejected")
+	}
+	if independentlyApprovedRenderer(pFox, cFox, "MozillaCompositorWindowClass", rendererOrigin{}, granted) {
+		t.Fatal("a Firefox surface was approved without evidence")
+	}
 	// Fewer rights are no evidence: everything else still has to hold.
 	for name, o := range map[string]rendererOrigin{
 		"no evidence":       {},
@@ -78,10 +89,12 @@ func TestRendererOriginApproval(t *testing.T) {
 		"capture protection":    func(_, _ *Window, o *rendererOrigin, _ *string, _ *func(Window) bool) { o.capturable = false },
 		"queries failed":        func(_, _ *Window, o *rendererOrigin, _ *string, _ *func(Window) bool) { *o = rendererOrigin{} },
 	} {
-		p, c, o, class, allow := parent, child, origin, chromiumRendererClass, granted
-		change(&p, &c, &o, &class, &allow)
-		if independentlyApprovedRenderer(p, c, class, o, allow) {
-			t.Errorf("%s: approved a surface without full evidence", name)
+		for _, known := range []string{chromiumRendererClass, "MozillaCompositorWindowClass"} {
+			p, c, o, class, allow := parent, child, origin, known, granted
+			change(&p, &c, &o, &class, &allow)
+			if independentlyApprovedRenderer(p, c, class, o, allow) {
+				t.Errorf("%s, %s: approved a surface without full evidence", known, name)
+			}
 		}
 	}
 }

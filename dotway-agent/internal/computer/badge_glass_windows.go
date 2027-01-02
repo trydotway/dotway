@@ -10,31 +10,37 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-const badgeMaterialAlpha = 80
+const badgeMaterialAlpha = 60
 
 var badgeSetLayerAlpha = user32.NewProc("SetLayeredWindowAttributes")
 
-// Acrylic may become an opaque fill even when DwmSetWindowAttribute succeeds.
-// In that case, or if the preference is unknown, retain just the RGBA pill.
-func badgeCanUseAcrylic() bool {
-	if winMetric(0x1000) != 0 { // SM_REMOTESESSION
-		return false
-	}
+// badgeTransparency reads two settings of the person: contrast themes, and
+// "Transparency effects". known is false when Windows does not tell.
+func badgeTransparency() (on, known bool) {
 	var contrast struct {
 		size, flags uint32
 		scheme      *uint16
 	}
 	contrast.size = uint32(unsafe.Sizeof(contrast))
-	if ok, _, _ := goldenSystemParametersInfo.Call(0x0042, uintptr(contrast.size), uintptr(unsafe.Pointer(&contrast)), 0); ok == 0 || contrast.flags&1 != 0 { // SPI_GETHIGHCONTRAST
-		return false
+	if ok, _, _ := goldenSystemParametersInfo.Call(0x0042, uintptr(contrast.size), uintptr(unsafe.Pointer(&contrast)), 0); ok == 0 { // SPI_GETHIGHCONTRAST
+		return false, false
+	} else if contrast.flags&1 != 0 {
+		return false, true
 	}
 	key, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, registry.QUERY_VALUE)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer key.Close()
-	on, _, err := key.GetIntegerValue("EnableTransparency")
-	return err == nil && on == 1
+	value, _, err := key.GetIntegerValue("EnableTransparency")
+	return value == 1, err == nil
+}
+
+// Acrylic may become an opaque fill even when DwmSetWindowAttribute succeeds.
+// In that case, or if the preference is unknown, retain just the RGBA pill.
+func badgeCanUseAcrylic() bool {
+	on, known := badgeTransparency()
+	return on && known && winMetric(0x1000) == 0 // SM_REMOTESESSION
 }
 
 // The layered logo and controls never receive a full-window system backdrop.

@@ -41,13 +41,16 @@ func (*darwinUDRInputBackend) PhysicalState(context.Context, desktopruntime.Targ
 	return desktopruntime.PhysicalInputState{Supported: false}, nil
 }
 
+// This backend sends single halves of clicks and keys, which only the event
+// stream of the whole system keeps together. With single apps chosen on macOS
+// 27.3 it stays off, and the ordinary path sends the input.
 func beginDarwinUDR(ctx context.Context) (*quartzAPI, error) {
 	q, err := beginQuartz(ctx)
 	if err != nil {
 		return nil, darwinUDRBlocked("macOS console session is unavailable", err)
 	}
-	if err := q.checkInput(); err != nil {
-		return nil, darwinUDRBlocked("macOS Accessibility/input-posting permission is unavailable", err)
+	if (quartzDesktop{}).InputScope() != ControlAllApps {
+		return nil, darwinUDRBlocked("macOS does not let Dotway Agent send input to the whole system", ErrConsentRequired)
 	}
 	return q, nil
 }
@@ -200,6 +203,8 @@ func (*darwinUDRInputBackend) Text(ctx context.Context, target desktopruntime.Ta
 	defer q.release(up)
 	q.setUnicode(down, uintptr(len(units)), &units[0])
 	q.setUnicode(up, uintptr(len(units)), &units[0])
+	q.setFlags(down, 0)
+	q.setFlags(up, 0)
 	q.postEvent(0, down)
 	q.postEvent(0, up)
 	return desktopruntime.InputEffectResult{MayHaveDispatched: true, Completed: true}, nil

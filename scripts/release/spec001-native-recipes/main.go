@@ -152,7 +152,7 @@ set -eu
 : "${DOTWAY_DEVELOPER_ID:?approved Developer ID Application identity required}"
 : "${DOTWAY_NOTARY_PROFILE:?approved notarytool keychain profile required}"
 
-codesign --force --options runtime --timestamp --sign "$DOTWAY_DEVELOPER_ID" "$DOTWAY_APP/Contents/MacOS/dotway-agent"
+codesign --force --options runtime --timestamp --sign "$DOTWAY_DEVELOPER_ID" "$DOTWAY_APP/Contents/Helpers/Dotway Agent.app"
 codesign --force --options runtime --timestamp --sign "$DOTWAY_DEVELOPER_ID" "$DOTWAY_APP/Contents/MacOS/dotway"
 codesign --force --options runtime --timestamp --sign "$DOTWAY_DEVELOPER_ID" "$DOTWAY_APP"
 

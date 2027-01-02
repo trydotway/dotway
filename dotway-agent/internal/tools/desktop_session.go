@@ -565,6 +565,7 @@ func (v *visionRuntime) stopLocally() {
 	}
 	v.stopAllWatches()
 	v.endSessions("the person pressed Stop")
+	v.dropScreenPermission(context.Background())
 }
 
 func (s *taskSession) badgeTitle(vietnamese bool) string {

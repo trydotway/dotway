@@ -8,11 +8,12 @@ import (
 )
 
 const (
-	SemanticTimeout       = 750 * time.Millisecond
-	SemanticMaxResults    = 64
-	SemanticMaxDepth      = 16
-	SemanticMaxLabelBytes = 256
-	SemanticMaxValueBytes = 2048
+	SemanticTimeout           = 750 * time.Millisecond
+	SemanticMaxResults        = 64
+	SemanticMaxDepth          = 16 // generic discovery
+	SemanticNamedEditMaxDepth = 64 // explicit exact edit selectors only
+	SemanticMaxLabelBytes     = 256
+	SemanticMaxValueBytes     = 2048
 )
 
 // SemanticReader works beneath an authorized native window. Providers enforce
@@ -44,6 +45,27 @@ type SemanticQuery struct {
 	AutomationID string
 	Limit        int
 	MaxDepth     int
+}
+
+// NarrowExactEdit is a single exact field selector, not broad discovery.
+func (q SemanticQuery) NarrowExactEdit() bool {
+	return q.Role == "edit" && len(q.Roles) == 0 && (q.Name != "" || q.AutomationID != "")
+}
+
+func (q SemanticQuery) DepthLimit() int {
+	if q.NarrowExactEdit() {
+		return SemanticNamedEditMaxDepth
+	}
+	return SemanticMaxDepth
+}
+
+// Only an explicitly deep, exact field query may take longer. The native
+// provider's single-worker and visit limits still apply.
+func (q SemanticQuery) Timeout() time.Duration {
+	if q.NarrowExactEdit() && q.MaxDepth > SemanticMaxDepth {
+		return 2 * time.Second
+	}
+	return SemanticTimeout
 }
 
 func (q SemanticQuery) Matches(e SemanticElement) bool {

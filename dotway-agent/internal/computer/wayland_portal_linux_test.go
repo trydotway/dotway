@@ -3,6 +3,7 @@
 package computer
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -29,7 +30,57 @@ func exportPortalVersions(t *testing.T, conn *dbus.Conn, screen, remote *uint32)
 	}
 }
 
-func waylandPortalFixture(t *testing.T, screen, remote *uint32) {
+// onGNOME stands for a desktop that Dotway can control, or for another one.
+func onGNOME(t *testing.T, yes bool) {
+	t.Helper()
+	former := waylandBlocked
+	t.Cleanup(func() { waylandBlocked = former })
+	waylandBlocked = func(context.Context) string {
+		if yes {
+			return ""
+		}
+		return "another desktop"
+	}
+}
+
+func exportShell(t *testing.T, conn *dbus.Conn, version string) {
+	t.Helper()
+	if _, err := prop.Export(conn, "/org/gnome/Shell", prop.Map{"org.gnome.Shell": {"ShellVersion": {Value: version, Emit: prop.EmitConst}}}); err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := conn.RequestName("org.gnome.Shell", dbus.NameFlagDoNotQueue); err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatal(reply, err)
+	}
+}
+
+func TestWaylandNeedsANewEnoughGNOME(t *testing.T) {
+	for name, tc := range map[string]struct {
+		shell          string
+		screen, remote uint32
+		want           string
+	}{
+		"Ubuntu 24.04":   {"46.0", 5, 2, ""},
+		"newer":          {"48.1", 5, 2, ""},
+		"Ubuntu 22.04":   {"42.9", 4, 1, "GNOME 42.9"},
+		"another":        {"", 5, 2, "not GNOME"},
+		"no number":      {"x", 5, 2, "GNOME x"},
+		"old screencast": {"46.0", 3, 2, "too old"},
+		"old input":      {"46.0", 5, 1, "too old"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn := waylandPortalFixture(t, &tc.screen, &tc.remote)
+			if tc.shell != "" {
+				exportShell(t, conn, tc.shell)
+			}
+			got := gnomeWaylandBlocked(t.Context())
+			if (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) || got != "" && !strings.Contains(got, "Xorg") {
+				t.Fatalf("%q", got)
+			}
+		})
+	}
+}
+
+func waylandPortalFixture(t *testing.T, screen, remote *uint32) *dbus.Conn {
 	t.Helper()
 	address := startPrivateDBus(t)
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", address)
@@ -48,6 +99,7 @@ func waylandPortalFixture(t *testing.T, screen, remote *uint32) {
 		t.Fatalf("request %s: reply=%v err=%v", portalDesktopName, reply, err)
 	}
 	exportPortalVersions(t, conn, screen, remote)
+	return conn
 }
 
 func TestWaylandPortalConsentStatusIsReadOnlyAndExplicit(t *testing.T) {
@@ -79,11 +131,7 @@ func TestWaylandPortalConsentStatusIsReadOnlyAndExplicit(t *testing.T) {
 			t.Fatalf("partial portal status=%+v", got)
 		}
 		err := (x11{}).CheckCaptureSession(t.Context())
-		if waylandPipeWireAvailable() {
-			if err != nil {
-				t.Fatalf("pipewire-tagged ScreenCast observation should proceed to portal consent: %v", err)
-			}
-		} else if !errors.Is(err, ErrUnavailable) {
+		if !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("default build unexpectedly admitted Wayland capture: %v", err)
 		}
 	})
@@ -91,6 +139,11 @@ func TestWaylandPortalConsentStatusIsReadOnlyAndExplicit(t *testing.T) {
 	t.Run("screen and input require local consent", func(t *testing.T) {
 		screen, remote := uint32(5), uint32(2)
 		waylandPortalFixture(t, &screen, &remote)
+		onGNOME(t, false)
+		if got := (x11{}).ConsentStatus(t.Context()); got.State != "unavailable" || got.Reason != "another desktop" || !got.ScreenCapturePortal || !got.InputPortal {
+			t.Fatalf("another desktop status=%+v", got)
+		}
+		onGNOME(t, true)
 		got := (x11{}).ConsentStatus(t.Context())
 		if got.Platform != "wayland" || got.State != "consent_required" ||
 			!got.ScreenCapturePortal || !got.InputPortal ||
@@ -100,11 +153,7 @@ func TestWaylandPortalConsentStatusIsReadOnlyAndExplicit(t *testing.T) {
 			t.Fatalf("ready portal status=%+v", got)
 		}
 		err := (x11{}).CheckCaptureSession(t.Context())
-		if waylandPipeWireAvailable() {
-			if err != nil {
-				t.Fatalf("pipewire-tagged ScreenCast observation should proceed to portal consent: %v", err)
-			}
-		} else if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "local user") {
+		if !errors.Is(err, ErrConsentRequired) || !strings.Contains(err.Error(), "local user") {
 			t.Fatalf("default build did not remain fail-closed before consent: %v", err)
 		}
 	})

@@ -14,18 +14,22 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"dotway.dev/agent/internal/buildinfo"
 	"dotway.dev/agent/internal/cliruntime"
+	"dotway.dev/agent/internal/computer"
 	"dotway.dev/agent/internal/contracts"
 	"dotway.dev/agent/internal/control"
 	"dotway.dev/agent/internal/engine"
+	"dotway.dev/agent/internal/onlineupdate"
 	"dotway.dev/agent/internal/policy"
 	"dotway.dev/agent/internal/remote"
 	platformservice "dotway.dev/agent/internal/service"
 	"dotway.dev/agent/internal/tools"
+	"dotway.dev/agent/internal/updateflow"
 )
 
 // Read-only service queries are replaceable in tests so they never touch the
@@ -42,6 +46,16 @@ type commonOptions struct {
 }
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == updateflow.WorkerArg {
+		if err := updateflow.RunWorker(os.Args[2]); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 1 && computer.SystemPermissionsManaged() {
+		reopenAgent()
+		return
+	}
 	if name, args := os.Args[0], os.Args[1:]; useCLI(name, args) {
 		os.Exit(runCLI(args))
 	}
@@ -80,6 +94,8 @@ func main() {
 		err = configCommand(args)
 	case "computer-use":
 		err = computerUseCommand(args)
+	case "permissions":
+		err = permissionsCommand(args)
 	case "__capture-worker":
 		err = captureWorkerCommand(args)
 	case "version":
@@ -105,6 +121,9 @@ func commandExitCode(command string, err error) int {
 }
 
 func splitCommand(args []string) (string, []string) {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-help" || args[0] == "-h") {
+		return "help", nil
+	}
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		return "serve", args
 	}
@@ -142,6 +161,7 @@ func usage(w io.Writer, interactive bool) {
 		"  dotway-agent config set [--expected-revision REV] [--json] KEY VALUE",
 		"  dotway-agent config check|recover [--apply --plan ID] [--json]",
 		"  dotway-agent computer-use enable|disable|status",
+		"  dotway-agent permissions status|open|forget PERMISSION [--state-dir PATH]",
 		"  dotway-agent version",
 		"",
 		"Set --no-legacy-migration with an explicit --state-dir for an independent enrollment.",
@@ -500,7 +520,30 @@ func serviceStateDir(explicit string, systemScope bool) (string, error) {
 	return registered, nil
 }
 
-func runRemote(ctx context.Context, options commonOptions) (runErr error) {
+// runRemote is the Agent in a terminal. The background one runs through
+// platformservice.RunManaged, which holds the profile for it.
+func runRemote(ctx context.Context, options commonOptions) error {
+	stateDir, err := resolvedState(options)
+	if err != nil {
+		return err
+	}
+	release, other := platformservice.HoldAgent(ctx, stateDir)
+	defer release()
+	if other != nil {
+		return anotherAgent(*other)
+	}
+	return runRemoteNotifying(ctx, options, nil)
+}
+
+func anotherAgent(other platformservice.AgentProcess) error {
+	where := "in another terminal"
+	if other.Background {
+		where = "in the background"
+	}
+	return fmt.Errorf("Dotway already runs %s for this profile (process %d). Only one can be connected; run dotway down first", where, other.PID)
+}
+
+func runRemoteNotifying(ctx context.Context, options commonOptions, onReady func(*atomic.Bool)) (runErr error) {
 	stateDir, err := resolvedState(options)
 	if err != nil {
 		return err
@@ -523,6 +566,21 @@ func runRemote(ctx context.Context, options commonOptions) (runErr error) {
 	}
 	taskContexts := tools.NewTaskContextRegistry()
 	cfg := remoteConfigWithTaskContext(options, stateDir, taskContexts)
+	desk := &tools.ScreenPermissionDesk{StateDir: stateDir, Version: buildinfo.Version, Device: identity.DeviceID}
+	updates := onlineupdate.New(ctx, identity.DeviceID, cfg.ServerURL, log.Printf)
+	if updates != nil {
+		cfg.Updates = updates
+		go updates.Run(ctx)
+	}
+	cfg.OnReady = func(vietnamese *atomic.Bool) {
+		desk.Connected(vietnamese)
+		if updates != nil {
+			updates.Connected(vietnamese)
+		}
+		if onReady != nil {
+			onReady(vietnamese)
+		}
+	}
 	client, err := remote.NewClient(cfg, identity)
 	if err != nil {
 		return err
@@ -530,7 +588,10 @@ func runRemote(ctx context.Context, options commonOptions) (runErr error) {
 	if err = client.WaitUntilApproved(ctx); err != nil {
 		return err
 	}
-	reg, err := remoteRegistryForSessionWithTaskContext(ctx, stateDir, taskContexts)
+	if pairing, pairingErr := remote.LoadPairing(stateDir); pairingErr == nil {
+		desk.Owner, desk.Enrollment = pairing.OwnerBinding, pairing.EnrollmentBinding
+	}
+	reg, err := remoteRegistryForSessionWithTaskContext(tools.WithScreenPermissionDesk(ctx, desk), stateDir, taskContexts)
 	if err != nil {
 		return err
 	}
@@ -560,7 +621,9 @@ func serviceRun(args []string) error {
 		if !wanted {
 			return remote.WriteLifecycle(stateDir, "stopped", map[string]any{"reason": "connection_intent_stopped"})
 		}
-		err := runRemote(ctx, options)
+		onReady, leave := followSystemPermissions(ctx, stateDir)
+		err := runRemoteNotifying(ctx, options, onReady)
+		leave()
 		if !remote.AuthenticationFailure(err) {
 			return err
 		}
@@ -599,6 +662,7 @@ func statusDocument(stateDir string) map[string]any {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if registration, err := platformservice.CurrentRegistration(ctx); err == nil && registration.Installed {
 			output["managed_by"] = control.OwnerOther
+			output["registered_agent"] = registration.BinaryPath
 			if store.Owns(registration.BinaryPath) {
 				output["managed_by"] = control.OwnerCLI
 			}
@@ -626,6 +690,14 @@ func statusDocument(stateDir string) map[string]any {
 	serviceStatus, serviceErr := currentServiceStatus()
 	if serviceErr == nil {
 		output["service"] = serviceStatus
+	} else {
+		serviceStatus.Running = false
+	}
+	if process, ok := platformservice.WorkingAgent(stateDir); ok {
+		output["agent"] = process
+	}
+	if permissions, ok := permissionDocument(stateDir, serviceStatus); ok {
+		output["permissions"] = permissions
 	}
 	return output
 }
@@ -660,6 +732,9 @@ func logoutProfile(stateDir string, options commonOptions) (revoked bool, err er
 		return false, err
 	}
 	if err = platformservice.Stop(); err != nil {
+		return false, err
+	}
+	if err = platformservice.EndAgent(context.Background(), stateDir); err != nil {
 		return false, err
 	}
 
@@ -700,6 +775,9 @@ func unenroll(args []string) error {
 		return err
 	}
 	if err = platformservice.Stop(); err != nil {
+		return err
+	}
+	if err = platformservice.EndAgent(context.Background(), stateDir); err != nil {
 		return err
 	}
 	identity, err := remote.LoadOrCreateIdentity(stateDir, false)

@@ -88,7 +88,7 @@ func (v *visionRuntime) checkScopedPointer(ctx context.Context, w computer.Windo
 	if err := v.checkScope(ctx, hit); err != nil {
 		return err
 	}
-	if hit.ScopeID != w.ScopeID {
+	if hit.ScopeID != w.ScopeID || !computer.SameInputSurface(w, hit) {
 		return computer.ErrScopeDenied
 	}
 	return nil
@@ -117,25 +117,50 @@ func pointOnDesktopDisplay(displays []computer.Display, point image.Point) bool 
 }
 
 func (v *visionRuntime) inputContext(ctx context.Context, expected computer.Window) context.Context {
+	return v.checkedInput(ctx, expected, false)
+}
+
+// strokeContext is for one press that is held along a path. The window that
+// takes the press keeps it to the end, also when the press was on its title bar
+// and it moves along.
+func (v *visionRuntime) strokeContext(ctx context.Context, expected computer.Window) context.Context {
+	return v.checkedInput(ctx, expected, true)
+}
+
+func (v *visionRuntime) checkedInput(ctx context.Context, expected computer.Window, stroke bool) context.Context {
 	if !v.scoped(ctx) {
 		return ctx
 	}
 	return computer.WithInputCheck(ctx, func(ctx context.Context, p *image.Point) error {
-		current, err := v.scopedForeground(ctx)
-		if err != nil {
-			return err
-		}
-		if current.ScopeID != expected.ScopeID || current.WindowID != expected.WindowID {
-			return errDesktopFocusChanged
-		}
-		if p != nil {
-			if current.Bounds != expected.Bounds {
-				return errDesktopFocusChanged
-			}
-			return v.checkScopedPointer(ctx, current, *p)
-		}
-		return nil
+		return v.checkInputNow(ctx, expected, p, stroke)
 	})
+}
+
+func (v *visionRuntime) checkInputNow(ctx context.Context, expected computer.Window, p *image.Point, stroke bool) error {
+	current, err := v.scopedForeground(ctx)
+	if err != nil {
+		return err
+	}
+	if current.ScopeID != expected.ScopeID || current.WindowID != expected.WindowID {
+		return errDesktopFocusChanged
+	}
+	if p == nil {
+		return nil
+	}
+	if current.Bounds == expected.Bounds {
+		return v.checkScopedPointer(ctx, current, *p)
+	}
+	if !stroke || current.Width != expected.Width || current.Height != expected.Height {
+		return errDesktopFocusChanged
+	}
+	displays, err := v.backend.Displays(ctx)
+	if err != nil {
+		return err
+	}
+	if !pointOnDesktopDisplay(displays, *p) {
+		return errOutsideDisplay
+	}
+	return nil
 }
 
 func (v *visionRuntime) rawInputContext(ctx context.Context, point *image.Point) (context.Context, error) {

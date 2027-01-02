@@ -228,76 +228,97 @@ func controlsNamed(ctx context.Context, client *uiaObject, w Window, text string
 // eachControl visits what controlsNamed lists. The element is valid only during
 // the visit.
 func eachControl(ctx context.Context, client *uiaObject, w Window, text string, visit func(*uiaObject, Control) (bool, error)) error {
+	_, err := eachControlUpTo(ctx, client, w, text, controlFindMost, false, visit)
+	return err
+}
+
+// eachControlUpTo visits at most so many controls, in the order of the tree. It
+// tells whether these were all of them that have a place on the screen. Firefox
+// has many without a name property; nameless visits these, too.
+func eachControlUpTo(ctx context.Context, client *uiaObject, w Window, text string, most int, nameless bool, visit func(*uiaObject, Control) (bool, error)) (complete bool, err error) {
 	end, err := beginWindows(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer end()
 	hwnd, err := workHandle(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if now, err := describeWindowsWindow(hwnd, false); err != nil || w.WindowID == "" || now.WindowID != w.WindowID {
-		return fmt.Errorf("%w: another window came to the front", ErrWindowChanging)
+		return false, fmt.Errorf("%w: another window came to the front", ErrWindowChanging)
 	}
 	root, err := client.interfaceAt(ctx, uiaElementFromHandle, hwnd)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer root.release()
 	cache := newUIACacheRequest(ctx, client)
 	defer cache.release()
 	if root == nil || cache == nil {
-		return ErrUnavailable
+		return false, ErrUnavailable
 	}
 	// A VARIANT is larger than two registers, so it is passed by its address.
 	property, value, flags := uintptr(uiaPropOffscreen), uiaVariant{kind: uiaVarBool}, uintptr(0)
 	if wide := utf16.Encode([]rune(text)); len(wide) > 0 {
 		label, _, _ := uiaSysAllocString.Call(uintptr(unsafe.Pointer(&wide[0])), uintptr(len(wide)))
 		if label == 0 {
-			return ErrUnavailable
+			return false, ErrUnavailable
 		}
 		defer uiaSysFreeString.Call(label)
 		property, value, flags = uiaPropName, uiaVariant{kind: uiaVarBSTR, data: [2]uintptr{label}}, uiaIgnoreCase|uiaMatchSubstring
 	}
 	condition, err := client.interfaceAt(ctx, uiaCreatePropertyConditionEx, property, uintptr(unsafe.Pointer(&value)), flags)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer condition.release()
 	if err := client.call(ctx, uiaPutTransactionTimeout, uintptr(controlFindLimit.Milliseconds())); err != nil {
-		return err
+		return false, err
 	}
 	defer client.call(context.WithoutCancel(ctx), uiaPutTransactionTimeout, uiaCallTimeoutMS)
 	list, err := root.interfaceAt(ctx, uiaFindAllBuildCache, uiaDescendants, uintptr(unsafe.Pointer(condition)), uintptr(unsafe.Pointer(cache)))
 	if err != nil || list == nil {
-		return err
+		return false, err
 	}
 	defer list.release()
 	var count int32
 	if err := list.out(ctx, uiaArrayLength, unsafe.Pointer(&count)); err != nil {
-		return err
+		return false, err
 	}
-	for i := range min(int(count), controlFindMost) {
+	complete = int(count) <= most
+	for i := range min(int(count), most) {
 		item, err := list.interfaceAt(ctx, uiaArrayElement, uintptr(i))
 		if err != nil || item == nil {
-			return errors.Join(ErrSemanticStale, err)
+			return false, errors.Join(ErrSemanticStale, err)
 		}
 		stop := false
 		c, err := cachedControl(ctx, item, text)
+		if nameless && errors.Is(err, errNoName) {
+			err = nil
+		}
 		if err == nil {
 			stop, err = visit(item, c)
-		} else if err = ctx.Err(); err == nil { // this one went away
+		} else if lost := !errors.Is(err, errNoBox) && !errors.Is(err, errNoName); ctx.Err() == nil { // it went away, or has no place or no name
 			item.release()
+			complete = complete && !lost
 			continue
 		}
 		item.release()
 		if stop || err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return complete, nil
 }
+
+var (
+	// errNoBox says that a program gives no rectangle for a control, as
+	// browsers do for the parts of a page that only hold others.
+	errNoBox = errors.New("the control has no place on the screen")
+	// errNoName comes with all the rest of a control.
+	errNoName = errors.New("the control has no name property")
+)
 
 func cachedControl(ctx context.Context, o *uiaObject, text string) (Control, error) {
 	var c Control
@@ -306,7 +327,9 @@ func cachedControl(ctx context.Context, o *uiaObject, text string) (Control, err
 	if c.ID, err = o.cachedRuntimeID(ctx); err != nil {
 		return c, err
 	}
-	if c.Bounds, err = o.cachedRect(ctx); err != nil {
+	if c.Bounds, err = o.cachedRect(ctx); errors.Is(err, errUIACacheMiss) {
+		return c, errNoBox
+	} else if err != nil {
 		return c, err
 	}
 	if kind, err = o.cachedInt32(ctx, uiaPropControlType); err != nil {
@@ -319,9 +342,11 @@ func cachedControl(ctx context.Context, o *uiaObject, text string) (Control, err
 		return c, err
 	}
 	c.PID, c.Role = int(pid), controlRole(kind)
-	c.Name, err = o.cachedString(ctx, uiaPropName, SemanticMaxLabelBytes)
-	if errors.Is(err, errUIAStringLimit) { // a paragraph with these words
+	c.Name, err = o.cachedString(ctx, uiaPropName, ControlMaxNameBytes)
+	if errors.Is(err, errUIAStringLimit) { // a very long text with these words
 		c.Name, err = "… "+text+" …", nil
+	} else if errors.Is(err, errUIACacheMiss) {
+		c.Name, err = "", errNoName
 	}
 	return c, err
 }

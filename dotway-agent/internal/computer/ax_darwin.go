@@ -108,9 +108,7 @@ func openAXSemanticTree(ctx context.Context, owner Window, authorize func() erro
 	if window == 0 {
 		return nil, nil, func() {}, fmt.Errorf("%w: scoped macOS application has no focused accessibility window", ErrUnavailable)
 	}
-	title, _ := q.axString(window, "AXTitle", 4096)
-	identifier, _ := q.axString(window, "AXIdentifier", SemanticMaxLabelBytes)
-	if darwinAXWindowID(owner.PID, q.cfHash(window), title, identifier) != owner.WindowID {
+	if id, _, _, err := q.darwinAXWindowIdentity(ctx, window, int32(owner.PID)); err != nil || id != owner.WindowID {
 		q.release(window)
 		return nil, nil, func() {}, ErrScopeDenied
 	}

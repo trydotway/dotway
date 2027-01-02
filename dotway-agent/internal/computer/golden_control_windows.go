@@ -185,13 +185,17 @@ type goldenWindowState struct {
 	anchor        image.Point
 	stopVisual    stopVisual
 	trackingMouse bool
+	promptChoice  int
+	promptHover   int
 	glass         uintptr
-	pointer       bool // of an agent; see agent_pointer_windows.go
+
+	pointer bool // of an agent; see agent_pointer_windows.go
 }
 type goldenPresentation struct {
-	mode  ControlMode
-	title *string
-	ack   chan error
+	mode           ControlMode
+	title          *string
+	collapsePrompt bool
+	ack            chan error
 }
 
 type windowsGoldenLease struct {
@@ -202,12 +206,14 @@ type windowsGoldenLease struct {
 	updates    chan goldenPresentation
 	mode       computerModeAlias
 	taskTitle  string
+	prompt     *PromptDecision
 	stop       chan struct{}
 	done       chan struct{}
 
 	stopOnce  sync.Once
 	closeOnce sync.Once
 	stopped   atomic.Bool
+	lost      atomic.Bool // ended without Stop and without Close
 	closed    atomic.Bool
 	threadID  atomic.Uint32
 
@@ -299,7 +305,12 @@ var goldenWndProc = windows.NewCallback(func(hwnd uintptr, msg uint32, wParam, l
 		if pt.In(state.layout.stop) {
 			state.lease.stopNow()
 			goldenSetStopVisual(hwnd, state, stopPressed)
-		} else if state.layout.contains(pt) {
+		} else if state.lease.prompt != nil && pt.Y >= goldenScale(84, state.dpi) {
+			state.promptChoice = -2
+			if (state.lease.reducedMotion || time.Since(state.lease.started) >= promptExpandTime) && nativePromptHardwareInput() {
+				state.promptChoice = goldenPromptChoice(pt, state.layout, state.dpi, len(state.lease.prompt.prompt.Options))
+			}
+		} else if (state.lease.prompt != nil && pt.Y < goldenScale(80, state.dpi)) || state.layout.contains(pt) {
 			state.dragging = true
 			state.anchor = pt
 			badgeCapture.Call(hwnd)
@@ -308,6 +319,13 @@ var goldenWndProc = windows.NewCallback(func(hwnd uintptr, msg uint32, wParam, l
 	case goldenWM_MOUSEMOVE:
 		pt := image.Pt(int(int16(lParam)), int(int16(lParam>>16)))
 		goldenTrackLeave(hwnd, state)
+		if state.lease.prompt != nil && (state.lease.reducedMotion || time.Since(state.lease.started) >= promptExpandTime) {
+			h := goldenPromptChoice(pt, state.layout, state.dpi, len(state.lease.prompt.prompt.Options))
+			if h != state.promptHover {
+				state.promptHover = h
+				_ = state.lease.drawBadge(hwnd, state)
+			}
+		}
 		if !state.dragging && !state.lease.stopped.Load() {
 			if pt.In(state.layout.stop) {
 				goldenSetStopVisual(hwnd, state, stopHover)
@@ -323,11 +341,27 @@ var goldenWndProc = windows.NewCallback(func(hwnd uintptr, msg uint32, wParam, l
 		return 0
 	case goldenWM_MOUSELEAVE:
 		state.trackingMouse = false
+		if state.lease.prompt != nil && state.promptHover != -2 {
+			state.promptHover = -2
+			_ = state.lease.drawBadge(hwnd, state)
+		}
 		if !state.dragging && !state.lease.stopped.Load() {
 			goldenSetStopVisual(hwnd, state, stopNormal)
 		}
 		return 0
 	case goldenWM_LBUTTONUP, 0x0215, 0x001f:
+		if state.lease.prompt != nil {
+			pt := image.Pt(int(int16(lParam)), int(int16(lParam>>16)))
+			if msg == goldenWM_LBUTTONUP && state.promptChoice != -2 && nativePromptHardwareInput() &&
+				state.promptChoice == goldenPromptChoice(pt, state.layout, state.dpi, len(state.lease.prompt.prompt.Options)) {
+				if state.promptChoice == -1 {
+					state.lease.prompt.DeclineLocal()
+				} else {
+					state.lease.prompt.SelectLocal(state.promptChoice)
+				}
+			}
+			state.promptChoice = -2
+		}
 		if state.dragging {
 			state.dragging = false
 			badgeRelease.Call()
@@ -340,7 +374,7 @@ var goldenWndProc = windows.NewCallback(func(hwnd uintptr, msg uint32, wParam, l
 		return 0
 	case goldenWM_TIMER:
 		l := state.lease
-		if badgeAnimating(l.started, l.waiting, l.reducedMotion) || l.stopped.Load() || state.brush.english() != state.brush.lastEnglish {
+		if (l.prompt != nil && !l.reducedMotion && time.Since(l.started) < promptIconAnimTime+40*time.Millisecond) || badgeAnimating(l.started, l.waiting, l.reducedMotion) || l.stopped.Load() || state.brush.english() != state.brush.lastEnglish {
 			if err := l.drawBadge(hwnd, state); err != nil {
 				l.stopNow()
 			}
@@ -391,6 +425,9 @@ func (l *windowsGoldenLease) drawBadge(hwnd uintptr, s *goldenWindowState) error
 		s.dropGlass()
 	}
 	im := s.brush.paintTask(l.mode, age, badgeElapsed(l.waiting), l.taskTitle, l.stopped.Load(), l.reducedMotion, s.stopVisual)
+	if l.prompt != nil {
+		im = s.brush.paintPrompt(im, l.prompt.prompt, s.layout, age, l.reducedMotion, s.promptHover)
+	}
 	if s.glass != 0 {
 		s.tintGlassEnds(im)
 	}
@@ -493,7 +530,7 @@ func (desktop winDesktop) BeginControl(ctx context.Context, request ControlIndic
 	}
 	lease := &windowsGoldenLease{
 		target: target, work: WorkWindow(ctx), displays: displays, updates: make(chan goldenPresentation, 1),
-		mode: request.Mode, vietnamese: request.Vietnamese, taskTitle: request.TaskTitle, stop: make(chan struct{}), done: make(chan struct{}), started: time.Now(),
+		mode: request.Mode, prompt: request.Prompt, vietnamese: request.Vietnamese, taskTitle: request.TaskTitle, stop: make(chan struct{}), done: make(chan struct{}), started: time.Now(),
 	}
 	ready := make(chan error, 1)
 	go lease.run(ctx, displays, ready)
@@ -572,6 +609,11 @@ func (l *windowsGoldenLease) run(ctx context.Context, displays []Display, ready 
 		goldenDispatchMessage.Call(uintptr(unsafe.Pointer(&message)))
 	}
 	if !l.closed.Load() {
+		select {
+		case <-l.stop: // its Stop button or key
+		default:
+			l.lost.Store(true)
+		}
 		l.stopNow()
 	}
 	l.cleanup()
@@ -586,17 +628,26 @@ func (l *windowsGoldenLease) createWindows(displays []Display) error {
 			return err
 		}
 		dpi, _, _ := goldenGetDPIForWindow.Call(hwnd)
-		g, ok := goldenLayoutFor(m, int(dpi))
-		if !ok {
-			return ErrUnavailable
-		}
 		brush, err := newBadge(int(dpi))
 		if err != nil {
 			return err
 		}
+		g, ok := goldenLayoutFor(m, int(dpi))
+		if l.prompt != nil {
+			g, ok = goldenPromptLayout(m, int(dpi), l.prompt.prompt, brush)
+		}
+		if !ok {
+			return ErrUnavailable
+		}
 		pid := windows.GetCurrentProcessId()
 		brush.vietnamese = l.vietnamese
-		state := &goldenWindowState{layout: g, brush: brush, dpi: int(dpi), lease: l,
+		if on, known := badgeTransparency(); known {
+			brush.setSolid(!on)
+		}
+		if l.prompt != nil && !brush.promptFits(l.prompt.prompt, g) {
+			return ErrUnavailable
+		}
+		state := &goldenWindowState{layout: g, brush: brush, dpi: int(dpi), lease: l, promptChoice: -2, promptHover: -2,
 			registration: goldenRegistration{hwnd: hwnd, pid: int(pid), windowID: windowHandleID(hwnd, pid, uintptr(l.threadID.Load()))}}
 		goldenStates.Store(hwnd, state)
 		if len(l.windows) == 1 {
@@ -621,7 +672,7 @@ func (l *windowsGoldenLease) createWindows(displays []Display) error {
 		if found == 0 || visible == 0 || windows.UTF16ToString(info.device[:]) != display.ID || info.monitor.image() != m || goldenBounds(hwnd) != b {
 			return ErrUnavailable
 		}
-		if badgeCanUseAcrylic() {
+		if l.prompt == nil && badgeCanUseAcrylic() {
 			state.attachGlass(hwnd)
 			if state.glass != 0 {
 				if err := l.drawBadge(hwnd, state); err != nil {
@@ -696,7 +747,8 @@ func (l *windowsGoldenLease) cleanup() {
 	}
 }
 
-func goldenAnimationsEnabled() bool {
+// Kept injectable by the native test harness only; production always reads OS preferences.
+var goldenAnimationsEnabled = func() bool {
 	var enabled int32 = 1
 	result, _, _ := goldenSystemParametersInfo.Call(goldenSPI_GETCLIENTAREAANIMATION, 0, uintptr(unsafe.Pointer(&enabled)), 0)
 	return result == 0 || enabled != 0
@@ -752,11 +804,11 @@ const goldenRefresh = 0x8000 + 79
 
 // Only the owning OS thread mutates visible presentation state. A wake-up
 // carries no mode/text pointers: the queued, lease-owned update is authoritative.
-func (l *windowsGoldenLease) sendPresentation(ctx context.Context, mode ControlMode, title *string) error {
+func (l *windowsGoldenLease) sendPresentation(ctx context.Context, mode ControlMode, title *string, collapse bool) error {
 	if mode != "" && mode != ControlObserving && mode != ControlControlling && mode != ControlStandby {
 		return ErrUnavailable
 	}
-	update := goldenPresentation{mode: mode, title: title, ack: make(chan error, 1)}
+	update := goldenPresentation{mode: mode, title: title, collapsePrompt: collapse, ack: make(chan error, 1)}
 	select {
 	case l.updates <- update:
 	default:
@@ -780,11 +832,16 @@ func (l *windowsGoldenLease) sendPresentation(ctx context.Context, mode ControlM
 }
 
 func (l *windowsGoldenLease) Present(ctx context.Context, mode ControlMode) error {
-	return l.sendPresentation(ctx, mode, nil)
+	return l.sendPresentation(ctx, mode, nil, false)
 }
 
 func (l *windowsGoldenLease) UpdateTask(ctx context.Context, title string) error {
-	return l.sendPresentation(ctx, "", &title)
+	return l.sendPresentation(ctx, "", &title, false)
+}
+
+func (l *windowsGoldenLease) CollapsePrompt(ctx context.Context) error {
+	title := ""
+	return l.sendPresentation(ctx, ControlStandby, &title, true)
 }
 
 func (l *windowsGoldenLease) paintMode(mode ControlMode) error {
@@ -805,6 +862,40 @@ func (l *windowsGoldenLease) paintPresentation(update goldenPresentation) error 
 	}
 	if update.title != nil {
 		l.taskTitle = *update.title
+	}
+	if update.collapsePrompt {
+		if l.prompt == nil {
+			return ErrUnavailable
+		}
+		result, ok := l.prompt.Result()
+		if !ok || result.Status != PromptSelected {
+			return ErrUnavailable
+		}
+		l.prompt = nil
+		for _, hwnd := range l.windows {
+			raw, ok := goldenStates.Load(hwnd)
+			if !ok {
+				return ErrUnavailable
+			}
+			st := raw.(*goldenWindowState)
+			g, ok := goldenLayoutFor(st.layout.monitor, st.dpi)
+			if !ok {
+				return ErrUnavailable
+			}
+			previous := goldenBounds(hwnd)
+			pos := g.clamp(image.Pt(previous.Min.X+(previous.Dx()-g.chip.Dx())/2, previous.Min.Y))
+			g.chip = g.chip.Sub(g.chip.Min).Add(pos)
+			st.layout = g
+			st.promptChoice = -2
+			st.promptHover = -2
+			if err := l.drawBadge(hwnd, st); err != nil {
+				return err
+			}
+			extent := g.chip.Size()
+			if ok, _, err := goldenSetWindowPos.Call(hwnd, goldenHWND_TOPMOST, uintptr(pos.X), uintptr(pos.Y), uintptr(extent.X), uintptr(extent.Y), goldenSWP_NOACTIVATE|goldenSWP_SHOWWINDOW); ok == 0 {
+				return err
+			}
+		}
 	}
 	for _, hwnd := range l.windows {
 		raw, ok := goldenStates.Load(hwnd)

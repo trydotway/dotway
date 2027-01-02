@@ -9,8 +9,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// The Windows backend does not embed this reader. It is read-only groundwork
-// for native qualification and is deliberately absent from New().
+// The Windows backend exposes this qualified read-only reader. The separate
+// UIA invoker remains qualification-gated.
 type windowsUIAReader struct{}
 
 var (
@@ -22,12 +22,16 @@ func (windowsUIAReader) FindElements(ctx context.Context, owner Window, query Se
 	if err := validateSemanticQuery(query); err != nil {
 		return nil, err
 	}
-	return runSemanticRead(ctx, uiaReaderSlot, func(ctx context.Context) ([]SemanticElement, error) {
+	return runSemanticReadWithin(ctx, uiaReaderSlot, query.Timeout(), func(ctx context.Context) ([]SemanticElement, error) {
 		for attempt := 0; attempt < 2; attempt++ {
 			tree, root, cleanup, err := openUIATree(ctx, owner, authorize)
 			if err == nil {
 				var elements []SemanticElement
-				elements, err = findSemanticTree(ctx, root, query)
+				if useUIAExactEdit(owner, query) {
+					elements, err = findExactUIAEdits(ctx, root, query)
+				} else {
+					elements, err = findSemanticTree(ctx, root, query)
+				}
 				if err == nil {
 					_, err = tree.window(ctx)
 				}
@@ -48,12 +52,16 @@ func (windowsUIAReader) ReadElement(ctx context.Context, owner Window, query Sem
 	if err := validateSemanticQuery(query); err != nil {
 		return SemanticValue{}, err
 	}
-	return runSemanticRead(ctx, uiaReaderSlot, func(ctx context.Context) (SemanticValue, error) {
+	return runSemanticReadWithin(ctx, uiaReaderSlot, query.Timeout(), func(ctx context.Context) (SemanticValue, error) {
 		for attempt := 0; attempt < 2; attempt++ {
 			tree, root, cleanup, err := openUIATree(ctx, owner, authorize)
 			if err == nil {
 				var value SemanticValue
-				value, err = readSemanticTree(ctx, root, query, expected)
+				if useUIAExactEdit(owner, query) {
+					value, err = readExactUIAEdit(ctx, root, query, expected)
+				} else {
+					value, err = readSemanticTree(ctx, root, query, expected)
+				}
 				if err == nil {
 					_, err = tree.window(ctx)
 				}
@@ -74,6 +82,7 @@ type uiaTree struct {
 	expected  Window
 	hwnd      uintptr
 	walker    *uiaObject
+	client    *uiaObject // borrowed from openUIATree; same COM apartment/lifetime
 	cache     *uiaObject // nil when the provider cannot cache (T1316)
 	authorize func() error
 }
@@ -206,6 +215,7 @@ func openUIATree(ctx context.Context, expected Window, authorize func() error) (
 		cleanup()
 		return nil, root, nil, err
 	}
+	tree.client = client
 	tree.cache = newUIACacheRequest(ctx, client)
 	if tree.cache != nil {
 		root.object, err = client.interfaceAt(ctx, uiaElementFromHandleBuildCache, hwnd, uintptr(unsafe.Pointer(tree.cache)))

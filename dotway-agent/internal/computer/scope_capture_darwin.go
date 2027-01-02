@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"unsafe"
 )
 
 func (quartzDesktop) WindowAt(ctx context.Context, p image.Point) (Window, error) {
@@ -22,20 +21,17 @@ func (quartzDesktop) WindowAt(ctx context.Context, p image.Point) (Window, error
 	if err != nil {
 		return Window{}, err
 	}
-	// CGWindowList is front-to-back. The first containing surface owns the
-	// point; never skip a foreign/system surface to reach an approved window
-	// behind it.
-	for _, item := range items {
-		if !p.In(item.bounds) {
-			continue
-		}
-		w, err := q.windowFromCG(item)
-		if err != nil || !w.Controllable {
-			return Window{}, ErrUncontrollableWindow
-		}
-		return w, nil
+	// Never skip a foreign/system surface that takes the click to reach an
+	// approved window behind it.
+	item, ok := ownerOfPoint(items, q.windowTakingPoint(p), p)
+	if !ok {
+		return Window{}, ErrScopeDenied
 	}
-	return Window{}, ErrScopeDenied
+	w, err := q.windowFromCG(item)
+	if err != nil || !w.Controllable {
+		return Window{}, ErrUncontrollableWindow
+	}
+	return w, nil
 }
 
 func (quartzDesktop) CaptureScoped(ctx context.Context, region image.Rectangle, allow func(Window) bool) (image.Image, error) {
@@ -50,7 +46,7 @@ func (quartzDesktop) CaptureScoped(ctx context.Context, region image.Rectangle, 
 		return nil, err
 	}
 	useSCK := sckWindowCaptureEnabled() && screenCaptureKitAvailable()
-	if !useSCK && (q.captureWindows == nil || q.numberCreate == nil || q.arrayCreate == nil) {
+	if !useSCK && (q.captureWindows == nil || q.arrayCreate == nil) {
 		return nil, fmt.Errorf("%w: this macOS version requires a ScreenCaptureKit scoped adapter", ErrUnavailable)
 	}
 	_, desktop, err := q.displays()
@@ -72,6 +68,52 @@ func (quartzDesktop) CaptureScoped(ctx context.Context, region image.Rectangle, 
 	if err != nil {
 		return nil, err
 	}
+	// A rectangle can contain another Safari window, even under a
+	// single-app grant. For window observations ask for just the AX match.
+	// Never substitute an overlay, a sibling, the shell or the desktop.
+	if target, pin := ctx.Value(captureWindowKey{}).(Window); pin {
+		item, err := captureSurface(before, target)
+		if err != nil {
+			return nil, err
+		}
+		if !darwinBoundsClose(item.bounds, image.Rect(target.X, target.Y, target.X+target.Width, target.Y+target.Height)) {
+			return nil, ErrWindowChanging
+		}
+		visible := item.bounds.Intersect(region)
+		if visible.Empty() {
+			return nil, ErrWindowChanging
+		}
+		check := func() bool {
+			w, err := q.windowFromCG(item)
+			return err == nil && w.Controllable && SameInputSurface(target, w) && w.RootOwnerID == target.RootOwnerID && allow(w)
+		}
+		if !check() {
+			return nil, ErrScopeDenied
+		}
+		layer := scopeLayer{rect: visible}
+		if useSCK {
+			layer.pixels, err = q.captureSCKWindow(ctx, item.number, item.bounds, visible)
+		} else {
+			layer.pixels, err = q.captureCGWindow(ctx, item.number, visible)
+		}
+		if err != nil {
+			return nil, err
+		}
+		after, err := q.cgWindowInfoOptions(ctx, options)
+		if err != nil {
+			return nil, err
+		}
+		current, err := captureSurface(after, target)
+		if err != nil || current != item {
+			return nil, ErrWindowChanging
+		}
+		if !check() {
+			return nil, ErrScopeDenied
+		}
+		layers := []scopeLayer{layer}
+		recordCapture(ctx, region, layers)
+		return compositeScoped(region, layers), ctx.Err()
+	}
 	layers := make([]scopeLayer, 0, len(before))
 	rendered := make([]Window, 0, 16)
 	covers := make([]image.Rectangle, 0, len(before))
@@ -87,11 +129,27 @@ func (quartzDesktop) CaptureScoped(ctx context.Context, region image.Rectangle, 
 		if visible.Empty() || scopeLayerHidden(item.bounds, region, covers) {
 			continue
 		}
+		w, err := q.windowFromCG(item)
+		allowed := err == nil && w.Controllable && allow(w)
+		shell := !allowed && showShell && darwinShellSurface(q.processPath(item.pid), int(item.layer), int(item.pid), os.Getpid())
+		if size := int64(visible.Dx()) * int64(visible.Dy()); clearOverlay(item, visible, region, q.processPath(item.pid)) && size <= int64(MaxCapturePixels)-totalPixels {
+			totalPixels += size
+			if parts, err := q.overlayLayers(ctx, item, visible, useSCK, allowed || shell); err == nil {
+				for _, part := range parts {
+					covers, layers = append(covers, part.rect), append(layers, part)
+				}
+				if allowed {
+					rendered = append(rendered, w)
+				}
+				continue
+			} else if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
 		covers = append(covers, visible)
 		layer := scopeLayer{rect: visible}
 
-		w, err := q.windowFromCG(item)
-		if err == nil && w.Controllable && allow(w) {
+		if allowed {
 			pixels := int64(visible.Dx()) * int64(visible.Dy())
 			if pixels > int64(MaxCapturePixels)-totalPixels {
 				return nil, fmt.Errorf("%w: scoped macOS window pixels exceed the capture limit", ErrUnavailable)
@@ -106,7 +164,7 @@ func (quartzDesktop) CaptureScoped(ctx context.Context, region image.Rectangle, 
 				return nil, err
 			}
 			rendered = append(rendered, w)
-		} else if showShell && darwinShellSurface(q.processPath(item.pid), int(item.layer), int(item.pid), os.Getpid()) {
+		} else if shell {
 			// Owner-enabled Dock / desktop picture / desktop icons. They stay
 			// uncontrollable; a render failure keeps them masked.
 			pixels := int64(visible.Dx()) * int64(visible.Dy())
@@ -158,6 +216,7 @@ func (q *quartzAPI) windowFromCG(item darwinCGWindow) (Window, error) {
 	return Window{
 		Bounds:       BoundsOf(item.bounds),
 		Title:        item.title,
+		cgNumber:     item.number,
 		WindowID:     windowIdentity("darwin-cg", strconv.Itoa(int(item.pid)), strconv.FormatUint(uint64(item.number), 10), strings.ToLower(bundleID)),
 		RootOwnerID:  windowIdentity("darwin-app", strconv.Itoa(int(item.pid)), path, strings.ToLower(bundleID)),
 		ScopeID:      DarwinAppScopeID(bundleID),
@@ -167,7 +226,39 @@ func (q *quartzAPI) windowFromCG(item darwinCGWindow) (Window, error) {
 	}, nil
 }
 
+// overlayLayers looks where a large overlay really covers something. Its pixels
+// leave this function only when show is set, otherwise just the covered places.
+func (q *quartzAPI) overlayLayers(ctx context.Context, item darwinCGWindow, visible image.Rectangle, useSCK, show bool) ([]scopeLayer, error) {
+	var picture image.Image
+	var err error
+	if useSCK {
+		picture, err = q.captureSCKWindow(ctx, item.number, item.bounds, visible)
+	} else {
+		picture, err = q.captureCGWindowOptions(ctx, item.number, visible, cgWindowImageBoundsIgnoreFraming|cgWindowImageNominalResolution)
+	}
+	if err != nil {
+		return nil, err
+	}
+	pixels, ok := picture.(*image.RGBA)
+	if !ok {
+		return nil, ErrUnavailable
+	}
+	var layers []scopeLayer
+	for _, part := range coveredParts(pixels) {
+		layer := scopeLayer{rect: part.Sub(pixels.Rect.Min).Add(visible.Min)}
+		if show {
+			layer.pixels = pixels.SubImage(part)
+		}
+		layers = append(layers, layer)
+	}
+	return layers, nil
+}
+
 func (q *quartzAPI) captureCGWindow(ctx context.Context, windowID uint32, rect image.Rectangle) (image.Image, error) {
+	return q.captureCGWindowOptions(ctx, windowID, rect, cgWindowImageBoundsIgnoreFraming|cgWindowImageShouldBeOpaque|cgWindowImageNominalResolution)
+}
+
+func (q *quartzAPI) captureCGWindowOptions(ctx context.Context, windowID uint32, rect image.Rectangle, imageOptions uint32) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -175,14 +266,9 @@ func (q *quartzAPI) captureCGWindow(ctx context.Context, windowID uint32, rect i
 		Origin: cgPoint{X: float64(rect.Min.X), Y: float64(rect.Min.Y)},
 		Size:   cgSize{Width: float64(rect.Dx()), Height: float64(rect.Dy())},
 	}
-	imageOptions := uint32(cgWindowImageBoundsIgnoreFraming | cgWindowImageShouldBeOpaque | cgWindowImageNominalResolution)
-	id := int64(windowID)
-	number := q.numberCreate(0, cfNumberSInt64Type, unsafe.Pointer(&id))
-	if number == 0 {
-		return nil, fmt.Errorf("%w: could not encode the macOS window id", ErrUnavailable)
-	}
-	defer q.release(number)
-	value := number
+	// The array holds the window ids themselves, not CFNumbers, and therefore
+	// has no callbacks. macOS takes a CFNumber for an unknown window.
+	value := uintptr(windowID)
 	windows := q.arrayCreate(0, &value, 1, 0)
 	if windows == 0 {
 		return nil, fmt.Errorf("%w: could not create an isolated macOS window list", ErrUnavailable)

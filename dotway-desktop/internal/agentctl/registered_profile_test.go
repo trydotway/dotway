@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"testing"
 	"time"
 )
@@ -29,9 +28,6 @@ func registrationHelper(args []string) int {
 
 func profileFixture(t *testing.T) (Config, map[string]any) {
 	t.Helper()
-	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
-		t.Skip("registered-profile discovery targets Windows and Linux")
-	}
 	agent, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

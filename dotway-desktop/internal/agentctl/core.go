@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync/atomic"
 	"time"
 )
@@ -42,11 +43,7 @@ type coreEvent struct {
 // core waits for the approval in the browser, which the core opens as well.
 func (c *Controller) Up(ctx context.Context, signingIn func(bool)) (signedIn bool, err error) {
 	args := []string{"up", "--json", "--open", "--yes"}
-	if InPlace {
-		args = append(args, "--in-place")
-	} else {
-		args = append(args, "--take-over")
-	}
+	args = append(args, ownership(InPlace, runtime.GOOS)...)
 	err = c.core(ctx, args, func(event coreEvent) {
 		if event.Event != "step" || event.ID != "sign_in" {
 			return
@@ -57,6 +54,20 @@ func (c *Controller) Up(ctx context.Context, signingIn func(bool)) (signedIn boo
 		}
 	})
 	return signedIn, err
+}
+
+// ownership: on macOS an App also takes over from another copy of the App. The
+// core still never goes back to an older version and never replaces the Agent
+// of the command line with one from an App.
+func ownership(inPlace bool, goos string) []string {
+	switch {
+	case !inPlace:
+		return []string{"--take-over"}
+	case goos == "darwin":
+		return []string{"--in-place", "--take-over"}
+	default:
+		return []string{"--in-place"}
+	}
 }
 
 // Down stops the Agent and keeps it off. The sign-in of this computer stays.

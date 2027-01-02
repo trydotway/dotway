@@ -1,11 +1,25 @@
 package contracts
 
+import (
+	"os"
+	"runtime"
+)
+
 // ComputerExtensions contains opt-in Dotway tools outside the frozen legacy
 // manifest. The registry advertises them when local computer use is enabled.
 func ComputerExtensions() []Tool {
 	textField := map[string]any{"text": map[string]any{"type": "string", "maxLength": 65536}}
-	return []Tool{
+	tools := []Tool{
 		DesktopActTool(),
+		desktopTool("desktop.ask_user", "Show a short question with choices in the native Dotway badge on the authorized device. Return a prompt ID; poll desktop.ask_user_status. Only the local person can answer. Never request secrets or use this as authorization for another action.", map[string]any{
+			"request_id":      map[string]any{"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+			"question":        map[string]any{"type": "string", "minLength": 1, "maxLength": 100},
+			"icon":            map[string]any{"type": "string", "enum": []string{"message-question", "message-ai", "help-circle", "alert-triangle", "circle-check", "circle-x", "shield-check", "lock", "download", "refresh", "package", "plug", "robot", "device-desktop", "device-mobile", "world", "settings", "clock", "info-circle", "folder", "file", "terminal-2", "brand-openai", "brand-claude", "brand-google-gemini", "brand-edge", "brand-chrome", "brand-firefox", "brand-safari", "brand-github", "brand-windows", "brand-apple", "brand-ubuntu", "brand-opera"}, "description": "Optional bundled Tabler icon; never a URL or image payload."},
+			"options":         map[string]any{"type": "array", "minItems": 1, "maxItems": 5, "items": map[string]any{"type": "object", "properties": map[string]any{"id": map[string]any{"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,32}$"}, "label": map[string]any{"type": "string", "minLength": 1, "maxLength": 32}, "icon": map[string]any{"type": "string", "enum": []string{"message-question", "message-ai", "help-circle", "alert-triangle", "circle-check", "circle-x", "shield-check", "lock", "download", "refresh", "package", "plug", "robot", "device-desktop", "device-mobile", "world", "settings", "clock", "info-circle", "folder", "file", "terminal-2", "brand-openai", "brand-claude", "brand-google-gemini", "brand-edge", "brand-chrome", "brand-firefox", "brand-safari", "brand-github", "brand-windows", "brand-apple", "brand-ubuntu", "brand-opera"}, "description": "Optional bundled Tabler icon; never a URL or image payload."}}, "required": []string{"id", "label"}, "additionalProperties": false}},
+			"timeout_seconds": map[string]any{"type": "integer", "minimum": 10, "maximum": 300},
+		}, []string{"request_id", "question", "options"}, false),
+		desktopTool("desktop.ask_user_status", "Read the result of your exact badge question. Pending is not consent; do not continue before a local selection. Cancelled, declined or expired means stop.", map[string]any{"prompt_id": map[string]any{"type": "string", "pattern": "^[a-f0-9]{32}$"}}, []string{"prompt_id"}, true),
+		desktopTool("desktop.ask_user_cancel", "Cancel your outstanding badge question with no approval.", map[string]any{"prompt_id": map[string]any{"type": "string", "pattern": "^[a-f0-9]{32}$"}}, []string{"prompt_id"}, false),
 		desktopTool("desktop.use", "Run 1-8 guarded desktop actions, then return per-action dispatch receipts and a final window screenshot. Stops on focus drift or failure; failed input may have an unknown outcome. No automatic replay. contract 2 adds activate, key, move, scroll, drag, invoke, wait_for, verify and list_windows, per-action application-scope checks, settle after input, image-space coordinates and receipt phases; only blocked_before_send is retryable.", map[string]any{
 			"actions": map[string]any{"type": "array", "minItems": 1, "maxItems": 16, "description": "Contract 1 allows 8 and contract 2 allows 16 ordered operations. Contract 2 types: activate (exactly one of app, window_id or scope_id), open (app, optional expect_title), key (keys), type (text), click, move and scroll (x, y, optional space), drag (from, to, optional steps and hold_ms; keep endpoints at least 24 screen pixels apart, shorter drags are flagged short_drag), invoke (element_ref), wait_for (condition, timeout_ms), observe (mode), verify (condition) and list_windows (visible top-level windows with window_id, title and pid, to activate an exact window). Contract 1 only: wait (expect_title) and draw (2-64 [x,y] points); in contract 2 use wait_for with {\"title_contains\": \"...\"}. space image maps x/y through the latest observation of the same window taken at the start of this batch or inside it; after other changes add an observe or use space screen.", "items": map[string]any{"type": "object", "properties": map[string]any{
 				"type":         map[string]any{"type": "string", "enum": []string{"open", "wait", "click", "type", "draw", "observe", "activate", "key", "move", "scroll", "drag", "wait_for", "verify", "invoke", "list_windows"}},
@@ -65,6 +79,14 @@ func ComputerExtensions() []Tool {
 		desktopTool("desktop.read_clipboard", "Read plain UTF-8 text from the current desktop clipboard.", nil, nil, true),
 		desktopTool("desktop.write_clipboard", "Replace the current desktop clipboard with plain UTF-8 text.", textField, []string{"text"}, false),
 	}
+	if !BadgePromptEnabled() {
+		tools = append(tools[:1], tools[4:]...)
+	}
+	return tools
+}
+
+func BadgePromptEnabled() bool {
+	return (runtime.GOOS == "windows" || runtime.GOOS == "darwin") && os.Getenv("DOTWAY_BADGE_PROMPT_ENABLED") == "1" || waylandBadgePrompt()
 }
 
 func desktopTool(name, description string, properties map[string]any, required []string, readOnly bool) Tool {
@@ -88,10 +110,11 @@ func desktopTool(name, description string, properties map[string]any, required [
 
 func desktopSemanticQuerySchema() map[string]any {
 	return map[string]any{
-		"role":          map[string]any{"type": "string", "minLength": 1, "maxLength": 256},
-		"name":          map[string]any{"type": "string", "minLength": 1, "maxLength": 256},
-		"automation_id": map[string]any{"type": "string", "minLength": 1, "maxLength": 256},
-		"max_depth":     map[string]any{"type": "integer", "minimum": 1, "maximum": 16},
-		"limit":         map[string]any{"type": "integer", "minimum": 1, "maximum": 64},
+		"role":               map[string]any{"type": "string", "minLength": 1, "maxLength": 256},
+		"name":               map[string]any{"type": "string", "minLength": 1, "maxLength": 256},
+		"automation_id":      map[string]any{"type": "string", "minLength": 1, "maxLength": 256},
+		"max_depth":          map[string]any{"type": "integer", "minimum": 1, "maximum": 64, "description": "Up to 16 for generic queries; 17-64 only with role edit and exact name or automation_id."},
+		"expected_window_id": map[string]any{"type": "string", "minLength": 32, "maxLength": 32, "description": "Assert exact already-front window identity from desktop_use; does not activate it."},
+		"limit":              map[string]any{"type": "integer", "minimum": 1, "maximum": 64},
 	}
 }
